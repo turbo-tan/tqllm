@@ -5,11 +5,17 @@
 #include "qwen4exp_kernels.cuh"
 #include "gdn_seq_fast.cuh"
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <limits>
+#include <map>
 #include <mutex>
 #include <stdexcept>
+#include <tuple>
+#include <utility>
 #include <vector>
 
 namespace tqllm_cuda {
@@ -329,7 +335,7 @@ __global__ void fn_gdn_main_multi_k(const float * qkv, const float * qk, const f
 // (MIT, Copyright (c) 2026 Niko1221 and the Strata contributors); own code on our layouts: state [head][value][key],
 // q and k from fn_gdn_prep_gates_k (q carries 1 / sqrt(dim)), gates [t][head][decay, beta] from it too.
 namespace gdnkh {
-constexpr int S = 128, CB = 32, RG = 4, RPG = S / RG, TB = 8;
+constexpr int S = 128, CB = 32, RG = 4, TB = 8;
 // async copies through the shared helpers (plain loads below sm_80)
 __device__ __forceinline__ void cp16(void * d, const void * g) { tqllm_dev::cp_async_cg16(d, g); }
 __device__ __forceinline__ void cp4(void * d, const void * g) { tqllm_dev::cp_async_ca4(d, g); }
@@ -360,7 +366,8 @@ __global__ void __launch_bounds__(CB * RG) fn_gdn_kh_k(const float * __restrict_
 #pragma unroll
             for (int r = 0; r < RPG / 4; ++r) {
                 const uint2 raw = src[r];
-                const __half2 * h2 = reinterpret_cast<const __half2 *>(&raw);
+                __half2 h2[2];
+                memcpy(h2, &raw, sizeof(h2));
                 const float2 a = __half22float2(h2[0]), b = __half22float2(h2[1]);
                 st[j][4 * r] = a.x; st[j][4 * r + 1] = a.y; st[j][4 * r + 2] = b.x; st[j][4 * r + 3] = b.y;
             }
@@ -440,12 +447,11 @@ __global__ void __launch_bounds__(CB * RG) fn_gdn_kh_k(const float * __restrict_
             uint2 * dst = reinterpret_cast<uint2 *>(reinterpret_cast<__half *>(next) + base);
 #pragma unroll
             for (int r = 0; r < RPG / 4; ++r) {
-                const __half2 h0 = __floats2half2_rn(st[j][4 * r], st[j][4 * r + 1]);
-                const __half2 h1 = __floats2half2_rn(st[j][4 * r + 2], st[j][4 * r + 3]);
+                const __half2 h2[2] = {__floats2half2_rn(st[j][4 * r], st[j][4 * r + 1]),
+                                       __floats2half2_rn(st[j][4 * r + 2], st[j][4 * r + 3])};
                 uint2 u;
-                const uint32_t * p0 = reinterpret_cast<const uint32_t *>(&h0);
-                const uint32_t * p1 = reinterpret_cast<const uint32_t *>(&h1);
-                u.x = *p0; u.y = *p1; dst[r] = u;
+                memcpy(&u, h2, sizeof(u));
+                dst[r] = u;
             }
         } else {
             float4 * dst = reinterpret_cast<float4 *>(next + base);
@@ -455,121 +461,10 @@ __global__ void __launch_bounds__(CB * RG) fn_gdn_kh_k(const float * __restrict_
     }
 }
 // Chunked gated delta rule for long prefills (the chunkwise / WY form of flash-linear-attention, MIT; own code).
-// S_t = a_t S_{t-1} + e_t k_t^T, e_t = b_t (v_t - a_t S_{t-1} k_t). With g_t = prod a within a chunk, (I + A) E = R where
-// A_tj = b_t (g_t / g_j) k_t.k_j (j < t) and R = b V - b g (K S0^T); then O = g (Q S0^T) + M E with M_tj = (g_t / g_j) q_t.k_j
-// (j <= t) and S_C = g_C S0 + sum_j (g_C / g_j) e_j k_j^T. Only the C-token chunks are sequential. Block = one value head x
-// VS value columns (columns are independent), state slice in shared memory.
-// K K^T and Q K^T of every C-token chunk and key head, all chunks at once: [kh][chunks][2][C][C] (lower triangle used)
-template <int C>
-__global__ void __launch_bounds__(256) fn_gdn_chunk_gram_k(const float * qk, float * gram, int kh, int dim, int n) {
-    extern __shared__ float sm[];
-    const int P = dim + 1, key_head = blockIdx.x, chunk = blockIdx.y, t0 = chunk * C, cn = min(C, n - t0), tid = threadIdx.x;
-    float * K = sm; float * Q = K + C * P;
-    for (int i = tid; i < C * dim; i += blockDim.x) {
-        const int t = i / dim, d = i % dim;
-        K[t * P + d] = t < cn ? qk[(int64_t(t0 + t) * 2 * kh + kh + key_head) * dim + d] : 0.f;
-        Q[t * P + d] = t < cn ? qk[(int64_t(t0 + t) * 2 * kh + key_head) * dim + d] : 0.f;
-    }
-    __syncthreads();
-    float * g = gram + (int64_t(key_head) * gridDim.y + chunk) * 2 * C * C;
-    for (int i = tid; i < C * C; i += blockDim.x) {
-        const int t = i / C, j = i % C;
-        float kk = 0.f, qq = 0.f;
-        if (j <= t) for (int d = 0; d < dim; ++d) { kk += K[t * P + d] * K[j * P + d]; qq += Q[t * P + d] * K[j * P + d]; }
-        g[i] = kk; g[C * C + i] = qq;
-    }
-}
-template <int C, int VS>
-__global__ void __launch_bounds__(256) fn_gdn_chunk_k(const float * qkv, const float * qk, const float * gates, const float * gram,
-                                                      const float * state, float * next, float * out, int kh, int vh, int dim, int n, bool state_f16, bool grouped) {
-    extern __shared__ float sm[];
-    const int P = dim + 1;               // padded row stride: rows of a warp's accesses land in different banks
-    float * S = sm;                      // [VS][P]
-    float * K = S + VS * P;              // [C][P]
-    float * Q = K + C * P;               // [C][P]
-    float * A = Q + C * P;               // [C][C]
-    float * M = A + C * C;               // [C][C]
-    float * E = M + C * C;               // [C][VS] (R, then E)
-    float * lg = E + C * VS;             // [C] log of the running decay
-    float * bt = lg + C;                 // [C]
-    float * eg = bt + C;                 // [C] g_t
-    float * rg = eg + C;                 // [C] g_C / g_t
-    const int head = blockIdx.x, v0 = blockIdx.y * VS, tid = threadIdx.x;
-    const int key_head = gdn_key_head(head, kh, vh, grouped);
-    const int channels = (2 * kh + vh) * dim;
-    for (int i = tid; i < VS * dim; i += blockDim.x) S[(i / dim) * P + i % dim] = gdn_ld(state, (int64_t(head) * dim + v0 + i / dim) * dim + i % dim, state_f16);
-    for (int t0 = 0; t0 < n; t0 += C) {
-        const int cn = min(C, n - t0);
-        __syncthreads();
-        for (int i = tid; i < C * dim; i += blockDim.x) {
-            const int t = i / dim, d = i % dim;
-            K[t * P + d] = t < cn ? qk[(int64_t(t0 + t) * 2 * kh + kh + key_head) * dim + d] : 0.f;
-            Q[t * P + d] = t < cn ? qk[(int64_t(t0 + t) * 2 * kh + key_head) * dim + d] : 0.f;
-        }
-        if (tid == 0) {
-            float acc = 0.f;
-            for (int t = 0; t < C; ++t) {
-                if (t < cn) { acc += logf(fmaxf(gates[2 * (int64_t(t0 + t) * vh + head)], 1e-30f)); bt[t] = gates[2 * (int64_t(t0 + t) * vh + head) + 1]; }
-                else bt[t] = 0.f;
-                lg[t] = acc;
-            }
-            for (int t = 0; t < C; ++t) { eg[t] = expf(lg[t]); rg[t] = t < cn ? expf(lg[cn - 1] - lg[t]) : 0.f; }
-        }
-        __syncthreads();
-        const float * g = gram + (int64_t(key_head) * ((n + C - 1) / C) + t0 / C) * 2 * C * C;
-        for (int i = tid; i < C * C; i += blockDim.x) {  // A (strict lower) and M (lower incl. diagonal) from the shared grams
-            const int t = i / C, j = i % C;
-            float a = 0.f, m = 0.f;
-            if (j <= t && t < cn) {
-                const float ratio = expf(lg[t] - lg[j]);
-                if (j < t) a = bt[t] * ratio * g[i];
-                m = ratio * g[C * C + i];
-            }
-            A[i] = a; M[i] = m;
-        }
-        for (int i = tid; i < C * VS; i += blockDim.x) {  // R = b v - b g (K S0^T)
-            const int t = i / VS, v = i % VS;
-            float r = 0.f;
-            if (t < cn) {
-                float ks = 0.f;
-                for (int d = 0; d < dim; ++d) ks += K[t * P + d] * S[v * P + d];
-                const float val = qkv[int64_t(t0 + t) * channels + 2 * kh * dim + head * dim + v0 + v];
-                r = bt[t] * (val - eg[t] * ks);
-            }
-            E[i] = r;
-        }
-        __syncthreads();
-        if (tid < VS)  // forward substitution, one value column per thread
-            for (int t = 1; t < cn; ++t) {
-                float e = E[t * VS + tid];
-                for (int j = 0; j < t; ++j) e -= A[t * C + j] * E[j * VS + tid];
-                E[t * VS + tid] = e;
-            }
-        __syncthreads();
-        for (int i = tid; i < C * VS; i += blockDim.x) {  // O = g (Q S0^T) + M E
-            const int t = i / VS, v = i % VS;
-            if (t >= cn) continue;
-            float o = 0.f;
-            for (int d = 0; d < dim; ++d) o += Q[t * P + d] * S[v * P + d];
-            o *= eg[t];
-            for (int j = 0; j <= t; ++j) o += M[t * C + j] * E[j * VS + v];
-            out[(int64_t(t0 + t) * vh + head) * dim + v0 + v] = o;
-        }
-        __syncthreads();
-        const float gc = eg[cn - 1];
-        for (int i = tid; i < VS * dim; i += blockDim.x) {  // S = g_C S0 + sum_j (g_C / g_j) e_j k_j^T
-            const int v = i / dim, d = i % dim;
-            float acc = gc * S[v * P + d];
-            for (int j = 0; j < cn; ++j) acc += rg[j] * E[j * VS + v] * K[j * P + d];
-            S[v * P + d] = acc;
-        }
-    }
-    __syncthreads();
-    for (int i = tid; i < VS * dim; i += blockDim.x) gdn_st(next, (int64_t(head) * dim + v0 + i / dim) * dim + i % dim, S[(i / dim) * P + i % dim], state_f16);
-}
-// WY form of the same chunked rule, split so that only state-dependent work stays sequential. Every chunk, in parallel:
-// T = (I + A)^-1 (unit lower triangular), U = T (b V), W = T (b g K), M as above; then E = U - W S0^T. Layouts per
-// value head and chunk: U, W [C][dim], M [C][C], lg [C] (running log decay inside the chunk).
+// S_t = a_t S_{t-1} + e_t k_t^T, e_t = b_t (v_t - a_t S_{t-1} k_t). With g_t = prod a within a chunk,
+// A_tj = b_t (g_t / g_j) k_t.k_j (j < t), T = (I + A)^-1, U = T (b V), W = T (b g K), M_tj = (g_t / g_j) q_t.k_j (j <= t);
+// then E = U - W S0^T, O = g (Q S0^T) + M E, and S_C = g_C S0 + sum_j (g_C / g_j) e_j k_j^T.
+// Only the sequential state pass depends on S0. Layouts per value head and chunk: U, W [C][dim], M [C][C], lg [C].
 template <int C>
 __global__ void __launch_bounds__(256) fn_gdn_wy_k(const float * qkv, const float * qk, const float * gates, float * U, float * W,
                                                    float * Mg, float * lgo, int kh, int vh, int dim, int n, bool grouped) {
@@ -585,11 +480,13 @@ __global__ void __launch_bounds__(256) fn_gdn_wy_k(const float * qkv, const floa
         Q[t * P + d] = in ? qk[(tt * 2 * kh + key_head) * dim + d] : 0.f;
         V[t * P + d] = in ? qkv[tt * channels + 2 * kh * dim + head * dim + d] : 0.f;
     }
-    if (tid < 32) {  // C == 32: one lane per token, inclusive scan of the log decay
+    if (tid < 32) {  // warp 0: all 32 lanes enter __shfl_up_sync; lanes 0..C-1 compute the inclusive log-decay scan
         const bool in = tid < cn;
         float x = in ? logf(fmaxf(gates[2 * ((int64_t(t0) + tid) * vh + head)], 1e-30f)) : 0.f;
-        for (int o = 1; o < 32; o <<= 1) { const float y = __shfl_up_sync(0xffffffffu, x, o); if (tid >= o) x += y; }
-        lg[tid] = x; eg[tid] = expf(x); bt[tid] = in ? gates[2 * ((int64_t(t0) + tid) * vh + head) + 1] : 0.f;
+        for (int o = 1; o < C; o <<= 1) { const float y = __shfl_up_sync(0xffffffffu, x, o); if (tid >= o) x += y; }
+        if (tid < C) {
+            lg[tid] = x; eg[tid] = expf(x); bt[tid] = in ? gates[2 * ((int64_t(t0) + tid) * vh + head) + 1] : 0.f;
+        }
     }
     __syncthreads();
     float * Mo = Mg + (int64_t(head) * gridDim.y + chunk) * C * C;
@@ -626,7 +523,7 @@ __global__ void __launch_bounds__(256) fn_gdn_wy_k(const float * qkv, const floa
     if (tid < C) lgo[(int64_t(head) * gridDim.y + chunk) * C + tid] = lg[tid];
 }
 // The sequential part: per C-token chunk E = U - W S^T, O = g (Q S^T) + M E, S = g_C S + sum_j (g_C / g_j) e_j k_j^T.
-// Block = one value head x VS value columns; a thread owns output rows t = tid / 8 and columns v = tid % 8 + 8 k.
+// Block = one value head x VS value columns; a thread owns output rows t = tid / TCOLS and columns v = tid % TCOLS + TCOLS * k.
 template <int C, int VS>
 __global__ void __launch_bounds__(256) fn_gdn_seq_k(const float * qk, const float * U, const float * W, const float * Mg,
                                                     const float * lgi, const float * state, float * next, float * out,
@@ -637,8 +534,11 @@ __global__ void __launch_bounds__(256) fn_gdn_seq_k(const float * qk, const floa
     float * S = sm; float * Wc = S + VS * P; float * Qc = Wc + C * P; float * Kc = Qc + C * P;
     float * E = Kc + C * P; float * M = E + C * (VS + 1); float * eg = M + C * C; float * rg = eg + C;
     for (int i = tid; i < VS * dim; i += blockDim.x) S[(i / dim) * P + i % dim] = gdn_ld(state, (int64_t(head) * dim + v0 + i / dim) * dim + i % dim, state_f16);
-    constexpr int CPT = VS / 8;  // value columns per thread in the E / O phase
-    const int et = tid / 8, ev = tid % 8;
+    static_assert(256 % C == 0, "fn_gdn_seq_k requires C dividing 256");
+    constexpr int TCOLS = 256 / C;
+    static_assert(VS % TCOLS == 0, "fn_gdn_seq_k requires TCOLS dividing VS");
+    constexpr int CPT = VS / TCOLS;  // value columns per thread in the E / O phase
+    const int et = tid / TCOLS, ev = tid % TCOLS;
     for (int c = 0; c < chunks; ++c) {
         const int t0 = c * C, cn = min(C, n - t0);
         __syncthreads();
@@ -660,13 +560,13 @@ __global__ void __launch_bounds__(256) fn_gdn_seq_k(const float * qk, const floa
         for (int k = 0; k < CPT; ++k) { ws[k] = 0.f; qs[k] = 0.f; }
         for (int d = 0; d < dim; ++d) {
             const float w = Wc[et * P + d], q = Qc[et * P + d];
-            for (int k = 0; k < CPT; ++k) { const float sv = S[(ev + 8 * k) * P + d]; ws[k] += w * sv; qs[k] += q * sv; }
+            for (int k = 0; k < CPT; ++k) { const float sv = S[(ev + TCOLS * k) * P + d]; ws[k] += w * sv; qs[k] += q * sv; }
         }
-        for (int k = 0; k < CPT; ++k) E[et * (VS + 1) + ev + 8 * k] -= ws[k];
+        for (int k = 0; k < CPT; ++k) E[et * (VS + 1) + ev + TCOLS * k] -= ws[k];
         __syncthreads();
         if (et < cn)
             for (int k = 0; k < CPT; ++k) {
-                const int v = ev + 8 * k;
+                const int v = ev + TCOLS * k;
                 float o = eg[et] * qs[k];
                 for (int j = 0; j <= et; ++j) o += M[et * C + j] * E[j * (VS + 1) + v];
                 out[(int64_t(t0 + et) * vh + head) * dim + v0 + v] = o;
@@ -684,6 +584,7 @@ __global__ void __launch_bounds__(256) fn_gdn_seq_k(const float * qk, const floa
     for (int i = tid; i < VS * dim; i += blockDim.x) gdn_st(next, (int64_t(head) * dim + v0 + i / dim) * dim + i % dim, S[(i / dim) * P + i % dim], state_f16);
 }
 #include "gdn_tc16.cuh"
+void gdn_ensure_decode_reserve(cudaStream_t s);
 }  // namespace
 
 void fn_gdn_fused(const float * qkv, const float * history, const float * conv_w, float * next_history, float * conv_out,
@@ -696,6 +597,7 @@ void fn_gdn_fused(const float * qkv, const float * history, const float * conv_w
         !alpha || !beta || !neg_a || !bias || !state || !out ||
         (!d_par && (!next_history || !next_state || next_history == history || next_state == state)))
         throw std::invalid_argument("fn_gdn_fused: invalid shape, pointer, or buffer alias");
+    gdn_ensure_decode_reserve(s);
     const dim3 grid(unsigned(vh), unsigned(dim / 16));
     const dim3 block(32, 4);
     if (d_par) {
@@ -712,24 +614,25 @@ void fn_gdn_fused(const float * qkv, const float * history, const float * conv_w
         fn_gdn_fused_decode_k<16, false><<<grid, block, 0, s>>>(
             qkv, history, conv_w, next_history, conv_out, alpha, beta, neg_a, bias, state, next_state, out, kh, vh, n, eps, state_f16, grouped);
     }
-    const cudaError_t err = cudaPeekAtLastError();
+    const cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) throw std::runtime_error(cudaGetErrorString(err));
 }
 
 void fn_gdn_fused_multi(const float * qkv, const float * conv_w, const float * alpha, const float * beta, const float * neg_a,
                         const float * bias, const GdnFusedSeqs & seqs, float * out,
                         int kh, int vh, int dim, float eps, cudaStream_t s, bool grouped) {
+    if (seqs.count <= 0 || seqs.count > GdnFusedSeqs::kMax || kh <= 0 || vh <= 0 || vh % kh || dim != 128 ||
+        vh > 65535 || !std::isfinite(eps) || eps <= 0.f || !qkv || !conv_w || !alpha || !beta || !neg_a || !bias || !out)
+        throw std::invalid_argument("fn_gdn_fused_multi: invalid shape or pointer");
     int nmax = 0;
     for (int q = 0; q < seqs.count; ++q) {
-        if (seqs.n[q] <= 0 || seqs.n[q] > 16 || !seqs.history[q] || !seqs.next_history[q] ||
+        if (seqs.off[q] < 0 || seqs.n[q] <= 0 || seqs.n[q] > 16 || !seqs.history[q] || !seqs.next_history[q] ||
             seqs.next_history[q] == seqs.history[q] || !seqs.state[q] || !seqs.next_state[q] ||
             seqs.next_state[q] == seqs.state[q])
             throw std::invalid_argument("fn_gdn_fused_multi: invalid sequence descriptor");
         nmax = std::max(nmax, seqs.n[q]);
     }
-    if (seqs.count <= 0 || seqs.count > GdnFusedSeqs::kMax || kh <= 0 || vh <= 0 || vh % kh || dim != 128 ||
-        vh > 65535 || !std::isfinite(eps) || eps <= 0.f || !qkv || !conv_w || !alpha || !beta || !neg_a || !bias || !out)
-        throw std::invalid_argument("fn_gdn_fused_multi: invalid shape or pointer");
+    gdn_ensure_decode_reserve(s);
     const dim3 block(32, 4);
     const unsigned z = unsigned(seqs.count);
     const int vpw = (seqs.count >= 4) ? 8 : 4;
@@ -746,81 +649,381 @@ void fn_gdn_fused_multi(const float * qkv, const float * conv_w, const float * a
         else
             fn_gdn_fused_multi_k<16, 4><<<grid, block, 0, s>>>(qkv, conv_w, alpha, beta, neg_a, bias, seqs, out, kh, vh, eps, grouped);
     }
-    const cudaError_t err = cudaPeekAtLastError();
+    const cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) throw std::runtime_error(cudaGetErrorString(err));
 }
 
-static int g_gdn_chunk_min = -1;
-static int g_gdn_kh = 1;
-static int g_gdn_vpw = 0;  // per-token kernel's value columns per warp (fn_gdn_set_vpw, tests); 0: by device  // key-head prefill kernel (fn_gdn_set_kh(0): the per-token kernel, tests)
-void fn_gdn_set_chunk_min(int n) { g_gdn_chunk_min = n; }
+static std::atomic<int> g_gdn_chunk_min{-1};
+static std::atomic<int> g_gdn_kh{1};
+static std::atomic<int> g_gdn_vpw{0};  // per-token kernel's value columns per warp (fn_gdn_set_vpw, tests); 0: by device
+void fn_gdn_set_chunk_min(int n) { g_gdn_chunk_min.store(n, std::memory_order_relaxed); }
+
 // Prefill workspaces grow with chunk size and are released after a prompt; decode/verify graphs keep
-// a small persistent scratch buffer (and pin any large captured buffer) so graph replays never dangle.
+// a small persistent scratch buffer per (device, stream[, thread]) (and pin any large captured buffer) so
+// concurrent streams and graph replays never race or dangle.
 static constexpr size_t kGdnDecodeFloats = size_t(3) << 19;  // 6 MB (~378 Flash-Next rows)
+namespace {
+
 struct GdnBuf {
     float * p = nullptr;
     size_t cap = 0;
     bool captured = false;
 };
-static struct {
-    GdnBuf work, gram, wbuf;
-    float * decode_work = nullptr;
-    size_t decode_cap = 0;
-    std::vector<float *> pinned;
-} g_gdn_ws;
-static std::mutex g_gdn_ws_mu;
-static bool gdn_is_capturing(cudaStream_t s) {
-    cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
-    return cudaStreamIsCapturing(s, &cs) == cudaSuccess && cs != cudaStreamCaptureStatusNone;
+
+uint64_t gdn_thread_id() noexcept {
+    static std::atomic<uint64_t> next_id{1u};
+    thread_local const uint64_t id = next_id.fetch_add(1u, std::memory_order_relaxed);
+    return id;
 }
-static bool gdn_alloc_persistent(float *& p, size_t need, bool capturing) {
-    cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
-    if (capturing) cudaThreadExchangeStreamCaptureMode(&mode);
-    const bool ok = cudaMalloc(&p, need * sizeof(float)) == cudaSuccess;
-    if (capturing) cudaThreadExchangeStreamCaptureMode(&mode);
-    if (!ok) { cudaGetLastError(); p = nullptr; }
-    return ok;
-}
-static float * gdn_ws_acquire(GdnBuf & b, size_t need, cudaStream_t s) {
-    const std::lock_guard<std::mutex> lock(g_gdn_ws_mu);
-    const bool capturing = gdn_is_capturing(s);
-    if (need > b.cap) {
-        if (b.p) {
-            if (capturing || b.captured) g_gdn_ws.pinned.push_back(b.p);
-            else cudaFree(b.p);
+
+struct GdnScopedRelaxedCapture {
+    cudaStreamCaptureMode saved = cudaStreamCaptureModeGlobal;
+    bool switched = false;
+    GdnScopedRelaxedCapture() noexcept {
+        cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
+        if (cudaThreadExchangeStreamCaptureMode(&mode) == cudaSuccess) {
+            saved = mode;
+            switched = true;
+        } else {
+            (void) cudaGetLastError();
         }
-        b.p = nullptr; b.cap = 0; b.captured = false;
-        if (!gdn_alloc_persistent(b.p, need, capturing)) return nullptr;
-        b.cap = need;
     }
-    if (capturing) b.captured = true;
-    return b.p;
-}
-static float * gdn_work_acquire(size_t need, cudaStream_t s) {
-    if (need <= kGdnDecodeFloats) {
-        const std::lock_guard<std::mutex> lock(g_gdn_ws_mu);
-        if (!g_gdn_ws.decode_work) {
-            if (gdn_alloc_persistent(g_gdn_ws.decode_work, kGdnDecodeFloats, gdn_is_capturing(s)))
-                g_gdn_ws.decode_cap = kGdnDecodeFloats;
+    ~GdnScopedRelaxedCapture() noexcept {
+        if (switched) {
+            cudaStreamCaptureMode mode = saved;
+            if (cudaThreadExchangeStreamCaptureMode(&mode) != cudaSuccess) (void) cudaGetLastError();
         }
-        if (g_gdn_ws.decode_work && need <= g_gdn_ws.decode_cap) return g_gdn_ws.decode_work;
     }
-    return gdn_ws_acquire(g_gdn_ws.work, need, s);
+};
+
+struct GdnWsPool {
+    struct Key {
+        int dev;
+        cudaStream_t stream;
+        uint64_t owner;  // non-zero only for default / per-thread default stream
+        bool operator<(const Key & o) const noexcept {
+            return std::tie(dev, stream, owner) < std::tie(o.dev, o.stream, o.owner);
+        }
+    };
+    struct Slot {
+        GdnBuf decode_work, work, wbuf;
+    };
+    std::mutex mu;
+    std::map<Key, Slot> slots;
+#if !defined(__CUDACC__)
+    std::map<int, std::vector<float *>> reserved_decode;  // pre-allocated kGdnDecodeFloats per device for side-stream capture
+#endif
+    std::vector<std::pair<float *, size_t>> pinned;
+
+    static cudaStream_t canonical_stream(cudaStream_t s) noexcept {
+#if defined(CUDA_API_PER_THREAD_DEFAULT_STREAM) || !defined(__CUDACC__)
+        return s == nullptr ? cudaStreamPerThread : s;
+#else
+        return s == nullptr ? cudaStreamLegacy : s;
+#endif
+    }
+
+    static Key key_of(int dev, cudaStream_t s) noexcept {
+        s = canonical_stream(s);
+        const bool per_thread_key = (s == cudaStreamPerThread || s == cudaStreamLegacy);
+        return {dev, s, per_thread_key ? gdn_thread_id() : 0u};
+    }
+
+    static bool is_capturing(cudaStream_t s) noexcept {
+        cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+        const cudaError_t e = cudaStreamIsCapturing(s, &cs);
+        if (e != cudaSuccess) {
+            (void) cudaGetLastError();
+            return true;  // fail-closed
+        }
+        return cs != cudaStreamCaptureStatusNone;
+    }
+
+    static bool alloc_buf(float *& p, size_t need) noexcept {
+        GdnScopedRelaxedCapture relaxed;
+        const bool ok = cudaMalloc(&p, need * sizeof(float)) == cudaSuccess;
+        if (!ok) {
+            (void) cudaGetLastError();
+            p = nullptr;
+        }
+        return ok;
+    }
+
+    static void free_buf(float * p) noexcept {
+        if (!p) return;
+        GdnScopedRelaxedCapture relaxed;
+        if (cudaFree(p) != cudaSuccess) (void) cudaGetLastError();
+    }
+
+    void ensure_decode_reserve(int dev, cudaStream_t s) {
+#if defined(__CUDACC__)
+        (void) dev;
+        (void) s;
+#else
+        if (is_capturing(s)) return;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            if (!reserved_decode[dev].empty()) return;
+        }
+        float * p = nullptr;
+        if (!alloc_buf(p, kGdnDecodeFloats)) return;
+        bool keep = false;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            auto & res = reserved_decode[dev];
+            if (res.empty()) {
+                res.push_back(p);
+                keep = true;
+            }
+        }
+        if (!keep) free_buf(p);
+#endif
+    }
+
+    float * acquire_buf(int dev, cudaStream_t s, bool is_wbuf, size_t need) {
+        const bool capturing = is_capturing(s);
+        const Key key = key_of(dev, s);
+        if (!is_wbuf && need <= kGdnDecodeFloats) {
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                Slot & slot = slots[key];
+                if (slot.decode_work.p && need <= slot.decode_work.cap) {
+                    if (capturing) slot.decode_work.captured = true;
+                    return slot.decode_work.p;
+                }
+#if !defined(__CUDACC__)
+                if (!slot.decode_work.p) {
+                    auto & res = reserved_decode[dev];
+                    if (!res.empty()) {
+                        slot.decode_work.p = res.back();
+                        slot.decode_work.cap = kGdnDecodeFloats;
+                        slot.decode_work.captured = capturing;
+                        res.pop_back();
+                        return slot.decode_work.p;
+                    }
+                    if (capturing) return nullptr;
+                }
+#endif
+            }
+            float * fresh = nullptr;
+            if (!alloc_buf(fresh, kGdnDecodeFloats)) return nullptr;
+            float * ret = nullptr;
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                Slot & slot = slots[key];
+                if (!slot.decode_work.p) {
+                    slot.decode_work = {fresh, kGdnDecodeFloats, capturing};
+                    return fresh;
+                }
+                if (capturing) slot.decode_work.captured = true;
+                ret = slot.decode_work.p;
+            }
+            free_buf(fresh);
+            return ret;
+        }
+
+        float * old_p = nullptr;
+        size_t old_cap = 0;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            Slot & slot = slots[key];
+            GdnBuf & b = is_wbuf ? slot.wbuf : slot.work;
+            if (b.p && need <= b.cap) {
+                if (capturing) b.captured = true;
+                return b.p;
+            }
+#if !defined(__CUDACC__)
+            if (capturing) return nullptr;
+#endif
+            if (b.p) {
+                if (capturing || b.captured) {
+                    pinned.push_back({b.p, b.cap});
+                } else {
+                    old_p = b.p;
+                    old_cap = b.cap;
+                }
+                b = {};
+            }
+        }
+        if (old_p) {
+            bool synced = false;
+            {
+                GdnScopedRelaxedCapture relaxed;
+                synced = (cudaStreamSynchronize(s) == cudaSuccess);
+                if (!synced) (void) cudaGetLastError();
+            }
+            if (synced) {
+                free_buf(old_p);
+            } else {
+                std::lock_guard<std::mutex> lk(mu);
+                pinned.push_back({old_p, old_cap});
+            }
+        }
+        float * fresh = nullptr;
+        if (!alloc_buf(fresh, need)) return nullptr;
+        float * ret = nullptr;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            Slot & slot = slots[key];
+            GdnBuf & b = is_wbuf ? slot.wbuf : slot.work;
+            if (b.cap < need) {
+                if (b.p) pinned.push_back({b.p, b.cap});
+                b = {fresh, need, capturing};
+                return fresh;
+            }
+            if (capturing) b.captured = true;
+            ret = b.p;
+        }
+        free_buf(fresh);
+        return ret;
+    }
+
+    size_t total_bytes() {
+        std::lock_guard<std::mutex> lk(mu);
+        size_t floats = 0;
+        for (const auto & kv : slots) floats += kv.second.decode_work.cap + kv.second.work.cap + kv.second.wbuf.cap;
+#if !defined(__CUDACC__)
+        for (const auto & kv : reserved_decode) floats += kv.second.size() * kGdnDecodeFloats;
+#endif
+        for (const auto & kv : pinned) floats += kv.second;
+        return floats * sizeof(float);
+    }
+
+    void release_prefill_stream(int dev, cudaStream_t st) {
+        const Key caller = key_of(dev, st);
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            if (slots.find(caller) == slots.end()) return;
+        }
+        if (is_capturing(st)) return;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            const auto it = slots.find(caller);
+            if (it == slots.end()) return;
+            const bool need_sync = (it->second.work.p && !it->second.work.captured) ||
+                                   (it->second.wbuf.p && !it->second.wbuf.captured);
+            if (!need_sync) {
+                for (GdnBuf * b : {&it->second.work, &it->second.wbuf}) {
+                    if (!b->p) continue;
+                    pinned.push_back({b->p, b->cap});
+                    *b = {};
+                }
+                if (!it->second.decode_work.p && !it->second.work.p && !it->second.wbuf.p) slots.erase(it);
+                return;
+            }
+        }
+        {
+            GdnScopedRelaxedCapture relaxed;
+            if (cudaStreamSynchronize(st) != cudaSuccess) {
+                (void) cudaGetLastError();
+                return;
+            }
+        }
+        float * to_free[2] = {nullptr, nullptr};
+        int n_free = 0;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            const auto it = slots.find(caller);
+            if (it != slots.end()) {
+                for (GdnBuf * b : {&it->second.work, &it->second.wbuf}) {
+                    if (!b->p) continue;
+                    if (b->captured) pinned.push_back({b->p, b->cap});
+                    else to_free[n_free++] = b->p;
+                    *b = {};
+                }
+                if (!it->second.decode_work.p && !it->second.work.p && !it->second.wbuf.p) slots.erase(it);
+            }
+        }
+        for (int i = 0; i < n_free; ++i) free_buf(to_free[i]);
+    }
+
+    void release_prefill(int dev) {
+        release_prefill_stream(dev, cudaStreamPerThread);
+        release_prefill_stream(dev, cudaStreamLegacy);
+    }
+};
+
+GdnWsPool & gdn_ws_pool() {
+    // Intentionally leaked: freeing GPU allocations in a static destructor can run after the runtime is gone.
+    static GdnWsPool * pool = new GdnWsPool;
+    return *pool;
 }
-size_t fn_gdn_workspace_bytes() {
-    const std::lock_guard<std::mutex> lock(g_gdn_ws_mu);
-    return (g_gdn_ws.decode_cap + g_gdn_ws.work.cap + g_gdn_ws.gram.cap + g_gdn_ws.wbuf.cap) * sizeof(float);
+
+int gdn_current_device() {
+    int dev = 0;
+    const cudaError_t e = cudaGetDevice(&dev);
+    if (e != cudaSuccess) {
+        (void) cudaGetLastError();
+        throw std::runtime_error(std::string("Flash-Next GDN: ") + cudaGetErrorString(e));
+    }
+    return dev;
 }
+
+void gdn_ensure_decode_reserve(cudaStream_t s) {
+#if defined(__CUDACC__)
+    (void) s;
+#else
+    gdn_ws_pool().ensure_decode_reserve(gdn_current_device(), s);
+#endif
+}
+
+bool gdn_device_integrated(int dev) {
+    static std::array<std::atomic<uint8_t>, 64> cache{};
+    const bool cacheable = dev >= 0 && dev < int(cache.size());
+    if (cacheable) {
+        const uint8_t v = cache[size_t(dev)].load(std::memory_order_relaxed);
+        if (v != 0u) return v == 2u;
+    }
+    int on = 0;
+    if (cudaDeviceGetAttribute(&on, cudaDevAttrIntegrated, dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    const bool integrated = on != 0;
+    if (cacheable) cache[size_t(dev)].store(integrated ? 2u : 1u, std::memory_order_relaxed);
+    return integrated;
+}
+
+template <int C, int VS>
+void launch_gdn_wy(int dev, const float * qkv, const float * qk, const float * gates, const float * state,
+                   float * next, float * out, int kh, int vh, int dim, int n, cudaStream_t s,
+                   bool state_f16, bool grouped) {
+    const int chunks = (n + C - 1) / C;
+    const size_t per = size_t(vh) * size_t(chunks);
+    const size_t wneed = per * C * size_t(dim) * 2u + per * C * C + per * C;
+    float * wbuf = gdn_ws_pool().acquire_buf(dev, s, true, wneed);
+    if (!wbuf) throw std::runtime_error("GDN WY: allocation failed");
+    float * U = wbuf, * W = U + per * C * dim, * Mg = W + per * C * dim, * lg = Mg + per * C * C;
+    const size_t wsm = (3 * size_t(C) * (dim + 1) + 2 * size_t(C) * (C + 1) + 3 * C) * sizeof(float);
+    const size_t ssm = (size_t(VS) * (dim + 1) + 3 * size_t(C) * (dim + 1) + size_t(C) * (VS + 1) + size_t(C) * C + 2 * C) * sizeof(float);
+    static tqllm_dev::PerDevice wy_opt_in;
+    wy_opt_in.raise(ssm, [&] {
+        tqllm_dev::set_dyn_smem(fn_gdn_wy_k<C>, int(wsm), "fn_gdn_wy_k<C>");
+        tqllm_dev::set_dyn_smem(fn_gdn_seq_k<C, VS>, int(ssm), "fn_gdn_seq_k<C, VS>");
+    });
+    fn_gdn_wy_k<C><<<dim3(unsigned(vh), unsigned(chunks)), 256, wsm, s>>>(qkv, qk, gates, U, W, Mg, lg, kh, vh, dim, n, grouped);
+    if constexpr (C == 32) {
+        if (dim == 128 && (uintptr_t(out) & 15u) == 0u) {
+            fn_gdn_seq_fast(qk, U, W, Mg, lg, state, next, out, kh, vh, dim, n, chunks, s, state_f16, grouped);
+            return;
+        }
+    }
+    fn_gdn_seq_k<C, VS><<<dim3(unsigned(vh), unsigned(dim / VS)), 256, ssm, s>>>(
+        qk, U, W, Mg, lg, state, next, out, kh, vh, dim, n, chunks, state_f16, grouped);
+}
+
+}  // namespace
+
+size_t fn_gdn_workspace_bytes() { return gdn_ws_pool().total_bytes(); }
 void fn_gdn_release_workspaces() {
-    cudaDeviceSynchronize();
-    const std::lock_guard<std::mutex> lock(g_gdn_ws_mu);
-    for (GdnBuf * b : {&g_gdn_ws.work, &g_gdn_ws.gram, &g_gdn_ws.wbuf}) {
-        if (!b->p) continue;
-        if (b->captured) g_gdn_ws.pinned.push_back(b->p);
-        else cudaFree(b->p);
-        b->p = nullptr; b->cap = 0; b->captured = false;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return;
     }
+    gdn_ws_pool().release_prefill(dev);
 }
+
 void fn_gdn(const float * qkv, const float * alpha, const float * beta, const float * neg_a,
             const float * bias, const float * state, float * next, float * out,
             int kh, int vh, int dim, int n, float eps, cudaStream_t s, bool state_f16, bool grouped, bool fast) {
@@ -832,19 +1035,24 @@ void fn_gdn(const float * qkv, const float * alpha, const float * beta, const fl
         out == qkv || out == alpha || out == beta || out == neg_a || out == bias || out == state)
         throw std::invalid_argument("Flash-Next GDN: invalid shape, pointer, epsilon or buffer alias");
     {
+        const int dev = gdn_current_device();
+        auto & pool = gdn_ws_pool();
         const size_t need = size_t(n) * 2 * kh * dim + size_t(n) * vh * 2;
-        float * work = gdn_work_acquire(need, s);
+        float * work = pool.acquire_buf(dev, s, false, need);
         if (!work) throw std::runtime_error("Flash-Next GDN: workspace allocation failed");
+        pool.ensure_decode_reserve(dev, s);
         float * qk = work, * gates = work + size_t(n) * 2 * kh * dim;
         const bool sm80 = tqllm::has_mma_m16n8();  // of the current device
-        if (sm80 && dim == 128 && n >= 16)
+        const bool qkv_aligned16 = ((uintptr_t(qkv) | uintptr_t(qk)) & 15u) == 0u;
+        const bool st_aligned = ((uintptr_t(state) | uintptr_t(next)) & (state_f16 ? 7u : 15u)) == 0u;
+        if (sm80 && dim == 128 && n >= 16 && qkv_aligned16)
             fn_gdn_prep_gates4_k<<<dim3(unsigned((n + 3) / 4), unsigned(kh)), dim3(32, 4), 0, s>>>(qkv, qk, alpha, beta, neg_a, bias, gates, kh, vh, dim, n, eps);
         else
             fn_gdn_prep_gates_k<<<dim3(n, kh), 32, 0, s>>>(qkv, qk, alpha, beta, neg_a, bias, gates, kh, vh, dim, eps);
-        if (fast && sm80 && n >= 256 && (n + gdntc::C - 1) / gdntc::C <= 65535 && dim == 128 && vh == 2 * kh) {
+        if (fast && sm80 && n >= 256 && (n + gdntc::C - 1) / gdntc::C <= 65535 && dim == 128 && vh == 2 * kh && qkv_aligned16) {
             // the key-head kernel waits on every token: a wide card (188 SMs, 128 blocks) is not faster than a small one
             const int chunks = (n + gdntc::C - 1) / gdntc::C; const size_t nk = size_t(kh) * chunks, half_k = nk * 3 * gdntc::C * gdntc::S;
-            float * wb = gdn_ws_acquire(g_gdn_ws.wbuf, half_k / 2 + size_t(vh) * chunks * sizeof(gdntc::Coef) / 4, s);
+            float * wb = pool.acquire_buf(dev, s, true, half_k / 2 + size_t(vh) * chunks * sizeof(gdntc::Coef) / 4);
             if (!wb) throw std::runtime_error("Flash-Next GDN: workspace allocation failed");
             __half * kq = reinterpret_cast<__half *>(wb), * kt = kq + nk * 2 * gdntc::C * gdntc::S;
             auto * cf = reinterpret_cast<gdntc::Coef *>(kq + half_k);
@@ -855,55 +1063,34 @@ void fn_gdn(const float * qkv, const float * alpha, const float * beta, const fl
         }
         // the key-head kernel (fn_gdn_kh_k) for prefills of 64+ tokens at the Flash-Next shape (dim 128,
         // 2 or 3 value heads per key head: one launch walks the sub-chunk with the state in registers
-        if (g_gdn_kh > 0 && n >= 64 && dim == 128 && (vh == 2 * kh || vh == 3 * kh)) {
+        if (g_gdn_kh.load(std::memory_order_relaxed) > 0 && n >= 64 && dim == 128 && (vh == 2 * kh || vh == 3 * kh) &&
+            qkv_aligned16 && st_aligned) {
             if (sm80 && n >= 256 && vh == 2 * kh)
                 fn_gdn_kh_k<2, 16, 4, 16><<<unsigned(kh * (128 / 16)), dim3(16, 4), 0, s>>>(qkv, qk, gates, state, next, out, kh, vh, n, state_f16, grouped);
             else
                 fn_gdn_kh_k<1><<<unsigned(vh * (128 / gdnkh::CB)), dim3(gdnkh::CB, gdnkh::RG), 0, s>>>(qkv, qk, gates, state, next, out, kh, vh, n, state_f16, grouped);
             return;
         }
-        // from 64 tokens (tests may set another value; 0 = off) prefills use the chunked kernel (C 32, 32 value columns)
-        if (g_gdn_chunk_min < 0) g_gdn_chunk_min = 64;  // WY chunked path beats the per-token kernel from 64 tokens
-        const int chunk_min = g_gdn_chunk_min;
+        // from 64 tokens (tests may set another value; 0 = off) prefills use the WY chunked kernel (C 32 when shared
+        // memory opt-in fits ~73 KB, else C 16 in <= 48 KB; 32 value columns).
+        const int cfg_chunk = g_gdn_chunk_min.load(std::memory_order_relaxed);
+        const int chunk_min = cfg_chunk < 0 ? 64 : cfg_chunk;
         if (chunk_min > 0 && n >= chunk_min && dim <= 128 && dim % 32 == 0) {
-            constexpr int C = 32, VS = 32;
-            const size_t smem = (size_t(VS) * (dim + 1) + 2 * size_t(C) * (dim + 1) + 2 * C * C + size_t(C) * VS + 4 * C) * sizeof(float);
-            static tqllm_dev::PerDevice opt_in;
-            opt_in.raise(smem, [&] { tqllm_dev::set_dyn_smem(fn_gdn_chunk_k<C, VS>, int(smem), "fn_gdn_chunk_k<C, VS>"); });
-            const int chunks = (n + C - 1) / C;
-            const size_t gneed = size_t(kh) * chunks * 2 * C * C;
-            float * gram = gdn_ws_acquire(g_gdn_ws.gram, gneed, s);
-            if (!gram) throw std::runtime_error("GDN chunk: gram allocation failed");
-            constexpr bool wy = true;  // the WY form (739a8fb: 4K prefill 894.5 -> 958.6 tok/s, identical tokens)
-            if (wy) {  // parallel per-chunk WY terms, then the sequential state pass
-                const size_t per = size_t(vh) * chunks;
-                const size_t wneed = per * C * dim * 2 + per * C * C + per * C;
-                float * wbuf = gdn_ws_acquire(g_gdn_ws.wbuf, wneed, s);
-                if (!wbuf) throw std::runtime_error("GDN WY: allocation failed");
-                float * U = wbuf, * W = U + per * C * dim, * Mg = W + per * C * dim, * lg = Mg + per * C * C;
-                const size_t wsm = (3 * size_t(C) * (dim + 1) + 2 * size_t(C) * (C + 1) + 3 * C) * sizeof(float);
-                const size_t ssm = (size_t(VS) * (dim + 1) + 3 * size_t(C) * (dim + 1) + size_t(C) * (VS + 1) + size_t(C) * C + 2 * C) * sizeof(float);
-                static tqllm_dev::PerDevice wy_opt_in;
-                wy_opt_in.raise(ssm, [&] {
-                    tqllm_dev::set_dyn_smem(fn_gdn_wy_k<C>, int(wsm), "fn_gdn_wy_k<C>");
-                    tqllm_dev::set_dyn_smem(fn_gdn_seq_k<C, VS>, int(ssm), "fn_gdn_seq_k<C, VS>");
-                });
-                fn_gdn_wy_k<C><<<dim3(vh, chunks), 256, wsm, s>>>(qkv, qk, gates, U, W, Mg, lg, kh, vh, dim, n, grouped);
-                // Omega's sequential pass (gdn_seq_fast.cuh) at dim 128; else fn_gdn_seq_k
-                constexpr bool seq_fast = true;  // the fast sequential pass at dim 128
-                if (seq_fast && dim == 128) fn_gdn_seq_fast(qk, U, W, Mg, lg, state, next, out, kh, vh, dim, n, chunks, s, state_f16, grouped);
-                else fn_gdn_seq_k<C, VS><<<dim3(vh, dim / VS), 256, ssm, s>>>(qk, U, W, Mg, lg, state, next, out, kh, vh, dim, n, chunks, state_f16, grouped);
-                return;
+            constexpr int VS = 32;
+            const size_t ssm_c32 =
+                (size_t(VS) * (dim + 1) + 3 * size_t(32) * (dim + 1) + size_t(32) * (VS + 1) + 32u * 32u + 64u) * sizeof(float);
+            if (ssm_c32 <= tqllm_dev::smem_optin()) {
+                launch_gdn_wy<32, VS>(dev, qkv, qk, gates, state, next, out, kh, vh, dim, n, s, state_f16, grouped);
+            } else {
+                launch_gdn_wy<16, VS>(dev, qkv, qk, gates, state, next, out, kh, vh, dim, n, s, state_f16, grouped);
             }
-            const size_t gsmem = 2 * size_t(C) * (dim + 1) * sizeof(float);
-            fn_gdn_chunk_gram_k<C><<<dim3(kh, chunks), 256, gsmem, s>>>(qk, gram, kh, dim, n);
-            fn_gdn_chunk_k<C, VS><<<dim3(vh, dim / VS), 256, smem, s>>>(qkv, qk, gates, gram, state, next, out, kh, vh, dim, n, state_f16, grouped);
             return;
         }
         // value columns per warp (same per-column order: bit-identical): 8 on discrete cards; unified-memory GPUs (GB10)
         // stall on load latency with 192 blocks, so 2 (<= 4 tokens) / 4: GB10 4 tokens 79.5 -> 61.7 us, 8 tokens 117.8 -> 90.7
-        static const bool unified = [] { int dev = 0, on = 0; cudaGetDevice(&dev); return cudaDeviceGetAttribute(&on, cudaDevAttrIntegrated, dev) == cudaSuccess && on; }();
-        const int vpw = g_gdn_vpw ? g_gdn_vpw : tqllm::flashnext::gdn_vpw(tqllm::device_caps().cc, unified, n);
+        const bool unified = gdn_device_integrated(dev);
+        const int forced_vpw = g_gdn_vpw.load(std::memory_order_relaxed);
+        const int vpw = forced_vpw ? forced_vpw : tqllm::flashnext::gdn_vpw(tqllm::device_caps().cc, unified, n);
         auto go = [&](auto pc) {  // P = dim / 32 at compile time for dim 128 (as fn_gdn_multi)
             constexpr int P = decltype(pc)::value;
             if (vpw == 2) fn_gdn_main_k<2, P><<<dim3(vh, dim / 8), dim3(32, 4), 0, s>>>(qkv, qk, gates, state, next, out, kh, vh, dim, n, state_f16, grouped);
@@ -920,27 +1107,32 @@ void fn_gdn_prep_gates(const float * qkv, const float * alpha, const float * bet
         throw std::invalid_argument("Flash-Next GDN prep: invalid shape or pointer");
     fn_gdn_prep_gates_k<<<dim3(n, kh), 32, 0, s>>>(qkv, qk, alpha, beta, neg_a, bias, gates, kh, vh, dim, eps);
 }
-void fn_gdn_set_kh(int on) { g_gdn_kh = on; }
+void fn_gdn_set_kh(int on) { g_gdn_kh.store(on, std::memory_order_relaxed); }
 void fn_gdn_multi(const float * qkv, const float * alpha, const float * beta, const float * neg_a, const float * bias,
                   const GdnSeqs & seqs, float * out, int kh, int vh, int dim, float eps, cudaStream_t s, bool grouped) {
+    if (seqs.count <= 0 || seqs.count > GdnSeqs::kMax || kh <= 0 || vh <= 0 || vh % kh || dim < 32 || dim > 256 || dim % 32 ||
+        vh > 65535 || !std::isfinite(eps) || eps <= 0.f || !qkv || !alpha || !beta || !neg_a || !bias || !out)
+        throw std::invalid_argument("Flash-Next GDN (multi): invalid shape, pointer or epsilon");
     int rows = 0, nmax = 0;
     for (int q = 0; q < seqs.count; ++q) {
         if (seqs.n[q] <= 0 || seqs.off[q] != rows || !seqs.state[q] || !seqs.next[q])
             throw std::invalid_argument("Flash-Next GDN (multi): sequences must be contiguous, non-empty, with valid states");
         rows += seqs.n[q]; nmax = std::max(nmax, seqs.n[q]);
     }
-    if (seqs.count <= 0 || seqs.count > GdnSeqs::kMax || kh <= 0 || vh <= 0 || vh % kh || dim < 32 || dim > 256 || dim % 32 ||
-        vh > 65535 || (int64_t(2) * kh + vh) * dim * rows > std::numeric_limits<int>::max() || !std::isfinite(eps) || eps <= 0.f ||
-        !qkv || !alpha || !beta || !neg_a || !bias || !out)
+    if ((int64_t(2) * kh + vh) * dim * rows > std::numeric_limits<int>::max())
         throw std::invalid_argument("Flash-Next GDN (multi): invalid shape, pointer or epsilon");
+    const int dev = gdn_current_device();
+    auto & pool = gdn_ws_pool();
     const size_t need = size_t(rows) * 2 * kh * dim + size_t(rows) * vh * 2;
-    float * work = gdn_work_acquire(need, s);
+    float * work = pool.acquire_buf(dev, s, false, need);
     if (!work) throw std::runtime_error("Flash-Next GDN: workspace allocation failed");
+    pool.ensure_decode_reserve(dev, s);
     float * qk = work, * gates = work + size_t(rows) * 2 * kh * dim;
     // the row-wise prep and gates once for all rows (per row the same math as per sequence)
     fn_gdn_prep_gates_k<<<dim3(rows, kh), 32, 0, s>>>(qkv, qk, alpha, beta, neg_a, bias, gates, kh, vh, dim, eps);
-    static const bool unified = [] { int dev = 0, on = 0; cudaGetDevice(&dev); return cudaDeviceGetAttribute(&on, cudaDevAttrIntegrated, dev) == cudaSuccess && on; }();
-    const int vpw = g_gdn_vpw ? g_gdn_vpw : tqllm::flashnext::gdn_vpw(tqllm::device_caps().cc, unified, nmax, true);
+    const bool unified = gdn_device_integrated(dev);
+    const int forced_vpw = g_gdn_vpw.load(std::memory_order_relaxed);
+    const int vpw = forced_vpw ? forced_vpw : tqllm::flashnext::gdn_vpw(tqllm::device_caps().cc, unified, nmax, true);
     const unsigned z = unsigned(seqs.count);
     auto go = [&](auto pc) {  // P = dim / 32 at compile time for Flash-Next's dim 128 (same ops, fewer guarded steps)
         constexpr int P = decltype(pc)::value;
@@ -951,5 +1143,5 @@ void fn_gdn_multi(const float * qkv, const float * alpha, const float * beta, co
     };
     if (dim == 128) go(std::integral_constant<int, 4>{}); else go(std::integral_constant<int, 0>{});
 }
-void fn_gdn_set_vpw(int v) { g_gdn_vpw = v == 1 || v == 2 || v == 4 || v == 8 ? v : 0; }
+void fn_gdn_set_vpw(int v) { g_gdn_vpw.store(v == 1 || v == 2 || v == 4 || v == 8 ? v : 0, std::memory_order_relaxed); }
 }  // namespace tqllm_cuda

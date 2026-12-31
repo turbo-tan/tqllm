@@ -201,4 +201,48 @@ __device__ __forceinline__ const void * shared_ptr(uint32_t a) {
 #endif
 }
 
+__device__ __forceinline__ uint64_t global_timer_ticks() {
+#if defined(TQLLM_DEVICE_CODE) && !defined(__CUDACC__)
+    return tqllm_dev_global_timer_ticks();
+#else
+    unsigned long long t;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+    return uint64_t(t);
+#endif
+}
+
+__device__ __forceinline__ void spin_sleep_short() {
+#if defined(TQLLM_DEVICE_CODE) && !defined(__CUDACC__)
+    tqllm_dev_spin_sleep();
+#else
+    __nanosleep(100);
+#endif
+}
+
+inline uint64_t global_timer_ticks_for_seconds(unsigned seconds, cudaStream_t stream) {
+#if defined(TQLLM_DEVICE_CODE) && !defined(__CUDACC__)
+    return tqllm_dev_timer_ticks_for_seconds(seconds, stream);
+#else
+    (void) stream;
+    return uint64_t(seconds) * 1000000000ull;
+#endif
+}
+
+// System-coherent u32 store/load for device-host handoffs; CUDA callers pair these with __threadfence_system().
+__device__ __forceinline__ void store_sys_release_u32(uint32_t * p, uint32_t v) {
+#if defined(TQLLM_DEVICE_CODE) && !defined(__CUDACC__)
+    tqllm_dev_store_sys_release_u32(p, v);
+#else
+    *reinterpret_cast<volatile uint32_t *>(p) = v;
+#endif
+}
+
+__device__ __forceinline__ uint32_t load_sys_acquire_u32(const volatile uint32_t * p) {
+#if defined(TQLLM_DEVICE_CODE) && !defined(__CUDACC__)
+    return tqllm_dev_load_sys_acquire_u32(p);
+#else
+    return *p;
+#endif
+}
+
 }  // namespace tqllm_dev

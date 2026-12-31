@@ -1704,7 +1704,7 @@ void test_moe_and_gumbel_and_dsa() {
         CHECK(cudaDeviceSynchronize() == cudaSuccess);
         CHECK(d_out.download(1)[0] == ref_id);
     }
-    std::fprintf(stderr, "nemochonk-hip: moe_hip + dsa (128x4/8, 20K, 16/32x256 Split-K + BF16 WMMA prefill) + gumbel OK\n");
+    std::fprintf(stderr, "nemochonk-hip: moe + dsa (128x4/8, 20K, 16/32x256 Split-K + BF16 WMMA prefill) + gumbel OK\n");
 }
 
 void test_end_to_end_engine_parity() {

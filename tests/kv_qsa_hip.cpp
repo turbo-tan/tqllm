@@ -1087,6 +1087,65 @@ void test_gather_project_and_lru() {
         require(eq_bits(o1.download(), o2.download()),
                 std::string("QsaGather attention bit mismatch scan=") + (scan ? "1" : "0"));
     }
+    // Exact 1-level (<=256), 2-level (257..65536), and 3-level (>=65537) recursive exclusive-sum boundaries + growth.
+    {
+        tqllm_cuda::qsa_gather_set_scan(true);
+        const int max_c = 65537;
+        const size_t rb = 64u;
+        std::vector<uint8_t> hk_b(size_t(max_c) * rb), hv_b(size_t(max_c) * rb);
+        for (int c = 0; c < max_c; ++c) {
+            const uint32_t tag_k = uint32_t(c) * 2654435761u + 17u;
+            const uint32_t tag_v = uint32_t(c) * 2246822519u + 31u;
+            std::memcpy(&hk_b[size_t(c) * rb], &tag_k, 4);
+            std::memcpy(&hv_b[size_t(c) * rb], &tag_v, 4);
+        }
+        DevBuf<uint8_t> dk_b(hk_b.size()), dv_b(hv_b.size());
+        dk_b.upload(hk_b);
+        dv_b.upload(hv_b);
+        tqllm_cuda::QsaGather g_grow(128, rb);
+        auto check_scan_cells = [&](tqllm_cuda::QsaGather & g, int cells) {
+            const int tokens = 2, width = std::min(128, cells), first = cells - 1;
+            std::vector<int32_t> hp(size_t(tokens) * width);
+            std::vector<uint8_t> hv_m(hp.size(), 1);
+            std::vector<uint8_t> used(size_t(cells), 0);
+            for (int t = 0; t < tokens; ++t) {
+                for (int w = 0; w < width; ++w) {
+                    const int p = (w == 0) ? 0 : (w == 1) ? (first + t - 1) : ((w * 257 + t * 19) % (first + t));
+                    hp[size_t(t) * width + w] = p;
+                    hv_m[size_t(t) * width + w] = (w % 11 != 0) ? 1 : 0;
+                    if (hv_m[size_t(t) * width + w]) used[size_t(p)] = 1;
+                }
+            }
+            int expected_rows = 0;
+            std::vector<int32_t> cell_to_row(size_t(cells), -1);
+            for (int c = 0; c < cells; ++c) if (used[size_t(c)]) cell_to_row[size_t(c)] = expected_rows++;
+            DevBuf<int32_t> dp(hp.size());
+            DevBuf<uint8_t> dm(hv_m.size());
+            dp.upload(hp);
+            dm.upload(hv_m);
+            g.run(dp.p, dm.p, tokens, width, first, dk_b.p, dv_b.p, nullptr);
+            ck(cudaDeviceSynchronize(), "QsaGather scan boundary");
+            const auto got_pos = download_vec(g.positions(), hp.size());
+            const auto got_k = download_vec(static_cast<const uint8_t *>(g.keys()), size_t(expected_rows) * rb);
+            const auto got_v = download_vec(static_cast<const uint8_t *>(g.values()), size_t(expected_rows) * rb);
+            for (size_t i = 0; i < hp.size(); ++i) {
+                const int exp = hv_m[i] ? cell_to_row[size_t(hp[i])] : -1;
+                require(got_pos[i] == exp, "scan boundary compact index mismatch cells=" + std::to_string(cells));
+                if (exp >= 0) {
+                    require(std::memcmp(&got_k[size_t(exp) * rb], &hk_b[size_t(hp[i]) * rb], 4) == 0 &&
+                            std::memcmp(&got_v[size_t(exp) * rb], &hv_b[size_t(hp[i]) * rb], 4) == 0,
+                            "scan boundary row bytes mismatch cells=" + std::to_string(cells));
+                }
+            }
+        };
+        for (int cells : {256, 257, 65536, 65537}) {
+            tqllm_cuda::QsaGather g_exact(cells, rb);
+            check_scan_cells(g_exact, cells);
+            check_scan_cells(g_grow, cells);
+        }
+        check_scan_cells(g_grow, 128);
+        tqllm_cuda::qsa_gather_set_scan(false);
+    }
     tqllm_cuda::qsa_gather_set_scan(false);
 
     // 6d. 4-way LRU host-KV cache (both list and scan modes): eviction, non-pow2 sets, rewrite invalidation, shrink_shared

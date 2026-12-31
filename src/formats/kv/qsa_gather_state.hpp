@@ -8,7 +8,7 @@
 
 namespace tqllm_cuda {
 
-#ifdef __CUDACC__
+#if defined(__CUDACC__) || defined(TQLLM_DEVICE_CODE)
 #define TQLLM_QSA_HD __host__ __device__
 #else
 #define TQLLM_QSA_HD

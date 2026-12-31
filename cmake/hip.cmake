@@ -118,7 +118,7 @@ enable_language(HIP)
 
 # Guard against an LLVM 21 AMDGPUAttributorPass (AAPotentialValues) miscompilation that can fold single-store
 # workgroup-shared (addrspace(3)) scalar loads across __syncthreads() to the thread-local register (observed in
-# ds41_attn.cu::k_idx_topk on both gfx1100 and gfx1201; also protects moe_hip.hip::cpu_post_k and future kernels).
+# ds41_attn.cu::k_idx_topk on both gfx1100 and gfx1201; also protects moe.cu::cpu_post_k and future kernels).
 # Pass -nogpuinc -nogpulib so the probe does not depend on default ROCm install paths, and fail closed on Clang >= 21.
 list(GET CMAKE_HIP_ARCHITECTURES 0 _tq_hip_probe_arch)
 set(_tq_hip_probe_src "${CMAKE_CURRENT_BINARY_DIR}/tqllm_hip_flag_probe.hip")
@@ -157,7 +157,9 @@ set(TQLLM_HIP_CU_SOURCES
   src/core/attention_gen.cu
   src/core/common_kernels.cu
   src/core/norm_rope.cu
+  src/experts/moe.cu
   src/experts/moe_common.cu
+  src/formats/kv/qsa_gather.cu
   src/formats/weight/gsq_activation.cu
   src/formats/weight/mxfp4_transpose.cu
   src/spec/dflash.cu
@@ -171,6 +173,7 @@ set(TQLLM_HIP_CU_SOURCES
   src/models/deepseek/ds41/ds41_attn_mqa.cu
   src/models/deepseek/ds41/ds41_dspark_attn.cu
   src/models/deepseek/ds41/ds41_dspark_kernels.cu
+  src/models/qwen/qwen4exp/qwen4exp_gdn_fused.cu
   src/models/qwen/qwen4exp/qwen4exp_tree.cu
   src/models/qwen/qwen4exp/qwen4exp_gemv_r2.cu
   src/models/qwen/qwen4exp/qwen4exp_gemv_r4few.cu
@@ -193,6 +196,7 @@ set_source_files_properties(
 # -ffp-contract=on preserves single-expression FMA contraction (matching peer GEMV/GDN/attention TUs)
 # while keeping cross-call __fadd_rn(..., __fmul_rn(...)) uncontracted.
 set_source_files_properties(
+  src/models/qwen/qwen4exp/qwen4exp_gdn_fused.cu
   src/models/qwen/qwen4exp/qwen4exp_tree.cu
   src/models/qwen/qwen4exp/qwen4exp_gemv_r4seg.cu
   PROPERTIES COMPILE_OPTIONS "-ffp-contract=on"
@@ -256,7 +260,6 @@ set(TQLLM_HIP_SOURCES
   ${TQ_HIP_SRC}/kv_qsa_hip.hip
   ${TQ_HIP_SRC}/qsa_key_cache_hip.hip
   ${TQ_HIP_SRC}/qsa_select_hip.hip
-  ${TQ_HIP_SRC}/qsa_gather_hip.hip
   ${TQ_HIP_SRC}/fp_hip.hip
   ${TQ_HIP_SRC}/q8_hip.hip
   ${TQ_HIP_SRC}/q8_experts_hip.hip
@@ -276,12 +279,10 @@ set(TQLLM_HIP_SOURCES
   ${TQ_HIP_SRC}/fitq2_dense_lo_hip.hip
   ${TQ_HIP_SRC}/fitq2_dense_hi_hip.hip
   ${TQ_HIP_SRC}/fitq2_experts_hip.hip
-  ${TQ_HIP_SRC}/moe_hip.hip
   ${TQ_HIP_SRC}/models/qwen4exp/qwen4exp_hip.hip
   ${TQ_HIP_SRC}/models/qwen4exp/qwen4exp_embd_hip.hip
   ${TQ_HIP_SRC}/models/qwen4exp/qwen4exp_attn_hip.hip
   ${TQ_HIP_SRC}/models/qwen4exp/qwen4exp_gemv_hip.hip
-  ${TQ_HIP_SRC}/models/qwen4exp/qwen4exp_gdn_hip.hip
   ${TQ_HIP_SRC}/models/nemochonk/nemochonk_attn_hip.hip
   ${TQ_HIP_SRC}/models/ds41/ds41_idx_hip.hip
   ${TQ_HIP_SRC}/models/ds41/ds41_attn_mqa_hip.hip

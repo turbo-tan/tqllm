@@ -1221,47 +1221,124 @@ void test_moe() {
     int expected_res = 0;
     for (int s : sl) if (s >= 0) ++expected_res;
     check(total_out == expected_res, "moe_topk_dedup covers all resident assignments");
+    {
+        tqllm_cuda::moe_dedup_stats(nullptr);
+        unsigned long long dstats[3] = {123ull, 456ull, 789ull};
+        tqllm_cuda::moe_dedup_stats(dstats);
+        ck(cudaGetLastError(), "moe_dedup_stats cudaMemcpyFromSymbol");
+    }
 
-    // Non-finite logits safety: all-NaN and all--Inf logits must not OOB or produce negative/NaN weights.
+    // Non-finite logits safety (all-NaN, all--Inf, mixed +Inf) and unaligned fallback across E=64 and E=128
+    // (E=128 exercises route_topk_slots_256_f32_k warp-0 fast path; warp=false exercises block topk_k).
     {
         const float qnan = std::numeric_limits<float>::quiet_NaN();
         const float ninf = -std::numeric_limits<float>::infinity();
-        std::vector<float> bad_log(size_t(2) * (E + 1), qnan);
-        for (int i = 0; i < E + 1; ++i) bad_log[size_t(E + 1) + i] = ninf;
-        DevBuf<float> d_bad(bad_log.size()), d_bw(2 * K), d_bsw(2);
-        DevBuf<int> d_bi(2 * K), d_bs(2 * K);
-        d_bad.upload(bad_log);
-        tqllm_cuda::moe_topk(d_bad.p, d_bi.p, d_bw.p, d_bsw.p, E, K, 2, 1.0f, nullptr);
-        ck(cudaDeviceSynchronize(), "moe_topk non-finite sync");
-        auto bi = d_bi.download();
-        auto bw = d_bw.download();
-        for (int i = 0; i < 2 * K; ++i) {
-            check(bi[i] >= 0 && bi[i] < E, "moe_topk non-finite id in bounds");
-            check(std::isfinite(bw[i]) && bw[i] >= 0.0f, "moe_topk non-finite weight finite non-negative");
-        }
-        tqllm_cuda::moe_topk_slots(d_bad.p, dslots.p, d_bi.p, d_bs.p, d_bw.p, d_bsw.p, E, K, 2, 1.0f, 0, false, nullptr);
-        ck(cudaDeviceSynchronize(), "moe_topk_slots non-finite sync");
-        bi = d_bi.download();
-        bw = d_bw.download();
-        for (int i = 0; i < 2 * K; ++i) {
-            check(bi[i] >= 0 && bi[i] < E, "moe_topk_slots non-finite id in bounds");
-            check(std::isfinite(bw[i]) && bw[i] >= 0.0f, "moe_topk_slots non-finite weight finite non-negative");
-        }
-        std::vector<float> nan_x(H, qnan);
-        DevBuf<float> d_nx(H);
-        d_nx.upload(nan_x);
-        tqllm_cuda::moe_route_topk_slots_f32(dw.p, dws.p, d_nx.p, dlog2.p, dslots.p, dids2.p, drslots2.p, dwts2.p, dsw2.p,
-                                             E, H, K, 1.0f, 0, false, nullptr);
-        ck(cudaDeviceSynchronize(), "moe_route_topk_slots_f32 non-finite sync");
-        auto bi2 = dids2.download();
-        auto bw2 = dwts2.download();
-        for (int i = 0; i < K; ++i) {
-            check(bi2[i] >= 0 && bi2[i] < E, "moe_route_topk_slots_f32 non-finite id in bounds");
-            check(std::isfinite(bw2[i]) && bw2[i] >= 0.0f, "moe_route_topk_slots_f32 non-finite weight finite non-negative");
+        const float pinf = std::numeric_limits<float>::infinity();
+        for (int ee : {64, 128}) {
+            const size_t ue = static_cast<size_t>(ee);
+            std::vector<int> so(ue);
+            for (int i = 0; i < ee; ++i) so[size_t(i)] = (i % 3 == 0) ? -1 : i * 2;
+            std::vector<float> bad_log(size_t(3) * (ue + 1u), qnan);
+            for (int i = 0; i < ee + 1; ++i) bad_log[ue + 1u + size_t(i)] = ninf;
+            for (int i = 0; i < ee + 1; ++i) bad_log[size_t(2) * (ue + 1u) + size_t(i)] = float(i % 7) - 3.f;
+            bad_log[size_t(2) * (ue + 1u) + 5u] = pinf;
+            bad_log[size_t(2) * (ue + 1u) + 19u] = pinf;
+            DevBuf<float> d_bad(bad_log.size()), d_bw(size_t(3 * K)), d_bsw(3);
+            DevBuf<int> d_so(ue), d_bi(size_t(3 * K)), d_bs(size_t(3 * K));
+            d_bad.upload(bad_log); d_so.upload(so);
+            for (bool warp : {true, false}) {
+                tqllm_cuda::moe_topk_variant(d_bad.p, d_bi.p, d_bw.p, d_bsw.p, ee, K, 3, 1.0f, warp, nullptr);
+                ck(cudaDeviceSynchronize(), "moe_topk_variant non-finite sync");
+                auto bi = d_bi.download();
+                auto bw = d_bw.download();
+                for (int i = 0; i < 3 * K; ++i) {
+                    check(bi[i] >= 0 && bi[i] < ee, "moe_topk_variant non-finite id in bounds");
+                    check(std::isfinite(bw[i]) && bw[i] >= 0.0f, "moe_topk_variant non-finite weight finite non-negative");
+                }
+            }
+            tqllm_cuda::moe_topk_slots(d_bad.p, d_so.p, d_bi.p, d_bs.p, d_bw.p, d_bsw.p, ee, K, 3, 1.0f, 0, false, nullptr);
+            ck(cudaDeviceSynchronize(), "moe_topk_slots non-finite sync");
+            auto bi = d_bi.download();
+            auto bs = d_bs.download();
+            auto bw = d_bw.download();
+            for (int i = 0; i < 3 * K; ++i) {
+                check(bi[i] >= 0 && bi[i] < ee && bs[i] == so[size_t(bi[i])], "moe_topk_slots non-finite id/slot");
+                check(std::isfinite(bw[i]) && bw[i] >= 0.0f, "moe_topk_slots non-finite weight");
+            }
+            auto wg = rand_vec(ee * H, 710 + ee, 0.4f);
+            auto xp = rand_vec(H + 4, 711 + ee, 0.4f);
+            DevBuf<float> dwg(wg.size()), dxp(xp.size()), dl_a(ee + 1), dl_b(ee + 1), dw_a(K), dw_b(K), dsw_a(1), dsw_b(1);
+            DevBuf<int> di_a(K), di_b(K), ds_a(K), ds_b(K);
+            dwg.upload(wg); dxp.upload(xp);
+            // Unaligned x = dxp.p + 1 takes fallback; must match split moe_router_f32 + moe_topk_slots.
+            tqllm_cuda::moe_router_f32(dwg.p, dws.p, dxp.p + 1, dl_a.p, H, ee, 1, nullptr);
+            tqllm_cuda::moe_topk_slots(dl_a.p, d_so.p, di_a.p, ds_a.p, dw_a.p, dsw_a.p, ee, K, 1, 1.0f, 0, false, nullptr);
+            tqllm_cuda::moe_route_topk_slots_f32(dwg.p, dws.p, dxp.p + 1, dl_b.p, d_so.p, di_b.p, ds_b.p, dw_b.p, dsw_b.p,
+                                                 ee, H, K, 1.0f, 0, false, nullptr);
+            ck(cudaDeviceSynchronize(), "moe_route_topk_slots_f32 unaligned fallback sync");
+            check(di_a.download() == di_b.download() && ds_a.download() == ds_b.download(),
+                  "moe_route_topk_slots_f32 unaligned fallback parity");
+            // Aligned NaN input hits route_topk_slots_256_f32_k directly (including E=128 warp-0 fast path).
+            std::vector<float> nan_x(H, qnan);
+            DevBuf<float> d_nx(H);
+            d_nx.upload(nan_x);
+            tqllm_cuda::moe_route_topk_slots_f32(dwg.p, dws.p, d_nx.p, dl_b.p, d_so.p, di_b.p, ds_b.p, dw_b.p, dsw_b.p,
+                                                 ee, H, K, 1.0f, 0, false, nullptr);
+            ck(cudaDeviceSynchronize(), "moe_route_topk_slots_f32 non-finite sync");
+            auto bi2 = di_b.download(), bs2 = ds_b.download();
+            auto bw2 = dw_b.download();
+            for (int i = 0; i < K; ++i) {
+                check(bi2[i] >= 0 && bi2[i] < ee && bs2[i] == so[size_t(bi2[i])],
+                      "moe_route_topk_slots_f32 non-finite id/slot in bounds");
+                check(std::isfinite(bw2[i]) && bw2[i] >= 0.0f,
+                      "moe_route_topk_slots_f32 non-finite weight finite non-negative");
+            }
         }
     }
 
-    std::printf("ok: moe (router + route_topk_slots + dedup + non-finite)\n");
+    // logits_filter_exp with n = 40 > 32 (exercises logits_filter_init_k stride loop) eagerly + under HIP graph replay.
+    {
+        constexpr int V2 = 1024, N2 = 40, kMax2 = 128;
+        constexpr float temp2 = 0.7f, min_p2 = 1e-4f;
+        const float delta2 = std::log(min_p2) * temp2;
+        std::vector<float> hl2(size_t(N2) * V2);
+        std::vector<int> exp_cnt2(N2, 0);
+        for (int r = 0; r < N2; ++r) {
+            float * row = hl2.data() + size_t(r) * V2;
+            for (int v = 0; v < V2; ++v) row[v] = -25.f + 0.01f * float((v * 13 + r * 7) % 100);
+            const int peak = (r * 23 + 11) % V2;
+            row[peak] = 4.0f + 0.05f * float(r);
+            row[(peak + 17) % V2] = row[peak] - 1.5f;
+            float mx = row[0];
+            for (int v = 1; v < V2; ++v) mx = std::max(mx, row[v]);
+            const float cut = mx + delta2;
+            for (int v = 0; v < V2; ++v) if (row[v] > cut) ++exp_cnt2[r];
+        }
+        DevBuf<float> dl2(hl2.size()), dp2(size_t(N2) * kMax2);
+        DevBuf<int> drm2(N2), did2(size_t(N2) * kMax2), dc2(N2);
+        dl2.upload(hl2);
+        cudaStream_t st = nullptr;
+        ck(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking), "logits_filter_exp stream");
+        tqllm_cuda::logits_filter_exp(dl2.p, V2, N2, temp2, min_p2, drm2.p, dp2.p, did2.p, dc2.p, kMax2, st);
+        ck(cudaStreamSynchronize(st), "logits_filter_exp eager sync");
+        check(dc2.download() == exp_cnt2, "logits_filter_exp n=40 eager counts");
+
+        cudaGraph_t gr = nullptr;
+        cudaGraphExec_t ge = nullptr;
+        ck(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal), "logits_filter_exp capture begin");
+        tqllm_cuda::logits_filter_exp(dl2.p, V2, N2, temp2, min_p2, drm2.p, dp2.p, did2.p, dc2.p, kMax2, st);
+        ck(cudaStreamEndCapture(st, &gr), "logits_filter_exp capture end");
+        ck(cudaGraphInstantiate(&ge, gr, 0), "logits_filter_exp instantiate");
+        ck(cudaGraphDestroy(gr), "logits_filter_exp destroy graph");
+        ck(cudaMemsetAsync(dc2.p, 0x7f, size_t(N2) * sizeof(int), st), "logits_filter_exp poison");
+        ck(cudaGraphLaunch(ge, st), "logits_filter_exp replay");
+        ck(cudaStreamSynchronize(st), "logits_filter_exp replay sync");
+        check(dc2.download() == exp_cnt2, "logits_filter_exp n=40 graph replay counts");
+        (void) cudaGraphExecDestroy(ge);
+        (void) cudaStreamDestroy(st);
+    }
+
+    std::printf("ok: moe (router + route_topk_slots + dedup + non-finite + logits_filter)\n");
 }
 
 // 8. DFlash2 + attention_gen + topk16_big + argmax_cols

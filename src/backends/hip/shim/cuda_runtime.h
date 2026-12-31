@@ -41,6 +41,7 @@ using cudaFuncAttributes = hipFuncAttributes;
 using cudaPointerAttributes = hipPointerAttribute_t;
 using cudaStreamCaptureStatus = hipStreamCaptureStatus;
 using cudaStreamCaptureMode = hipStreamCaptureMode;
+using cudaMemcpyKind = hipMemcpyKind;
 
 struct cudaGraphExecUpdateResultInfo {
     hipGraphExecUpdateResult result = hipGraphExecUpdateSuccess;
@@ -885,13 +886,28 @@ inline cudaError_t cudaGraphLaunch(cudaGraphExec_t exec, cudaStream_t s) {
 #define cudaMemcpy hipMemcpy
 #define cudaMemcpyAsync hipMemcpyAsync
 #define cudaMemcpy2DAsync hipMemcpy2DAsync
+inline cudaError_t cudaMemcpyFromSymbol(void * dst, const void * symbol, size_t count, size_t offset = 0,
+                                        cudaMemcpyKind kind = cudaMemcpyDeviceToHost) {
+    return hipMemcpyFromSymbol(dst, symbol, count, offset, kind);
+}
+template <class T>
+inline cudaError_t cudaMemcpyFromSymbol(void * dst, const T & symbol, size_t count, size_t offset = 0,
+                                        cudaMemcpyKind kind = cudaMemcpyDeviceToHost) {
+    return hipMemcpyFromSymbol(dst, static_cast<const void *>(&symbol), count, offset, kind);
+}
 #define cudaGetDevice hipGetDevice
 #define cudaSetDevice hipSetDevice
 #define cudaGetDeviceCount hipGetDeviceCount
 #define cudaGetDeviceProperties hipGetDeviceProperties
 #define cudaDeviceGetAttribute hipDeviceGetAttribute
 #define cudaFuncGetAttributes hipFuncGetAttributes
-#define cudaFuncSetAttribute hipFuncSetAttribute
+inline cudaError_t cudaFuncSetAttribute(const void * func, hipFuncAttribute attr, int value) {
+    return hipFuncSetAttribute(func, attr, value);
+}
+template <class T>
+inline cudaError_t cudaFuncSetAttribute(T * func, hipFuncAttribute attr, int value) {
+    return hipFuncSetAttribute(reinterpret_cast<const void *>(func), attr, value);
+}
 #define cudaOccupancyMaxActiveBlocksPerMultiprocessor hipOccupancyMaxActiveBlocksPerMultiprocessor
 #define cudaDeviceGetPCIBusId hipDeviceGetPCIBusId
 #define cudaDeviceGetStreamPriorityRange hipDeviceGetStreamPriorityRange
@@ -922,6 +938,32 @@ inline cudaError_t cudaGraphLaunch(cudaGraphExec_t exec, cudaStream_t s) {
 #define cudaEventElapsedTime hipEventElapsedTime
 #define cudaGraphDestroy hipGraphDestroy
 #define cudaGraphGetNodes hipGraphGetNodes
+
+inline uint64_t tqllm_dev_timer_ticks_for_seconds(unsigned seconds, cudaStream_t stream) {
+    const uint64_t fallback = uint64_t(seconds) * 100000000ull;  // 100 MHz wall-clock default
+    int dev = -1;
+    const cudaStream_t ns = tqllm_hip_shim::normalize_stream(stream);
+    if (ns && ns != hipStreamPerThread && ns != hipStreamLegacy) {
+        hipDevice_t sdev = -1;
+        const hipError_t de = hipStreamGetDevice(ns, &sdev);
+        if (de != hipSuccess) {
+            (void) hipGetLastError();
+            return fallback;
+        }
+        dev = static_cast<int>(sdev);
+    } else {
+        const hipError_t de = hipGetDevice(&dev);
+        if (de != hipSuccess) {
+            (void) hipGetLastError();
+            return fallback;
+        }
+    }
+    int khz = 0;
+    const hipError_t ae = hipDeviceGetAttribute(&khz, hipDeviceAttributeWallClockRate, dev);
+    if (ae == hipSuccess && khz > 0) return uint64_t(khz) * 1000ull * uint64_t(seconds);
+    if (ae != hipSuccess) (void) hipGetLastError();
+    return fallback;
+}
 
 #if defined(__HIPCC__)
 #if defined(__HIP_DEVICE_COMPILE__)
@@ -1123,5 +1165,31 @@ __device__ __forceinline__ uint4 __ldcv(const uint4 * p) {
     const uint64_t lo = __hip_atomic_load(q + 0, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
     const uint64_t hi = __hip_atomic_load(q + 1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
     return make_uint4(uint32_t(lo), uint32_t(lo >> 32), uint32_t(hi), uint32_t(hi >> 32));
+}
+// Device-scope L2-coherent load/store shims matching CUDA __ldcg / __stcg for float*.
+__device__ __forceinline__ float __ldcg(const float * p) {
+    return __hip_atomic_load(const_cast<float *>(p), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+}
+__device__ __forceinline__ void __stcg(float * p, float v) {
+    __hip_atomic_store(p, v, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+}
+// Wall-clock timer, short spin sleep, and system-scoped release/acquire helpers for shared .cu kernels.
+__device__ __forceinline__ uint64_t tqllm_dev_global_timer_ticks() {
+#if defined(__HIP_DEVICE_COMPILE__)
+    return static_cast<uint64_t>(wall_clock64());
+#else
+    return 0ull;
+#endif
+}
+__device__ __forceinline__ void tqllm_dev_spin_sleep() {
+#if defined(__HIP_DEVICE_COMPILE__)
+    __builtin_amdgcn_s_sleep(2);
+#endif
+}
+__device__ __forceinline__ void tqllm_dev_store_sys_release_u32(uint32_t * p, uint32_t v) {
+    __hip_atomic_store(p, v, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+}
+__device__ __forceinline__ uint32_t tqllm_dev_load_sys_acquire_u32(const volatile uint32_t * p) {
+    return __hip_atomic_load(const_cast<uint32_t *>(p), __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
 }
 #endif
