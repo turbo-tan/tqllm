@@ -7,6 +7,7 @@
 #include <fstream>
 #include <iterator>
 #include <regex>
+#include "hf/hf_folder.hpp"
 #include "debug.hpp"
 #include "device_free.hpp"
 #include "fn_engine.hpp"
@@ -79,10 +80,11 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
     require(nslots <= 128, "Flash-Next serves up to --np 128");
     auto & f = f_;
     const bool is_fitq = fitq::is_fitq_source(manifest);
-    const bool is_gguf = std::filesystem::path(manifest).extension() == ".gguf";
+    const bool is_folder = tqllm::hf_folder_arch(manifest) == "qwen4exp" && tqllm::hf_folder_exl3(manifest);
+    const bool is_gguf = is_folder || std::filesystem::path(manifest).extension() == ".gguf";
     bool slots_given = false;
     if (is_fitq || is_gguf) {
-        f.ggufs = is_fitq ? std::vector<std::string>{manifest} : tqllm::gguf_split_paths(manifest);
+        f.ggufs = is_fitq || is_folder ? std::vector<std::string>{manifest} : tqllm::gguf_split_paths(manifest);
         if (is_fitq) f.drafts = 0;
         slots_given = true; f.slots_auto = true; f.slots = kAutoStartSlots;
     } else {
@@ -584,6 +586,9 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
         }
         tqllm::size_rate_group_slots(*f.cache, l, stack, c.topk, c.topk * (std::max(0, group_drafts) + 1) * int(slots_.size()));
     }
+    for (int l = 0; l < c.layers; ++l)  // padded slots: what each expert's slot holds
+        for (int p = 0; p < 3; ++p)
+            if (const auto lay = checkpoint.expert_layouts(l, p)) f.cache->set_expert_layouts(l, p, lay);
     ::apply_layer_slots(*f.cache, f.experts, f.slots, f.layer_slots, slots_.size() > 1 ? int(slots_.size()) * c.topk : 0);
     int tier_warmed = 0;
     if (f.tier) {

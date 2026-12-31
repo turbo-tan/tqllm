@@ -1,0 +1,153 @@
+// The parts of an EXL3 folder no kernel reads as stored, decoded on the host: a trellis matrix as plain values, and the two
+// kinds of 8-bit row tables (x3_decode.hpp has the format).
+#include "hf_folder.hpp"
+#include "os_file.hpp"
+#include "x3_decode.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <cstring>
+#include <stdexcept>
+#include <thread>
+
+namespace tqllm {
+
+uint16_t hf_to_bf16(float f) { uint32_t u; std::memcpy(&u, &f, 4); return uint16_t((u + 0x7fffu + ((u >> 16) & 1u)) >> 16); }
+uint16_t hf_to_f16(float f) {  // round to nearest even (dequantised values; not on the exact path)
+    uint32_t u; std::memcpy(&u, &f, 4);
+    const uint32_t sign = (u >> 16) & 0x8000u; int e = int((u >> 23) & 0xff) - 127; uint32_t m = u & 0x7fffffu;
+    if (e > 15) return uint16_t(sign | 0x7c00u);
+    if (e < -24) return uint16_t(sign);
+    if (e < -14) { m |= 0x800000u; const int sh = -1 - e; uint32_t r = m >> sh; if ((m >> (sh - 1)) & 1u && ((m & ((1u << (sh - 1)) - 1)) || (r & 1u))) ++r; return uint16_t(sign | r); }
+    uint32_t r = uint32_t(e + 15) << 10 | m >> 13; const uint32_t rem = m & 0x1fffu;
+    if (rem > 0x1000u || (rem == 0x1000u && (r & 1u))) ++r;
+    return uint16_t(sign | r);
+}
+
+std::function<std::vector<char>()> hf_reorder_columns(std::function<std::vector<char>()> make, HfBlockOrder cols, uint64_t n, uint64_t es) {
+    if (!cols.block || cols.offset > n || cols.order.size() > (n - cols.offset) / cols.block) throw std::runtime_error("hf: column blocks beyond the matrix");
+    for (uint32_t b : cols.order) if (b >= cols.order.size()) throw std::runtime_error("hf: column block out of range");
+    return [make = std::move(make), cols = std::move(cols), n, es] {
+        auto v = make();
+        const size_t row = size_t(n * es), at = size_t(cols.offset * es), block = size_t(cols.block * es);
+        std::vector<char> old(row);
+        for (size_t r = 0; r + row <= v.size(); r += row) {
+            std::memcpy(old.data(), v.data() + r, row);
+            for (size_t b = 0; b < cols.order.size(); ++b) std::memcpy(v.data() + r + at + b * block, old.data() + at + cols.order[b] * block, block);
+        }
+        return v;
+    };
+}
+
+GgufTensor HfFolder::trellis_values(const std::string & m, uint32_t type, const HfBlockOrder & row_order, const HfBlockOrder & col_order,
+                                    uint64_t row0, uint64_t nrows) const {
+    if (!has(m + ".mul1")) throw std::runtime_error("hf: " + m + " is a trellis matrix without the mul1 codebook marker");
+    const SafeTensor tr = at(m + ".trellis"), suh = at(m + ".suh"), svh = at(m + ".svh");
+    if (tr.dtype != "I16" || tr.shape.size() != 3 || suh.dtype != "F16" || svh.dtype != "F16")
+        throw std::runtime_error("hf: " + m + " trellis / suh / svh dtype");
+    const uint64_t cols = tr.shape[0] * 16, rows = tr.shape[1] * 16, words = tr.shape[2], n = nrows ? nrows : rows - row0;
+    if (!cols || !rows || cols % 128 || rows % 128 || words % 8 || words < 16 || words > 128 || suh.bytes != cols * 2 ||
+        svh.bytes != rows * 2 || tr.bytes != cols / 16 * (rows / 16) * words * 2 || row0 > rows || n > rows - row0)
+        throw std::runtime_error("hf: " + m + " trellis shape");
+    const uint64_t es = type == GGML_F32 ? 4 : 2;
+    GgufTensor t; t.type = type; t.ne = {cols, n}; t.bytes = cols * n * es;
+    t.make = [=] {
+        const auto T = safetensors_read(tr), U = safetensors_read(suh), V = safetensors_read(svh);
+        auto source = [](const HfBlockOrder & o, uint64_t i) -> uint64_t {  // element i of the result is stored element ..
+            if (o.order.empty() || i < o.offset || (i - o.offset) / o.block >= o.order.size()) return i;
+            return o.offset + uint64_t(o.order[(i - o.offset) / o.block]) * o.block + (i - o.offset) % o.block;
+        };
+        std::vector<uint64_t> from(cols); for (uint64_t c = 0; c < cols; ++c) from[c] = source(col_order, c);
+        std::vector<std::vector<uint64_t>> to(rows / 128);  // stored 128-row block -> result rows it holds
+        for (uint64_t r = 0; r < n; ++r) to[source(row_order, row0 + r) / 128].push_back(r);
+        std::vector<char> out(size_t(cols * n * es));
+        std::atomic<size_t> next{0}; std::vector<std::thread> pool;
+        for (unsigned i = 0; i < std::max(1u, std::min(16u, std::thread::hardware_concurrency())); ++i) pool.emplace_back([&] {
+            std::vector<float> f(128 * cols);
+            for (size_t b; (b = next++) < to.size();) {
+                if (to[b].empty()) continue;
+                x3dec::rows128(reinterpret_cast<const uint16_t *>(T.data()), reinterpret_cast<const uint16_t *>(U.data()),
+                               reinterpret_cast<const uint16_t *>(V.data()), int(rows), int(cols), int(words), int(b), f.data());
+                for (uint64_t r : to[b]) {
+                    const float * src = f.data() + (source(row_order, row0 + r) % 128) * cols; char * dst = out.data() + r * cols * es;
+                    for (uint64_t c = 0; c < cols; ++c) {
+                        const float v = src[from[c]];
+                        if (type == GGML_F32) std::memcpy(dst + 4 * c, &v, 4);
+                        else { const uint16_t h = type == GGML_BF16 ? hf_to_bf16(v) : hf_to_f16(v); std::memcpy(dst + 2 * c, &h, 2); }
+                    }
+                }
+            }
+        });
+        for (auto & th : pool) th.join();
+        return out;
+    };
+    return t;
+}
+
+GgufTensor HfFolder::rotated_table(const std::string & m) const {
+    const SafeTensor tr = at(m + ".trellis"), sg = at(m + ".signs");
+    constexpr uint64_t kWords = 129, kGroup = 256;  // a group: its scale and 256 bytes
+    if (tr.dtype != "I16" || tr.shape.size() != 2 || !tr.shape[0] || !tr.shape[1] || tr.shape[1] % kWords)
+        throw std::runtime_error("hf: " + m + ".trellis is not an 8-bit rotated table");
+    const uint64_t rows = tr.shape[0], groups = tr.shape[1] / kWords, stride = tr.shape[1] * 2, cols = groups * kGroup;
+    if (tr.bytes / stride != rows || tr.bytes % stride || sg.dtype != "F16" || sg.bytes != cols * 2)
+        throw std::runtime_error("hf: " + m + " trellis / signs size");
+    auto file = std::make_shared<os::MappedFile>(tr.file);
+    if (tr.begin > file->size() || tr.bytes > file->size() - tr.begin) throw std::runtime_error("hf: " + m + " ends before its data");
+    auto signs = std::make_shared<std::vector<char>>(safetensors_read(sg));
+    GgufTensor t; t.type = GGML_F32; t.ne = {cols, rows}; t.bytes = rows * cols * 4; t.file = tr.file;
+    t.gather = [=, begin = tr.begin](const std::vector<uint64_t> & want, float * out) {
+        std::vector<uint16_t> row(stride / 2);
+        for (size_t i = 0; i < want.size(); ++i) {
+            if (want[i] >= rows) throw std::runtime_error("hf: token table row out of range");
+            std::memcpy(row.data(), file->data() + begin + want[i] * stride, size_t(stride));
+            for (uint64_t g = 0; g < groups; ++g)
+                x3dec::rotated_row(row.data() + g * kWords, reinterpret_cast<const uint16_t *>(signs->data()) + g * kGroup, out + i * cols + g * kGroup);
+        }
+    };
+    t.make = [gather = t.gather, rows, cols] {
+        std::vector<uint64_t> all(static_cast<size_t>(rows)); for (uint64_t r = 0; r < rows; ++r) all[size_t(r)] = r;
+        std::vector<char> out(size_t(rows * cols * 4)); gather(all, reinterpret_cast<float *>(out.data()));
+        return out;
+    };
+    return t;
+}
+
+GgufTensor HfFolder::ng8_table(const std::string & file, const std::string & prefix) const {
+    const auto index = safetensors_index_file(dir_ / file);
+    auto get = [&](const std::string & n) -> const SafeTensor & {
+        const auto it = index.find(prefix + n);
+        if (it == index.end()) throw std::runtime_error("hf: " + file + " has no " + prefix + n);
+        return it->second;
+    };
+    const SafeTensor & hb = get("head_bias"), & ho = get("head_offsets");
+    if (hb.dtype != "F16" || hb.shape.size() != 2 || hb.shape[1] != 128 || ho.dtype != "I64" || ho.bytes != hb.shape[0] * 8)
+        throw std::runtime_error("hf: " + file + " head_bias / head_offsets");
+    auto shards = std::make_shared<std::vector<SafeTensor>>();
+    uint64_t rows = 0;
+    for (int i = 0; index.count(prefix + "shard_" + std::to_string(i) + ".trellis"); ++i) {
+        const SafeTensor & s = get("shard_" + std::to_string(i) + ".trellis");
+        if (s.dtype != "I16" || s.shape.size() != 2 || s.shape[1] != 65 || (i && s.shape != shards->front().shape))
+            throw std::runtime_error("hf: " + file + " is not a K8 row table");
+        shards->push_back(s); rows += s.shape[0];
+    }
+    if (shards->empty()) throw std::runtime_error("hf: " + file + " holds no shard");
+    auto bias = std::make_shared<std::vector<char>>(safetensors_read(hb));
+    const auto raw = safetensors_read(ho);
+    auto offsets = std::make_shared<std::vector<uint64_t>>(raw.size() / 8); std::memcpy(offsets->data(), raw.data(), raw.size());
+    auto map = std::make_shared<os::MappedFile>((dir_ / file).string());
+    GgufTensor t; t.type = GGML_F16; t.ne = {128, rows}; t.bytes = rows * 130;  // the stored size
+    t.gather = [=](const std::vector<uint64_t> & want, float * out) {
+        const uint64_t per = shards->front().shape[0];
+        for (size_t i = 0; i < want.size(); ++i) {
+            const size_t head = size_t(std::upper_bound(offsets->begin(), offsets->end(), want[i]) - offsets->begin()) - 1;
+            uint16_t row[65]; std::memcpy(row, map->data() + (*shards)[want[i] / per].begin + want[i] % per * 130, 130);
+            x3dec::ng8_row(row, reinterpret_cast<const uint16_t *>(bias->data()) + head * 128, out + i * 128);
+        }
+    };
+    t.warm = [](int) { return size_t(0); };  // read on demand from the page cache
+    t.make = []() -> std::vector<char> { throw std::runtime_error("hf: a row-gathered table is read by row (gather_rows), not whole"); };
+    return t;
+}
+
+}  // namespace tqllm

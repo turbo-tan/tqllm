@@ -81,6 +81,86 @@ std::vector<bool> qwen4_exp_metadata(const HfFolder & h, GgufFile & f, const std
     return full;
 }
 
+namespace {
+// An exl3 folder in the checkpoint's own layout (transformers names, zero-centred RMSNorms, one module per expert): each
+// matrix as stored (exl3 or plain, chosen per module), experts of mixed width in padded slots, the K8 per-layer table by
+// row. The trunk only: the MTP block is not mapped.
+void map_exl3(const HfFolder & h, GgufFile & f, const std::string & P, const std::string & LM, const std::vector<bool> & full) {
+    auto & T = f.tensors;
+    const uint64_t kh = uint64_t(h.num("linear_num_key_heads")), vh = uint64_t(h.num("linear_num_value_heads"));
+    const uint64_t hd = uint64_t(h.num("linear_value_head_dim")), qk = 2 * kh * uint64_t(h.num("linear_key_head_dim"));
+    HfBlockOrder heads; for (uint64_t j = 0; j < vh; ++j) heads.order.push_back(uint32_t((j % kh) * (vh / kh) + j / kh));
+    auto order = [&](uint64_t block, uint64_t offset) { HfBlockOrder o = heads; o.block = block; o.offset = offset; return o; };
+    auto matrix = [&](const std::string & m, const HfBlockOrder & r = {}, const HfBlockOrder & c = {}) { return h.matrix(m, r, c); };
+    auto norm = [&](const std::string & n) { return h.norm(n + ".weight", true); };
+    auto same = [&](const std::string & n) { return h.dequant(n, GGML_BF16); };
+    auto rows_bf16 = [&](const std::string & m, uint64_t row0, uint64_t n) {  // rows of an exl3 or plain matrix
+        return h.has(m + ".trellis") ? h.trellis_values(m, GGML_BF16, {}, {}, row0, n) : h.dequant(m, GGML_BF16, {}, row0, n);
+    };
+    T["token_embd.weight"] = h.has(P + "embed_tokens.trellis") ? h.rotated_table(P + "embed_tokens") : h.plain(P + "embed_tokens.weight");
+    T["output.weight"] = matrix(LM);
+    const std::string mix = P + "hyper_connection_mixer.";
+    T["output_hc_down.weight"] = same(mix + "input_mix_weight_down");
+    T["output_hc_up.weight"] = same(mix + "input_mix_weight_up");
+    T["output_hc_norm.weight"] = norm(mix + "hc_norm");
+    const int experts = int(h.num("num_experts"));
+    for (size_t l = 0; l < full.size(); ++l) {
+        const std::string s = P + "layers." + std::to_string(l) + ".", d = "blk." + std::to_string(l) + ".";
+        for (const char * part : {"attn", "mlp"}) {
+            const std::string hc = s + part + "_hyper_connection.", g = d + "hc_" + (part[0] == 'a' ? "attn" : "ffn") + "_";
+            T[g + "down.weight"] = same(hc + "input_mix_weight_down");
+            T[g + "up.weight"] = same(hc + "input_mix_weight_up");
+            T[g + "inject.weight"] = same(hc + "block_inject_weight");
+            T[g + "norm.weight"] = norm(hc + "hc_norm");
+        }
+        if (full[l]) {
+            const std::string a = s + "self_attn.", ix = a + "indexer.";
+            T[d + "attn_q.weight"] = matrix(a + "q_proj");
+            T[d + "attn_k.weight"] = matrix(a + "k_proj");
+            T[d + "attn_v.weight"] = matrix(a + "v_proj");
+            T[d + "attn_output.weight"] = matrix(a + "o_proj");
+            T[d + "attn_q_norm.weight"] = norm(a + "q_norm");
+            T[d + "attn_k_norm.weight"] = norm(a + "k_norm");
+            const uint64_t iq = uint64_t(h.num("indexer_n_heads") * h.num("indexer_head_dim")), ik = uint64_t(h.num("indexer_head_dim"));
+            T[d + "indexer.q_proj.weight"] = rows_bf16(ix + "index_qk_proj", 0, iq);
+            T[d + "indexer.k_proj.weight"] = rows_bf16(ix + "index_qk_proj", iq, ik);
+            T[d + "indexer.q_norm.weight"] = norm(ix + "q_layernorm");
+            T[d + "indexer.k_norm.weight"] = norm(ix + "k_layernorm");
+        } else {
+            const std::string la = s + "linear_attn.";
+            T[d + "attn_qkv.weight"] = matrix(la + "in_proj_qkv", order(hd, qk));
+            T[d + "attn_gate.weight"] = matrix(la + "in_proj_z", order(hd, 0));
+            T[d + "ssm_out.weight"] = matrix(la + "out_proj", {}, order(hd, 0));
+            T[d + "ssm_alpha.weight"] = h.dequant(la + "in_proj_a", GGML_BF16, order(1, 0));
+            T[d + "ssm_beta.weight"] = h.dequant(la + "in_proj_b", GGML_BF16, order(1, 0));
+            T[d + "ssm_a"] = h.values(la + "A_log", GGML_F32, {vh}, neg_exp, order(1, 0));
+            T[d + "ssm_dt.bias"] = h.values(la + "dt_bias", GGML_F32, {vh}, nullptr, order(1, 0));
+            const auto & conv = h.at(la + "conv1d.weight");
+            T[d + "ssm_conv1d.weight"] = h.values(la + "conv1d.weight", GGML_F32, {conv.shape[0], conv.shape.back()}, nullptr, order(hd, qk));
+            T[d + "ssm_norm.weight"] = h.values(la + "norm.weight", GGML_F32, {h.at(la + "norm.weight").shape[0]});
+        }
+        T[d + "ffn_gate_inp.weight"] = h.dequant(s + "mlp.gate", GGML_F32);
+        GgufTensor sg = h.dequant(s + "mlp.shared_expert_gate", GGML_F32); sg.ne = {sg.ne[0]};
+        T[d + "ffn_gate_inp_shexp.weight"] = std::move(sg);
+        for (const char * p : {"gate", "up", "down"}) {
+            T[d + "ffn_" + p + "_shexp.weight"] = matrix(s + "mlp.shared_expert." + p + "_proj");
+            std::vector<std::string> mods;
+            for (int e = 0; e < experts; ++e) mods.push_back(s + "mlp.experts." + std::to_string(e) + "." + p + "_proj");
+            T[d + "ffn_" + p + "_exps.weight"] = h.stack(mods, false, true);
+        }
+        if (h.has(s + "ple.key_proj.weight")) {
+            const auto & conv = h.at(s + "ple.conv1d.weight");
+            T[d + "ple_conv1d.weight"] = h.values(s + "ple.conv1d.weight", GGML_F16, {conv.shape[0], conv.shape.back()});
+            T[d + "ple_key.weight"] = same(s + "ple.key_proj");
+            T[d + "ple_value.weight"] = same(s + "ple.value_proj");
+            for (const char * n : {"conv", "key", "query"}) T[d + "ple_norm_" + n + ".weight"] = norm(s + "ple.norm_" + n);
+            T["per_layer_token_embd.weight"] = h.ng8_table("ngram_embedding.safetensors", s + "ple.ple_embedding.ngram_embedding.");
+            f.kv["qwen4exp.embedding_length_per_layer_input"].num = double(T["per_layer_token_embd.weight"].ne[0]);
+        }
+    }
+}
+}  // namespace
+
 void hf_map_qwen4_exp(const HfFolder & h, GgufFile & f) {
     const Json & c = h.config();
     const int L = h.count("num_hidden_layers");
@@ -91,7 +171,7 @@ void hf_map_qwen4_exp(const HfFolder & h, GgufFile & f) {
                         : h.has("model.language_model.embed_tokens.weight") ? "model.language_model."
                                                                             : "model.";
     const std::string LM = h.has("language_model.lm_head.weight") ? "language_model.lm_head"
-                         : h.has("lm_head.weight")                ? "lm_head"
+                         : h.has("lm_head.weight") || h.has("lm_head.trellis") ? "lm_head"
                                                                   : "model.lm_head";
     const std::string M = h.has("language_model.mtp.fc_hidden.weight") ? "language_model.mtp." : "mtp.";
     std::vector<double> ple_layers;
@@ -120,6 +200,8 @@ void hf_map_qwen4_exp(const HfFolder & h, GgufFile & f) {
 
     const uint64_t vocab = (c.get("vocab_size") ? uint64_t(h.count("vocab_size")) : hf_dim(h.at(P + "embed_tokens.weight"), 0));
     h.tokenizer(f, qwen4_moe ? "qwen4" : "qwen35", vocab);
+
+    if (h.has(LM + ".trellis")) { map_exl3(h, f, P, LM, full); return; }
 
     const Json * qcfg = h.root().get("quantization");
     const bool mlx_direct = qcfg && ((qcfg->get("mode") && qcfg->get("mode")->str != "affine") ||

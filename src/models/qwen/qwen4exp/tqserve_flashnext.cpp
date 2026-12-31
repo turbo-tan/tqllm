@@ -6,6 +6,7 @@
 #include "gguf.hpp"
 #include "fitq_file.hpp"
 #include "tokenizer_path.hpp"
+#include "hf/hf_folder.hpp"
 #include "tqllm/tokenizer.hpp"
 
 namespace {
@@ -89,6 +90,7 @@ std::unique_ptr<tqllm::Engine> make_flashnext(const std::string & manifest, cons
 // into tqserve directly (not through the static library), so its registration runs
 const bool registered_flashnext = (tqllm::register_engine({"flashnext", [](const std::filesystem::path & p) {
                                                                return p.extension() == ".tqfn" || tqllm::fitq::is_fitq_source(p) ||
+                                                                      (tqllm::hf_folder_arch(p.string()) == "qwen4exp" && tqllm::hf_folder_exl3(p.string())) ||
                                                                       (p.extension() == ".gguf" && tqllm::gguf_architecture(p.string()) == "qwen4exp");
                                                            },
                                                            &make_flashnext, /*exact_path*/ true, /*shared_context*/ true, /*native_qsa*/ true}), true);

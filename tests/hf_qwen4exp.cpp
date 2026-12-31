@@ -5,10 +5,12 @@
 // order; dequant() to BF16 rounds each value once.
 // With TQLLM_TEST_HF_QWEN4EXP=FOLDER and TQLLM_TEST_REF_GGUF=GGUF (a qwen4exp GGUF of the same model) it also diffs the
 // metadata key by key and compares every non-expert tensor and expert 0 of every bank within quantisation noise.
+#include "cpu_x3.hpp"
 #include "dequant.hpp"
 #include "gguf.hpp"
 #include "gguf_mapped.hpp"
 #include "hf_folder.hpp"
+#include "x3_record.hpp"
 
 #include <cmath>
 #include <cstdint>
@@ -125,6 +127,133 @@ void real_check(const std::string & folder, const std::string & ref) {
     check(off == 0, std::to_string(off) + " of " + std::to_string(compared) + " tensors off the reference");
     std::printf("real folder: %d keys, %d tensors compared, %d off\n", keys, compared, off);
 }
+
+template <class V> std::vector<char> bytes_of(const std::vector<V> & v) {
+    std::vector<char> b(v.size() * sizeof(V)); std::memcpy(b.data(), v.data(), b.size()); return b;
+}
+float f16f(uint16_t h) {  // normal numbers and zero
+    if (!(h & 0x7fff)) return 0.f;
+    const float v = std::ldexp(float((h & 1023) | 1024), int((h >> 10) & 31) - 25);
+    return h & 0x8000 ? -v : v;
+}
+std::vector<float> floats(const std::vector<char> & b) { std::vector<float> f(b.size() / 4); std::memcpy(f.data(), b.data(), b.size()); return f; }
+
+// The parts of an EXL3 Qwen4 folder that are not a matrix run as stored: a trellis matrix decoded on the host (against the
+// CPU kernels' decoder), rows and blocks of columns of a plain matrix, and the 8-bit table read by row.
+void exl3_parts(const fs::path & dir) {
+    std::map<std::string, T> ts;
+    const uint64_t rows = 256, cols = 384;
+    const std::vector<uint32_t> widths = {16, 40, 48, 64, 128};
+    std::map<uint32_t, std::vector<uint16_t>> body;
+    for (uint32_t w : widths) {
+        std::vector<uint16_t> tr(cols / 16 * (rows / 16) * w), su(cols), sv(rows);
+        for (auto & x : tr) x = uint16_t(rng());
+        for (auto & x : su) x = uint16_t(0x3800u + (rng() & 0x83ffu));
+        for (auto & x : sv) x = uint16_t(0x3800u + (rng() & 0x83ffu));
+        const std::string m = "k" + std::to_string(w);
+        ts[m + ".trellis"] = {"I16", {cols / 16, rows / 16, w}, bytes_of(tr)};
+        ts[m + ".suh"] = {"F16", {cols}, bytes_of(su)};
+        ts[m + ".svh"] = {"F16", {rows}, bytes_of(sv)};
+        ts[m + ".mul1"] = {"I32", {1}, std::vector<char>(4)};
+        auto & b = body[w]; b = tr; b.insert(b.end(), su.begin(), su.end()); b.insert(b.end(), sv.begin(), sv.end());
+    }
+    std::vector<uint16_t> pv(6 * 8); for (size_t i = 0; i < pv.size(); ++i) pv[i] = uint16_t(0x3f80 + i);
+    ts["p.weight"] = {"BF16", {6, 8}, bytes_of(pv)};
+    // two shards of three rows, two heads: rows 0..3 and 4..5
+    std::vector<uint16_t> table(6 * 65), bias(2 * 128);
+    for (auto & x : table) x = uint16_t(rng());
+    for (size_t i = 0; i < 6; ++i) table[i * 65] = uint16_t(0x3c00u + i);
+    for (auto & x : bias) x = uint16_t(0x3400u + (rng() & 0x83ffu));
+    std::map<std::string, T> ng;
+    for (int i = 0; i < 2; ++i)
+        ng["n.shard_" + std::to_string(i) + ".trellis"] = {"I16", {3, 65}, bytes_of(std::vector<uint16_t>(table.begin() + i * 195, table.begin() + (i + 1) * 195))};
+    ng["n.head_bias"] = {"F16", {2, 128}, bytes_of(bias)};
+    ng["n.head_offsets"] = {"I64", {2}, bytes_of(std::vector<int64_t>{0, 4})};
+    std::vector<uint16_t> rot(3 * 2 * 129), sign(2 * 256);  // three rows of two groups
+    for (auto & x : rot) x = uint16_t(rng());
+    for (size_t i = 0; i < 6; ++i) rot[i * 129] = uint16_t(0x3c00u + i);
+    for (auto & x : sign) x = (rng() & 1) ? 0x3c00u : 0xbc00u;
+    ts["e.trellis"] = {"I16", {3, 258}, bytes_of(rot)};
+    ts["e.signs"] = {"F16", {2, 256}, bytes_of(sign)};
+    fs::create_directories(dir);
+    write_safetensors(dir / "model.safetensors", ts);
+    write_safetensors(dir / "ngram.safetensors", ng);
+    { std::ofstream c(dir / "config.json"); c << "{\"architectures\":[\"none\"]}"; }
+    const HfFolder h(dir.string());
+    check(!hf_folder_exl3(dir.string()), "a folder that names no quantisation is not exl3");
+    const auto named = [&](const char * method) {
+        fs::create_directories(dir / "named");
+        std::ofstream(dir / "named" / "config.json") << "{\"architectures\":[\"Qwen4MoeForConditionalGeneration\"],\"quantization_config\":{\"quant_method\":\"" << method << "\"}}";
+        return hf_folder_exl3((dir / "named").string());
+    };
+    check(named("exl3") && !named("mlx"), "only the exl3 quantisation names an exl3 folder");
+
+    for (uint32_t w : widths) {
+        const std::string m = "k" + std::to_string(w);
+        cpu::X3BodyView v;
+        check(cpu::x3_body_parse(body[w].data(), body[w].size() * 2, int(rows), int(cols), v), m + " parses");
+        std::vector<float> want(rows * cols); cpu::x3_dequant_f32(v, want.data());
+        float peak = 0; for (float x : want) peak = std::max(peak, std::fabs(x));
+        auto near = [&](const std::vector<float> & got, auto source, uint64_t n) {
+            bool good = got.size() == n * cols && peak > 0;
+            for (uint64_t i = 0; good && i < n * cols; ++i) good = std::fabs(got[i] - want[source(i / cols, i % cols)]) <= 2e-6f * peak;
+            return good;
+        };
+        check(near(floats(h.trellis_values(m, GGML_F32).make()), [&](uint64_t r, uint64_t c) { return r * cols + c; }, rows), m + " decodes as the CPU kernels do");
+        check(near(floats(h.trellis_values(m, GGML_F32, {}, {}, 100, 60).make()), [&](uint64_t r, uint64_t c) { return (r + 100) * cols + c; }, 60), m + " a range of rows across two blocks");
+        HfBlockOrder ro, co; ro.order = {1, 0}; ro.block = 128; co.order = {2, 0, 1}; co.block = 128;
+        check(near(floats(h.trellis_values(m, GGML_F32, ro, co).make()), [&](uint64_t r, uint64_t c) {
+                  return uint64_t(ro.order[r / 128] * 128 + r % 128) * cols + co.order[c / 128] * 128 + c % 128; }, rows), m + " blocks in a new order");
+    }
+    auto bf = [&](const std::vector<char> & b, size_t i) { uint16_t x; std::memcpy(&x, b.data() + 2 * i, 2); return x; };
+    const GgufTensor part = h.dequant("p", GGML_BF16, {}, 2, 3);
+    const auto pb = part.make();
+    bool exact = part.ne == std::vector<uint64_t>({8, 3}) && pb.size() == 48;
+    for (size_t i = 0; exact && i < 24; ++i) exact = bf(pb, i) == pv[16 + i];
+    check(exact, "a range of rows of a plain matrix");
+    bool threw = false; try { h.dequant("p", GGML_BF16, {}, 4, 3); } catch (const std::exception &) { threw = true; }
+    check(threw, "a range beyond a plain matrix is refused");
+    HfBlockOrder ro, co; ro.order = {2, 0, 1}; ro.block = 2; co.order = {1, 0}; co.block = 2; co.offset = 4;
+    const auto mb = h.matrix("p", ro, co).make();
+    exact = mb.size() == 96;
+    for (size_t r = 0; exact && r < 6; ++r) for (size_t c = 0; c < 8; ++c)
+        exact &= bf(mb, r * 8 + c) == pv[(ro.order[r / 2] * 2 + r % 2) * 8 + (c < 4 ? c : 4 + co.order[(c - 4) / 2] * 2 + c % 2)];
+    check(exact, "a plain matrix with rows and columns in a new order");
+
+    const GgufTensor e = h.rotated_table("e");
+    std::vector<float> er(2 * 512); e.gather({2, 1}, er.data());
+    exact = e.ne == std::vector<uint64_t>({512, 3});
+    for (size_t i = 0; exact && i < 2; ++i) for (size_t g = 0; g < 2; ++g) {
+        const uint16_t * row = &rot[((i ? 1 : 2) * 2 + g) * 129];
+        std::vector<uint8_t> b(256); std::memcpy(b.data(), row + 1, 256);
+        std::vector<double> v(256);
+        for (size_t c = 0; c < 256; ++c) {
+            const uint32_t p = (uint32_t(b[(c + 255) % 256]) << 8 | b[c]) * 0x83DCD12Du;
+            v[c] = f16f(row[0]) * ((1024. + (p & 255) + ((p >> 8) & 255) + ((p >> 16) & 255) + (p >> 24)) * 0.00676727294921875 - 10.3828125);
+        }
+        for (size_t c = 0; c < 256; ++c) {
+            double w = 0; for (size_t k = 0; k < 256; ++k) w += __builtin_parity(unsigned(c & k)) ? -v[k] : v[k];
+            exact &= std::fabs(er[i * 512 + g * 256 + c] - w / 16 * f16f(sign[g * 256 + c])) < 1e-3;
+        }
+    }
+    check(exact, "a rotated 8-bit token table read by row");
+
+    const GgufTensor t = h.ng8_table("ngram.safetensors", "n.");
+    check(t.ne == std::vector<uint64_t>({128, 6}) && t.gather, "the 8-bit table's shape");
+    const std::vector<uint64_t> ids = {5, 0, 3, 4};
+    std::vector<float> got(ids.size() * 128); t.gather(ids, got.data());
+    exact = true;
+    for (size_t i = 0; i < ids.size(); ++i) {
+        std::vector<uint8_t> b(128); std::memcpy(b.data(), &table[ids[i] * 65 + 1], 128);
+        for (size_t c = 0; c < 128; ++c) {
+            const uint32_t p = (uint32_t(b[(c + 127) % 128]) << 8 | b[c]) * 0x83DCD12Du;
+            const float sum = float((p & 255) + ((p >> 8) & 255) + ((p >> 16) & 255) + (p >> 24));
+            const float w = f16f(table[ids[i] * 65]) * ((1024.f + sum) * 0.00676727294921875f - 10.3828125f) + f16f(bias[(ids[i] >= 4 ? 128 : 0) + c]);
+            exact &= std::fabs(got[i * 128 + c] - w) < 1e-4f;
+        }
+    }
+    check(exact, "the 8-bit table read by row, across shards and heads");
+}
 }  // namespace
 
 int main() try {
@@ -186,6 +315,7 @@ int main() try {
     exact = true; for (uint64_t i = 0; i < 8 * 128; ++i) { uint16_t v; std::memcpy(&v, db.data() + 2 * i, 2); exact &= std::fabs(bf16f(v) - value(mat, i)) <= std::fabs(value(mat, i)) / 128 + 1e-12; }
     check(exact, "dequant BF16 within one rounding");
 
+    exl3_parts(dir / "exl3");
     fs::remove_all(dir);
     if (const char * f = std::getenv("TQLLM_TEST_HF_QWEN4EXP"); f && *f) {
         const char * r = std::getenv("TQLLM_TEST_REF_GGUF");
