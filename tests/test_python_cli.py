@@ -493,6 +493,14 @@ class Cli(unittest.TestCase):
         with self.assertRaises(SystemExit):
             cli.hub_model("someone/Repo", self.fake, list_files=lambda r: ["a.gguf", "b.gguf"])
 
+    def test_hub_model_refuses_a_file_outside_the_folder(self):
+        for value in ["someone/Repo/../../x", "someone/Repo/a//b", "someone/Repo/..", "someone/Repo/C:x"]:
+            with self.subTest(value=value):
+                with self.assertRaises(SystemExit) as cm:
+                    cli.hub_model(value, self.fake)
+                self.assertEqual(str(cm.exception), f"tqllm: {value.split('/', 2)[2]} is not a file name inside a repository.")
+        self.assertEqual(self.asked, [])
+
     # Linux driver checks and tqllm doctor (1.9.0)
     def test_driver_missing_says_how_to_install(self):
         m = cli.driver_problem("", True)

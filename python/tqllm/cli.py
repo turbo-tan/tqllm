@@ -157,6 +157,8 @@ def hub_model(value, download, list_files=None):
         if len(ggufs) != 1:
             raise SystemExit(f"tqllm: {repo} has {len(ggufs)} model files; pick one: --model {repo}/FILE\n  " + "\n  ".join(ggufs))
         f = ggufs[0]
+    from .download import safe_name
+    safe_name(f)
     download([(repo, f)])
     return str(models_dir() / f)
 
