@@ -47,6 +47,8 @@ int main() {
     }
     CHECK(kv_format("tcq3/tcq2")->key_bytes(1, 1, 256) == 104 && kv_format("tcq3/tcq2")->value_bytes(1, 1, 256) == 72,
           "tcq3/tcq2: single-head rows are 104 B K and 72 B V (8-byte aligned)");
+    CHECK(kv_format("t4kv")->codecs().k != kv_format("t4kv")->codecs().v,
+          "t4kv: K and V share 132 B row size but use different nibble permutations");
     CHECK(kv_format("bf16")->codecs().is_bf16(), "bf16: codecs().is_bf16()");
     CHECK(kv_format("qsa-q8")->codecs() != kv_format("q8/q8")->codecs(),
           "qsa-q8 (raw) and q8/q8 (rotated) share 272 B rows but must have distinct codecs/bases");

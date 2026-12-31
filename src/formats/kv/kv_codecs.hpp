@@ -24,7 +24,8 @@ enum class KvCodecId : uint8_t {
     Tq2s,
     Tcq3,
     Tcq2,
-    Turbo4,
+    Turbo4,   // Turbo4K256 K layout (cache_write_multi_turbo4_k_k<false>)
+    Turbo4V,  // Turbo4K256 V layout (cache_write_multi_turbo4_k_k<true>, different nibble order)
     Turbo3,
     PlainQ8,
 };
@@ -84,6 +85,7 @@ constexpr const char * kv_codec_name(KvCodecId id) noexcept {
         case KvCodecId::Tcq3: return "tcq3";
         case KvCodecId::Tcq2: return "tcq2";
         case KvCodecId::Turbo4: return "turbo4";
+        case KvCodecId::Turbo4V: return "turbo4-v";
         case KvCodecId::Turbo3: return "turbo3";
         case KvCodecId::PlainQ8: return "plain-q8";
         case KvCodecId::Unknown: return "unknown";

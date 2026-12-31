@@ -82,7 +82,7 @@ struct KvT4kTurbo3V final : KvFormat {
 // Turbo4 K + Turbo4 V.
 struct KvT4kv final : KvFormat {
     const char * name() const override { return "t4kv"; }
-    KvCodecs codecs() const override { return {{KvCodecId::Turbo4, KvBasis::Turbo}, {KvCodecId::Turbo4, KvBasis::Turbo}}; }
+    KvCodecs codecs() const override { return {{KvCodecId::Turbo4, KvBasis::Turbo}, {KvCodecId::Turbo4V, KvBasis::Turbo}}; }
     KvProvenance provenance() const override {
         return {"Turbo4 K + Turbo4 V (4-bit K and V)", "TQLLM",
                 "TurboQuant+ record layouts (TheTom/turboquant_plus, Apache-2.0)", "Apache-2.0", "see NOTICE"};

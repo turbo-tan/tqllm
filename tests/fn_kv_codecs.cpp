@@ -24,6 +24,18 @@ int fails = 0;
     } \
 } while (0)
 
+// Toy format that intentionally omits codecs() so KvFormat's default implementation is exercised.
+struct ToyDefaultKv final : KvFormat {
+    std::string nm;
+    size_t row_bytes_per_head;
+    explicit ToyDefaultKv(std::string n, size_t rb) : nm(std::move(n)), row_bytes_per_head(rb) {}
+    const char * name() const override { return nm.c_str(); }
+    bool selected_ok() const override { return true; }
+    size_t key_bytes(int64_t ctx, int kvh, int) const override { return size_t(ctx) * kvh * row_bytes_per_head; }
+    size_t value_bytes(int64_t ctx, int kvh, int) const override { return size_t(ctx) * kvh * row_bytes_per_head; }
+    void write_and_attend(const KvStep &) const override {}
+};
+
 struct ToyKv final : KvFormat {
     std::string nm;
     size_t row_bytes_per_head;
@@ -40,12 +52,14 @@ struct ToyKv final : KvFormat {
 };
 
 template <typename Fn>
-bool throws_with(Fn && fn, const std::string & needle) {
+bool throws_with(Fn && fn, const std::string & needle, const std::string & msg_needle = {}) {
     try {
         fn();
         return false;
     } catch (const std::exception & e) {
-        return std::string(e.what()).find(needle) != std::string::npos;
+        const std::string what = e.what();
+        return what.find(needle) != std::string::npos &&
+               (msg_needle.empty() || what.find(msg_needle) != std::string::npos);
     }
 }
 
@@ -65,13 +79,14 @@ void check_toy_refused(const char * name, size_t expected_row_bytes) {
     const KvFormat * f = kv_format(name);
     CHECK(f->selected_ok(), "%s: test setup expects selected_ok() == true", name);
     CHECK(f->key_bytes(1, 1, 256) == expected_row_bytes, "%s: unexpected row bytes", name);
-    CHECK(throws_with([&] { (void)fn_resolve_kv_format(name); }, name),
-          "%s: load validation must throw naming format", name);
-    CHECK(throws_with([&] { (void)fn_require_kv_kinds(*f); }, name),
-          "%s: kernel dispatch must throw naming format instead of falling back to BF16", name);
+    const char * const codec_msg = "is not supported by Flash-Next KV kernels";
+    CHECK(throws_with([&] { (void)fn_resolve_kv_format(name); }, name, codec_msg),
+          "%s: load validation must throw codec refusal naming format", name);
+    CHECK(throws_with([&] { (void)fn_require_kv_kinds(*f); }, name, codec_msg),
+          "%s: kernel dispatch must throw codec refusal naming format instead of falling back to BF16", name);
     const std::string io_err = fn_state_io_kv_error(*f);
-    CHECK(!io_err.empty() && io_err.find(name) != std::string::npos,
-          "%s: state save/restore error must be non-empty and name format (got '%s')", name, io_err.c_str());
+    CHECK(!io_err.empty() && io_err.find(name) != std::string::npos && io_err.find(codec_msg) != std::string::npos,
+          "%s: state save/restore error must report codec refusal naming format (got '%s')", name, io_err.c_str());
     const std::string mk_err = fn_mongrel_kv_error(*f);
     CHECK(!mk_err.empty() && mk_err.find(name) != std::string::npos,
           "%s: MongrelKV error must be non-empty and name format (got '%s')", name, mk_err.c_str());
@@ -80,8 +95,10 @@ void check_toy_refused(const char * name, size_t expected_row_bytes) {
 }  // namespace
 
 int main() {
-    // toy-small omits codecs() override (Unknown) and is smaller than BF16 (128 B vs 512 B/head): the overwrite hazard.
-    register_kv_format("toy-small", std::make_unique<ToyKv>("toy-small", 128, KvCodecs{}, true));
+    // toy-small omits codecs() override (exercises KvFormat::codecs() default -> Unknown) and is smaller than BF16.
+    register_kv_format("toy-small", std::make_unique<ToyDefaultKv>("toy-small", 128));
+    // Register the -ctk/-ctv composite pair so it reaches codec validation instead of unknown-format lookup.
+    register_kv_format("toy-small/toy-small", std::make_unique<ToyDefaultKv>("toy-small/toy-small", 128));
     // toy-rot-q8 matches qsa-q8 row bytes (272 B/head) but carries rotated codec/basis.
     register_kv_format("toy-rot-q8", std::make_unique<ToyKv>(
         "toy-rot-q8", 272, KvCodecs{{KvCodecId::RotQ8, KvBasis::Wht32}, {KvCodecId::RotQ8, KvBasis::Wht32}}, true));
@@ -97,6 +114,7 @@ int main() {
     CHECK(kv_format("toy-raw-q4")->key_bytes(1, 1, 256) < bf16_row, "toy-raw-q4 must be smaller than BF16");
 
     check_toy_refused("toy-small", 128);
+    check_toy_refused("toy-small/toy-small", 128);
     check_toy_refused("toy-rot-q8", 272);
     check_toy_refused("toy-raw-q4", 144);
 
@@ -143,12 +161,16 @@ int main() {
     CHECK(opt_kv({"--kv", "bf16"}) == "bf16", "--kv bf16 -> bf16");
     CHECK(opt_kv({"--kv", "f16"}) == "bf16", "--kv f16 -> bf16");
 
-    CHECK(throws_with([&] { (void)opt_kv({"-ctk", "tq3", "-ctv", "tq3"}); }, "tq3"), "-ctk/-ctv tq3 refused");
-    CHECK(throws_with([&] { (void)opt_kv({"-ctk", "q4_0", "-ctv", "q4_0"}); }, "q4/q4"), "-ctk/-ctv q4_0 refused");
-    CHECK(throws_with([&] { (void)opt_kv({"-ctk", "toy-small", "-ctv", "toy-small"}); }, "toy-small"), "-ctk/-ctv toy-small refused");
-    CHECK(throws_with([&] { (void)opt_kv({"--kv", "tq3"}); }, "tq3"), "--kv tq3 refused");
-    CHECK(throws_with([&] { (void)opt_kv({"--kv", "q4/q4"}); }, "q4/q4"), "--kv q4/q4 refused");
-    CHECK(throws_with([&] { (void)opt_kv({"--kv", "toy-small"}); }, "toy-small"), "--kv toy-small refused");
+    const char * const no_sel_msg = "has no selected-position attention";
+    const char * const codec_msg = "is not supported by Flash-Next KV kernels";
+    CHECK(throws_with([&] { (void)opt_kv({"-ctk", "tq3", "-ctv", "tq3"}); }, "tq3", no_sel_msg), "-ctk/-ctv tq3 refused");
+    CHECK(throws_with([&] { (void)opt_kv({"-ctk", "q4_0", "-ctv", "q4_0"}); }, "q4/q4", no_sel_msg), "-ctk/-ctv q4_0 refused");
+    CHECK(throws_with([&] { (void)opt_kv({"-ctk", "toy-small", "-ctv", "toy-small"}); }, "toy-small/toy-small", codec_msg),
+          "-ctk/-ctv toy-small refused by codec check (not unknown format)");
+    CHECK(throws_with([&] { (void)opt_kv({"--kv", "tq3"}); }, "tq3", no_sel_msg), "--kv tq3 refused");
+    CHECK(throws_with([&] { (void)opt_kv({"--kv", "q4/q4"}); }, "q4/q4", no_sel_msg), "--kv q4/q4 refused");
+    CHECK(throws_with([&] { (void)opt_kv({"--kv", "toy-small"}); }, "toy-small", codec_msg),
+          "--kv toy-small refused by codec check");
 
     std::printf("fn_kv_codecs: %s (%d failures)\n", fails ? "FAIL" : "PASS", fails);
     return fails ? 1 : 0;

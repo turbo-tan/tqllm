@@ -374,9 +374,6 @@ int test_decode_rules_kv_keep() {
         check(fn_kv_mongrel_ok(bf16) && !fn_kv_mongrel_ok(raw_q8) && !fn_kv_mongrel_ok(raw_q8q4) &&
               !fn_kv_mongrel_ok(rot_q8) && !fn_kv_mongrel_ok(unknown),
               "fn_kv_rules: MongrelKV accepts BF16 only");
-        check(fn_kv_state_io_ok(bf16) && fn_kv_state_io_ok(raw_q8) && fn_kv_state_io_ok(raw_q8q4) &&
-              !fn_kv_state_io_ok(rot_q8) && !fn_kv_state_io_ok(tq3) && !fn_kv_state_io_ok(unknown),
-              "fn_kv_rules: state IO matches supported codecs");
         check(fn_kv_reject_reason("bf16", true, bf16).empty() &&
               fn_kv_reject_reason("qsa-q8", true, raw_q8).empty() &&
               fn_kv_reject_reason("qsa-q8q4", true, raw_q8q4).empty(),

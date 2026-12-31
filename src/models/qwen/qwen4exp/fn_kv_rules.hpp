@@ -18,10 +18,6 @@ inline constexpr bool fn_kv_mongrel_ok(KvCodecs c) noexcept {
     return c.is_bf16();
 }
 
-inline constexpr bool fn_kv_state_io_ok(KvCodecs c) noexcept {
-    return fn_kv_codecs_supported(c);
-}
-
 inline std::string fn_kv_codec_desc(KvCodecs c) {
     return std::string("K=") + kv_codec_name(c.k.id) + "/" + kv_basis_name(c.k.basis) +
            ", V=" + kv_codec_name(c.v.id) + "/" + kv_basis_name(c.v.basis);
