@@ -114,6 +114,7 @@ extern "C" {
 #define MK_MKKV_V1_LAYER_DESC_BYTES ((size_t)22u)
 #define MK_MKKV_V2_LAYER_DESC_BYTES ((size_t)24u)
 #define MK_MKKV_GROUP_SIZE          ((uint16_t)32u)
+#define MK_MKKV_MAX_GENERIC_LAYERS  ((size_t)64u)
 
 /* Bolt E4B canonical geometry */
 #define MK_BOLT_N_KV_HEADS          ((uint16_t)2u)
@@ -194,7 +195,8 @@ typedef enum mk_mkkv_scope {
     MK_SCOPE_FA_5_11_17_23     = 4,
     MK_SCOPE_FA_PLUS_22        = 5,
     MK_SCOPE_FA_PLUS_TOP17     = 6,
-    MK_SCOPE_TOP_11_23         = 7
+    MK_SCOPE_TOP_11_23         = 7,
+    MK_SCOPE_GENERIC_GLOBAL    = 8
 } mk_mkkv_scope_t;
 
 typedef enum mk_mkkv_quant {
@@ -3967,6 +3969,12 @@ MK_API int mk_mkkv_is_global_layer(uint16_t layer_id) {
 
 MK_API mk_status_t mk_mkkv_scope_layers(
     mk_mkkv_scope_t scope, const uint16_t **out_layers, size_t *out_count) {
+    if (out_layers != NULL) {
+        *out_layers = NULL;
+    }
+    if (out_count != NULL) {
+        *out_count = 0u;
+    }
     if (out_layers == NULL || out_count == NULL) {
         return MK_ERR_INVALID_ARG;
     }
@@ -4002,6 +4010,11 @@ MK_API mk_status_t mk_mkkv_scope_layers(
         case MK_SCOPE_TOP_11_23:
             *out_layers = MK_SCOPE_LAYERS_TOP_11_23;
             *out_count = 13u;
+            return MK_OK;
+        case MK_SCOPE_GENERIC_GLOBAL:
+            /* Dynamic 1..=64 strictly ascending global layers carried in page descriptors. */
+            *out_layers = NULL;
+            *out_count = 0u;
             return MK_OK;
     }
     return MK_ERR_BAD_HEADER;
@@ -4160,6 +4173,8 @@ MK_API mk_status_t mk_mkkv_parse(
     mk_mkkv_scope_t scope;
     const uint16_t *exp_layers = NULL;
     size_t exp_count = 0u;
+    int is_generic = 0;
+    uint16_t prev_lid = 0u;
     mk_mkkv_quant_t page_quant = MK_MKKV_QUANT_BF16;
     mk_mkkv_layer_view_t *layers = NULL;
     size_t pos = MK_MKKV_HEADER_BYTES;
@@ -4195,19 +4210,31 @@ MK_API mk_status_t mk_mkkv_parse(
     if (flags != 0u) {
         return MK_ERR_BAD_FLAGS;
     }
-    if (scope_byte > (uint8_t)MK_SCOPE_TOP_11_23) {
+    if (scope_byte > (uint8_t)MK_SCOPE_GENERIC_GLOBAL) {
         return MK_ERR_BAD_HEADER;
     }
     scope = (mk_mkkv_scope_t)scope_byte;
-    st = mk_mkkv_scope_layers(scope, &exp_layers, &exp_count);
-    if (st != MK_OK) {
-        return st;
-    }
-    if (n_tokens == 0u || n_kv_heads == 0u || (size_t)n_layers != exp_count) {
-        return MK_ERR_BAD_HEADER;
-    }
-    if (strict_bolt_geometry && n_kv_heads != MK_BOLT_N_KV_HEADS) {
-        return MK_ERR_BAD_HEADER;
+    is_generic = (scope == MK_SCOPE_GENERIC_GLOBAL);
+    if (is_generic) {
+        if (strict_bolt_geometry) {
+            return MK_ERR_BAD_HEADER;
+        }
+        if (n_tokens == 0u || n_kv_heads == 0u ||
+            n_layers == 0u || (size_t)n_layers > MK_MKKV_MAX_GENERIC_LAYERS) {
+            return MK_ERR_BAD_HEADER;
+        }
+        exp_count = (size_t)n_layers;
+    } else {
+        st = mk_mkkv_scope_layers(scope, &exp_layers, &exp_count);
+        if (st != MK_OK) {
+            return st;
+        }
+        if (n_tokens == 0u || n_kv_heads == 0u || (size_t)n_layers != exp_count) {
+            return MK_ERR_BAD_HEADER;
+        }
+        if (strict_bolt_geometry && n_kv_heads != MK_BOLT_N_KV_HEADS) {
+            return MK_ERR_BAD_HEADER;
+        }
     }
 
     if (version == MK_MKKV_VERSION_V1) {
@@ -4257,7 +4284,13 @@ MK_API mk_status_t mk_mkkv_parse(
 
         lid = mk_read_u16_le(d + 0u);
         head_dim = mk_read_u16_le(d + 2u);
-        if (lid != exp_layers[i]) {
+        if (is_generic) {
+            if (i > 0u && lid <= prev_lid) {
+                free(layers);
+                return MK_ERR_BAD_HEADER;
+            }
+            prev_lid = lid;
+        } else if (lid != exp_layers[i]) {
             free(layers);
             return MK_ERR_BAD_HEADER;
         }
@@ -4293,14 +4326,14 @@ MK_API mk_status_t mk_mkkv_parse(
                 free(layers);
                 return MK_ERR_BAD_FLAGS;
             }
-            is_global = (uint8_t)mk_mkkv_is_global_layer(lid);
+            is_global = is_generic ? 1u : (uint8_t)mk_mkkv_is_global_layer(lid);
             k_len  = mk_read_u32_le(d + 8u);
             v_len  = mk_read_u32_le(d + 12u);
             ks_len = mk_read_u32_le(d + 16u);
             vs_len = mk_read_u32_le(d + 20u);
         }
 
-        if ((int)is_global != mk_mkkv_is_global_layer(lid)) {
+        if ((int)is_global != (is_generic ? 1 : mk_mkkv_is_global_layer(lid))) {
             free(layers);
             return MK_ERR_BAD_HEADER;
         }
@@ -4685,6 +4718,7 @@ static mk_status_t mk_mkkv_encode_impl(
     int strict_bolt_geometry, uint8_t **out_bytes, size_t *out_len) {
     const uint16_t *exp_layers = NULL;
     size_t exp_count = 0u;
+    int is_generic = 0;
     mk_buf_t out;
     uint64_t expanded_fp32_bytes = 0u;
     size_t i;
@@ -4696,15 +4730,26 @@ static mk_status_t mk_mkkv_encode_impl(
         return MK_ERR_INVALID_ARG;
     }
 
-    st = mk_mkkv_scope_layers(scope, &exp_layers, &exp_count);
-    if (st != MK_OK) {
-        return st;
-    }
-    if (n_tokens == 0u || n_kv_heads == 0u || n_layers != exp_count) {
-        return MK_ERR_BAD_HEADER;
-    }
-    if (strict_bolt_geometry && n_kv_heads != MK_BOLT_N_KV_HEADS) {
-        return MK_ERR_BAD_HEADER;
+    is_generic = (scope == MK_SCOPE_GENERIC_GLOBAL);
+    if (is_generic) {
+        if (strict_bolt_geometry) {
+            return MK_ERR_BAD_HEADER;
+        }
+        if (n_tokens == 0u || n_kv_heads == 0u ||
+            n_layers == 0u || n_layers > MK_MKKV_MAX_GENERIC_LAYERS) {
+            return MK_ERR_BAD_HEADER;
+        }
+    } else {
+        st = mk_mkkv_scope_layers(scope, &exp_layers, &exp_count);
+        if (st != MK_OK) {
+            return st;
+        }
+        if (n_tokens == 0u || n_kv_heads == 0u || n_layers != exp_count) {
+            return MK_ERR_BAD_HEADER;
+        }
+        if (strict_bolt_geometry && n_kv_heads != MK_BOLT_N_KV_HEADS) {
+            return MK_ERR_BAD_HEADER;
+        }
     }
 
     /* Pass 1: validate ALL layers and aggregate expanded FP32 + wire budgets BEFORE allocating/quantizing. */
@@ -4718,9 +4763,15 @@ static mk_status_t mk_mkkv_encode_impl(
             mk_mkkv_quant_t lq = (version == MK_MKKV_VERSION_V1) ? page_quant : li->quant;
             size_t n_el = 0u, exp_dlen = 0u, exp_slen = 0u;
             uint64_t layer_fp32 = 0u, layer_wire = 0u;
-            if (li->layer_id != exp_layers[i] ||
-                (int)li->is_global != mk_mkkv_is_global_layer(li->layer_id) ||
-                li->k_f32 == NULL || li->v_f32 == NULL) {
+            if (is_generic) {
+                if ((i > 0u && li->layer_id <= layers[i - 1u].layer_id) ||
+                    li->is_global != 1u ||
+                    li->k_f32 == NULL || li->v_f32 == NULL) {
+                    return MK_ERR_BAD_HEADER;
+                }
+            } else if (li->layer_id != exp_layers[i] ||
+                       (int)li->is_global != mk_mkkv_is_global_layer(li->layer_id) ||
+                       li->k_f32 == NULL || li->v_f32 == NULL) {
                 return MK_ERR_BAD_HEADER;
             }
             if (version == MK_MKKV_VERSION_V1 && li->quant != page_quant) {
