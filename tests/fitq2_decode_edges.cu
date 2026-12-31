@@ -667,8 +667,10 @@ void test_grouped_slices_a8() {
         run_grouped_case(code, 2, 128, 128, true, false, {3}, false, false);
     }
     // Targeted production & edge geometries:
-    // - plain8 rot_out=128 (all modes + graph) and fused rot_out=1 + mixed rot_in
+    // - plain8 rot_out=128 (all modes + graph), multi-stage cols=2048 (nb=16), and fused rot_out=1 + nb=17 + graph
     run_grouped_case(kFitqCodePlain8, 8, 256,  512,  true,  false, {1, 4, 6, 8}, true,  true);
+    run_grouped_case(kFitqCodePlain8, 8, 128, 2048,  true,  false, {1, 6, 8},    false, false);
+    run_grouped_case(kFitqCodePlain8, 8, 128, 2176,  false, true,  {1, 5, 8},    false, true);
     run_grouped_case(kFitqCodePlain8, 4, 128,  256,  false, true,  {1, 6},       true,  false);
     // - fq6 splits=8 rot_out=128 (DS4.1 OA cols=4096) + fused rot_out=1 splits=1
     run_grouped_case(kFitqCodeFq6,    8, 256,  4096, true,  false, {1, 6},       false, true);
@@ -736,6 +738,94 @@ void test_grouped_slices_a8() {
     }
 }
 
+void test_plain8_mma8_edges() {
+    std::printf("-- test_plain8_mma8_edges (4B-aligned m.p & act, nb=1/8/9/17/18, n=1..8 width invariance) --\n");
+    const WeightFormat * fmt = weight_format(GGML_FITQ2_PLAIN8);
+    check(fmt != nullptr, "PLAIN8 format registered");
+    OwnedPool pool;
+    auto up = pool.uploader();
+    uint32_t seed = 9600u;
+
+    // Exercise 8-warp 2-stage pipeline boundaries: nb=1 (<8), nb=8 (exact 1 pass), nb=9 (warp 0 2nd stage),
+    // nb=17 (warp 0 3rd stage), nb=18 (warps 0..1 reuse stage 0 before reduction overlay), both rot_out=128
+    // (!FusedNoRotOut) and rot_out=1 (FusedNoRotOut), 16B vs +4B weight/act alignment, and fused vs unfused parity.
+    for (int cols : {128, 1024, 1152, 2176, 2304}) {
+        for (bool rot_out : {false, true}) {
+            const int rows = 128;
+            const int nb = cols >> 7;
+            const auto raw = make_v2_payload(kFitqCodePlain8, rows, cols, rot_out, false, seed++, nullptr, true);
+            const Mat m16 = fmt->load(raw, rows, cols, up, nullptr);
+
+            // Copy weight bytes at a 4B-aligned (non-16B) device offset to cover the !w_vec16 staging fallback.
+            const size_t stream_b = size_t(rows) * size_t(cols);
+            DevBuf<char> w_off(stream_b + 8u);
+            ck(cudaMemcpy(w_off.p + 4, m16.p, stream_b, cudaMemcpyDeviceToDevice));
+            Mat m4 = m16;
+            m4.p = w_off.p + 4;
+
+            const auto x = make_inputs(cols, 8, seed++);
+            DevBuf<float> dx(x.size()), dy8_16(size_t(8) * rows), dy8_4(size_t(8) * rows), dy_n(size_t(8) * rows);
+            dx.put(x);
+
+            // 16B-aligned & +4B-aligned shared A8Act buffers (sh4 covers 4B-aligned act_a8 & pre-SM80 GEMV).
+            const size_t act_b = fmt->a8_act_bytes(cols, 8);
+            DevBuf<char> dact16(act_b), dact4(act_b + 8u);
+            const A8Act sh16 = fmt->a8_act_view(dact16.p, cols, 8);
+            const A8Act sh4 = fmt->a8_act_view(dact4.p + 4, cols, 8);
+            fmt->act_a8(m16, dx.p, 8, cols, sh16, nullptr);
+            fmt->act_a8(m16, dx.p, 8, cols, sh4, nullptr);
+
+            fmt->project_a8(m16, nullptr, dy8_16.p, A8OutMode::F32, 8, nullptr, nullptr, &sh16);
+            fmt->project_a8(m4, nullptr, dy8_4.p, A8OutMode::F32, 8, nullptr, nullptr, &sh4);
+            ck(cudaDeviceSynchronize());
+            const auto y8_16 = dy8_16.get();
+            check_bitwise_eq<float>(dy8_4.get(), y8_16, "plain8 4B-aligned m.p/act vs 16B-aligned n=8");
+
+            // Check fused rot_out=1 vs unfused v2_mma_plain8 + v2_epilogue bitwise parity across all nb boundaries.
+            if (!rot_out) {
+                DevBuf<float> dacc(size_t(8) * rows), dy_unf(size_t(8) * rows);
+                v2_mma_plain8(m16, sh16, 8, 8, 1, dacc.p, nullptr, A8OutMode::F32, nullptr);
+                v2_epilogue(m16, dacc.p, dy_unf.p, A8OutMode::F32, 8, 1, nullptr);
+                ck(cudaDeviceSynchronize());
+                check_bitwise_eq<float>(dy_unf.get(), y8_16, "plain8 fused rot_out=1 vs unfused+epilogue");
+            }
+
+            std::vector<float> ref(rows);
+            for (int t = 0; t < 8; ++t) {
+                fitq2_a8_block128_matvec(raw, x.data() + size_t(t) * cols, ref.data(), rows, cols);
+                check_row_parity(y8_16.data() + size_t(t) * rows, ref.data(), rows, 5e-4f,
+                                 "plain8 mma8 CPU reference parity");
+            }
+
+            // Exhaustive n=7..1 width invariance against n=8 with poisoned trailing act.amax (-NaN) and poisoned
+            // output buffer (0xA5): catches missed stores, OOB output writes, and unguarded trailing amax reads.
+            uint32_t sentinel_bits = 0xA5A5A5A5u;
+            float sentinel_f = 0.f;
+            std::memcpy(&sentinel_f, &sentinel_bits, sizeof(float));
+            for (int n = 7; n >= 1; --n) {
+                ck(cudaMemset(sh16.amax + size_t(n) * size_t(nb), 0xFF, size_t(nb) * sizeof(float)));
+                auto check_narrow = [&](const Mat & mat, const A8Act & sh, const char * tag) {
+                    ck(cudaMemset(dy_n.p, 0xA5, size_t(8) * rows * sizeof(float)));
+                    fmt->project_a8(mat, nullptr, dy_n.p, A8OutMode::F32, n, nullptr, nullptr, &sh);
+                    ck(cudaDeviceSynchronize());
+                    const auto yn = dy_n.get();
+                    const std::vector<float> got_pfx(yn.begin(), yn.begin() + ptrdiff_t(size_t(n) * rows));
+                    const std::vector<float> want_pfx(y8_16.begin(), y8_16.begin() + ptrdiff_t(size_t(n) * rows));
+                    check_bitwise_eq<float>(got_pfx, want_pfx, tag);
+                    for (size_t i = size_t(n) * rows; i < yn.size(); ++i)
+                        check(std::memcmp(&yn[i], &sentinel_f, sizeof(float)) == 0,
+                              "plain8 narrow launch overwrote trailing output sentinel");
+                };
+                check_narrow(m16, sh16, "plain8 mma8 n=1..7 vs n=8 bitwise width invariance");
+                if (n == 5) {
+                    ck(cudaMemset(sh4.amax + size_t(n) * size_t(nb), 0xFF, size_t(3) * size_t(nb) * sizeof(float)));
+                    check_narrow(m4, sh4, "plain8 4B-aligned n=5 vs n=8 bitwise width invariance");
+                }
+            }
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -748,6 +838,7 @@ int main() {
     test_uneven_splitk4_128row_dedup_mixed_bank();
     test_flat_vs_dedup_bitwise_cancellation();
     test_grouped_slices_a8();
+    test_plain8_mma8_edges();
     std::printf("\nPASS: FITQ 2.0 decode pipeline edges and mixed banks\n");
     return 0;
 }
