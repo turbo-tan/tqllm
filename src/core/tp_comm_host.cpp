@@ -172,13 +172,16 @@ public:
             }
         watchdog = std::thread([this] {
             const std::vector<std::intptr_t> fds = ctl->fds();
-            while (!stop.load()) {
-                if (!sock::hung_up(fds.data(), fds.size(), 100) || stop.load()) continue;
-                std::fprintf(stderr, "tp: a rank went away\n");
-                aborted = true;
-                ctl->shutdown_all();
-                for (auto & l : link) if (l) sock::shutdown(l->fd);
-                return;
+            for (;;) {
+                if (sock::hung_up(fds.data(), fds.size(), 100)) {
+                    if (stop.load() && clean_stop_.load()) return;
+                    std::fprintf(stderr, "tp: a rank went away\n");
+                    aborted = true;
+                    ctl->shutdown_all();
+                    for (auto & l : link) if (l) sock::shutdown(l->fd);
+                    return;
+                }
+                if (stop.load()) return;
             }
         });
     }

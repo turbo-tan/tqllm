@@ -198,6 +198,63 @@ void case_clean_stop_uses_destroy() {
     check(st.double_free_or_abort.load() == 0, "case 4: no double abort/destroy");
 }
 
+void case_clean_rank_and_dead_peer() {
+    tqllm_fake_nccl::state().reset();
+    auto & st = tqllm_fake_nccl::state();
+    const int port = tqllm::test_port();
+    const bool finished = run_with_watchdog(std::chrono::milliseconds(3000), [&] {
+        auto p = make_pair(port);
+        // Rank 0 marks clean stop and starts tearing down immediately; rank 1 dies 20 ms later
+        // without marking clean stop (while rank 0 is already stopping).
+        std::thread r1([&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            p.t[1].reset();
+        });
+        p.t[0]->mark_clean_stop();
+        p.t[0].reset();
+        r1.join();
+    });
+    check(finished, "case 5 (clean rank + dead peer): finished before watchdog timeout");
+    check(st.destroy_timed_out.load() == 0, "case 5: no ncclCommDestroy deadlock");
+    check(st.destroy_calls.load() == 0, "case 5: destroy_calls == 0 (got " + std::to_string(st.destroy_calls.load()) + ")");
+    check(st.abort_calls.load() == 2, "case 5: abort_calls == 2 (got " + std::to_string(st.abort_calls.load()) + ")");
+    check(st.double_free_or_abort.load() == 0, "case 5: no double abort/destroy");
+}
+
+void case_hung_collective_wakes_on_abort() {
+    tqllm_fake_nccl::state().reset();
+    auto & st = tqllm_fake_nccl::state();
+    st.block_all_reduce_until_abort.store(true);
+    const int port = tqllm::test_port();
+    std::atomic<bool> r0_threw{false};
+    const bool finished = run_with_watchdog(std::chrono::milliseconds(3000), [&] {
+        auto p = make_pair(port);
+        std::thread r0([&] {
+            try {
+                float x = 0.f;
+                p.t[0]->all_reduce_sum(&x, 1, nullptr);
+            } catch (...) {
+                r0_threw = true;
+            }
+            p.t[0].reset();
+        });
+        // Wait until rank 0 is actually blocked inside fake ncclAllReduce.
+        const auto wait_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1000);
+        while (!st.all_reduce_entered.load() && std::chrono::steady_clock::now() < wait_deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        check(st.all_reduce_entered.load(), "case 6: rank 0 entered blocking ncclAllReduce");
+        // Drop rank 1 so rank 0's watchdog fires ncclCommAbort while rank 0 is inside ncclAllReduce.
+        p.t[1].reset();
+        r0.join();
+    });
+    check(finished, "case 6 (hung collective wakes on abort): finished before watchdog timeout");
+    check(r0_threw.load(), "case 6: rank 0 exited ncclAllReduce with an error");
+    check(st.destroy_calls.load() == 0, "case 6: destroy_calls == 0 (got " + std::to_string(st.destroy_calls.load()) + ")");
+    check(st.abort_calls.load() == 2, "case 6: abort_calls == 2 (got " + std::to_string(st.abort_calls.load()) + ")");
+    check(st.double_free_or_abort.load() == 0, "case 6: no double abort/destroy");
+}
+
 }  // namespace
 
 int main() {
@@ -205,6 +262,8 @@ int main() {
     case_drop_without_clean_stop();
     case_explicit_shutdown_once();
     case_clean_stop_uses_destroy();
+    case_clean_rank_and_dead_peer();
+    case_hung_collective_wakes_on_abort();
     std::puts(g_failures ? "tp_comm_abort: FAIL" : "tp_comm_abort: OK");
     return g_failures ? 1 : 0;
 }

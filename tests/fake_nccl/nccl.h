@@ -1,7 +1,8 @@
 #pragma once
 // Minimal fake NCCL header for tests/tp_comm_abort.cpp.
-// Simulates NCCL's collective commDestroySync barrier: ncclCommDestroy blocks until all ranks enter
-// ncclCommDestroy (or the test's safety watchdog cancels it), while ncclCommAbort returns immediately.
+// Simulates NCCL's collective commDestroySync barrier (ncclCommDestroy blocks until all ranks enter it or the
+// test's safety watchdog cancels it), immediate ncclCommAbort, and an optional blocking collective hook that
+// waits until ncclCommAbort fires (or the watchdog cancels it).
 #include <atomic>
 #include <condition_variable>
 #include <cstddef>
@@ -37,7 +38,9 @@ struct Group {
     std::mutex mu;
     std::condition_variable cv;
     int destroyed = 0;
+    bool aborted = false;
     bool cancelled = false;
+    bool collective_entered = false;
 };
 
 struct CommRecord {
@@ -52,6 +55,9 @@ struct State {
     uint64_t next_id = 1;
     std::map<uint64_t, std::shared_ptr<Group>> groups;
     std::vector<std::unique_ptr<CommRecord>> comms;
+    std::vector<std::unique_ptr<ncclComm>> handles;
+    std::atomic<bool> block_all_reduce_until_abort{false};
+    std::atomic<bool> all_reduce_entered{false};
     std::atomic<int> abort_calls{0};
     std::atomic<int> destroy_calls{0};
     std::atomic<int> destroy_timed_out{0};
@@ -61,7 +67,10 @@ struct State {
         cancel_all();
         std::lock_guard<std::mutex> lk(mu);
         groups.clear();
+        handles.clear();
         comms.clear();
+        block_all_reduce_until_abort = false;
+        all_reduce_entered = false;
         abort_calls = 0;
         destroy_calls = 0;
         destroy_timed_out = 0;
@@ -129,9 +138,10 @@ inline ncclResult_t ncclCommInitRank(ncclComm_t * comm, int nranks, ncclUniqueId
     auto rec = std::make_unique<tqllm_fake_nccl::CommRecord>();
     rec->group = g;
     rec->rank = rank;
-    auto * handle = new ncclComm{rec.get()};
+    auto handle = std::make_unique<ncclComm>(ncclComm{rec.get()});
+    *comm = handle.get();
+    st.handles.push_back(std::move(handle));
     st.comms.push_back(std::move(rec));
-    *comm = handle;
     return ncclSuccess;
 }
 
@@ -141,7 +151,12 @@ inline ncclResult_t ncclCommAbort(ncclComm_t comm) {
     st.abort_calls.fetch_add(1);
     const int prev_a = comm->rec->aborts.fetch_add(1);
     if (prev_a > 0 || comm->rec->destroys.load() > 0) st.double_free_or_abort.fetch_add(1);
-    delete comm;
+    auto g = comm->rec->group;
+    {
+        std::lock_guard<std::mutex> lk(g->mu);
+        g->aborted = true;
+    }
+    g->cv.notify_all();
     return ncclSuccess;
 }
 
@@ -152,7 +167,6 @@ inline ncclResult_t ncclCommDestroy(ncclComm_t comm) {
     const int prev_d = comm->rec->destroys.fetch_add(1);
     if (prev_d > 0 || comm->rec->aborts.load() > 0) st.double_free_or_abort.fetch_add(1);
     auto g = comm->rec->group;
-    delete comm;
     std::unique_lock<std::mutex> lk(g->mu);
     ++g->destroyed;
     g->cv.notify_all();
@@ -164,8 +178,20 @@ inline ncclResult_t ncclCommDestroy(ncclComm_t comm) {
     return ncclSuccess;
 }
 
-inline ncclResult_t ncclAllReduce(const void *, void *, size_t, ncclDataType_t, ncclRedOp_t, ncclComm_t, cudaStream_t) {
-    return ncclSuccess;
+inline ncclResult_t ncclAllReduce(const void *, void *, size_t, ncclDataType_t, ncclRedOp_t, ncclComm_t comm, cudaStream_t) {
+    auto & st = tqllm_fake_nccl::state();
+    if (!st.block_all_reduce_until_abort.load()) return ncclSuccess;
+    if (!comm || !comm->rec) return ncclInternalError;
+    auto g = comm->rec->group;
+    {
+        std::lock_guard<std::mutex> lk(g->mu);
+        g->collective_entered = true;
+        st.all_reduce_entered.store(true);
+    }
+    g->cv.notify_all();
+    std::unique_lock<std::mutex> lk(g->mu);
+    g->cv.wait(lk, [&] { return g->aborted || g->cancelled; });
+    return ncclInternalError;
 }
 inline ncclResult_t ncclBroadcast(const void *, void *, size_t, ncclDataType_t, int, ncclComm_t, cudaStream_t) {
     return ncclSuccess;

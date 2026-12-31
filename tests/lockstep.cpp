@@ -366,12 +366,23 @@ int main() {
             check(p_clean->clean_stop && !p_clean->closed, "follower clean exit marks channel clean without closing");
         }
         auto p_err = std::make_shared<Pipe>();
+        std::string unwind_order;
+        struct OrderLog : Log {
+            std::string * out = nullptr;
+            explicit OrderLog(std::string * o) : out(o) {}
+            ~OrderLog() override { if (out) *out += "engine_dtor;"; }
+        };
         try {
-            tqllm::LockstepEngine r0(std::unique_ptr<tqllm::Engine>(new Log), p_err, 0);
+            tqllm::LockstepEngine r0(std::make_unique<OrderLog>(&unwind_order), p_err, 0);
+            r0.attach_cleanup([&] {
+                unwind_order += p_err->closed ? "cleanup_after_shutdown;" : "cleanup_before_shutdown;";
+            });
             throw std::runtime_error("load failed");
         } catch (const std::exception &) {}
         check(p_err->closed && !p_err->clean_stop && p_err->q.empty(),
               "exception unwind shuts down channel without clean stop or Op::stop frame");
+        check(unwind_order == "cleanup_after_shutdown;engine_dtor;",
+              "exception unwind runs cleanup_ after ch_->shutdown() and before inner engine destruction");
     }
 
     if (failures) { std::fprintf(stderr, "rank 0:\n%s\nrank 1:\n%s", l0->o.str().c_str(), l1->o.str().c_str()); return 1; }

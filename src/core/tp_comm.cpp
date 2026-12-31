@@ -39,59 +39,125 @@ public:
         nck(ncclCommInitRank(&comm, world, id, rank), "comm init");
         watchdog = std::thread([this] {
             const std::vector<std::intptr_t> fds = ctl->fds();
-            while (!stop.load()) {
-                if (!sock::hung_up(fds.data(), fds.size(), 100) || stop.load()) continue;
-                if (aborted.load()) return;
-                std::fprintf(stderr, "tp: a rank went away; aborting the communicator\n");
-                aborted.store(true);
-                ctl->shutdown_all();
-                abort_comm_once();
-                return;
+            for (;;) {
+                if (sock::hung_up(fds.data(), fds.size(), 100)) {
+                    // Honor peer hangup even while stopping, up until ncclCommDestroy begins.
+                    if (in_destroy_.load() || aborted.load()) return;
+                    std::fprintf(stderr, "tp: a rank went away; aborting the communicator\n");
+                    aborted.store(true);
+                    ctl->shutdown_all();
+                    abort_comm_once();
+                    return;
+                }
+                if (stop.load()) return;
             }
         });
     }
     ~NcclTransport() override {
-        const TpTeardownAction action = choose_nccl_teardown(
+        TpTeardownAction action = choose_nccl_teardown(
             aborted.load(), clean_stop_.load(), std::uncaught_exceptions(), uncaught_at_ctor_);
-        stop.store(true);
-        if (action == TpTeardownAction::Abort) {
+        {
+            std::lock_guard<std::mutex> lk(comm_mu_);
+            if (in_flight_ > 0 || abort_sent_) action = TpTeardownAction::Abort;
+        }
+        if (action == TpTeardownAction::Destroy) {
+            // Confirm every peer also entered a clean stop and did not die or choose abort.
+            // If a peer drops or aborts, ctl->all_gather fails (or the watchdog shuts ctl down) and we abort.
+            try {
+                const uint8_t ready = 1;
+                std::vector<uint8_t> all_ready(static_cast<size_t>(world_), 0);
+                ctl->all_gather(&ready, all_ready.data(), sizeof ready);
+                for (uint8_t v : all_ready) {
+                    if (v != 1) {
+                        action = TpTeardownAction::Abort;
+                        break;
+                    }
+                }
+            } catch (...) {
+                action = TpTeardownAction::Abort;
+            }
+        }
+        const std::vector<std::intptr_t> fds = ctl->fds();
+        if (action == TpTeardownAction::Abort || aborted.load() || sock::hung_up(fds.data(), fds.size(), 0)) {
             aborted.store(true);
             ctl->shutdown_all();
+            stop.store(true);
+            if (watchdog.joinable()) watchdog.join();
+            abort_comm_once();
+            return;
         }
+        in_destroy_.store(true);
+        stop.store(true);
         if (watchdog.joinable()) watchdog.join();
-        const bool do_abort = (action == TpTeardownAction::Abort) || aborted.load();
-        if (ncclComm_t c = take_comm()) {
-            if (do_abort) ncclCommAbort(c);
-            else ncclCommDestroy(c);
+        if (aborted.load() || sock::hung_up(fds.data(), fds.size(), 0)) {
+            aborted.store(true);
+            ctl->shutdown_all();
+            abort_comm_once();
+            return;
         }
+        ncclComm_t c = nullptr;
+        {
+            std::lock_guard<std::mutex> lk(comm_mu_);
+            if (abort_sent_ || in_flight_ > 0 || !comm) {
+                aborted.store(true);
+            } else {
+                c = std::exchange(comm, nullptr);
+            }
+        }
+        if (c) ncclCommDestroy(c);
+        else abort_comm_once();
     }
-    ncclComm_t take_comm() noexcept {
-        std::lock_guard<std::mutex> lk(comm_mu_);
-        return std::exchange(comm, nullptr);
-    }
+    struct CommLease {
+        NcclTransport & self;
+        ncclComm_t c = nullptr;
+        explicit CommLease(NcclTransport & s) : self(s) {
+            std::lock_guard<std::mutex> lk(self.comm_mu_);
+            if (self.aborted.load() || self.abort_sent_ || !self.comm)
+                throw std::runtime_error("tp: another rank went away");
+            ++self.in_flight_;
+            c = self.comm;
+        }
+        ~CommLease() {
+            std::lock_guard<std::mutex> lk(self.comm_mu_);
+            --self.in_flight_;
+        }
+        CommLease(const CommLease &) = delete;
+        CommLease & operator=(const CommLease &) = delete;
+    };
     void abort_comm_once() noexcept {
-        if (ncclComm_t c = take_comm()) ncclCommAbort(c);
-    }
-    ncclComm_t live_comm() const {
-        if (aborted.load()) throw std::runtime_error("tp: another rank went away");
-        std::lock_guard<std::mutex> lk(comm_mu_);
-        if (!comm) throw std::runtime_error("tp: another rank went away");
-        return comm;
+        ncclComm_t c = nullptr;
+        {
+            std::lock_guard<std::mutex> lk(comm_mu_);
+            aborted.store(true);
+            if (abort_sent_ || !comm) return;
+            abort_sent_ = true;
+            c = std::exchange(comm, nullptr);
+        }
+        // Call ncclCommAbort outside comm_mu_ (and without waiting for in_flight_ == 0) so a blocking collective
+        // stuck waiting on a dead peer cannot deadlock the abort. Note: blocking-mode NCCL does not formally
+        // guarantee concurrency safety between ncclCommAbort and an in-flight collective; switching to
+        // ncclConfig_t{blocking=0} + ncclCommGetAsyncError is the full fix in a follow-up.
+        ncclCommAbort(c);
     }
     void all_reduce_sum(float * x, size_t n, cudaStream_t s) override {
-        nck(ncclAllReduce(x, x, n, ncclFloat, ncclSum, live_comm(), s), "all-reduce");
+        CommLease lease(*this);
+        nck(ncclAllReduce(x, x, n, ncclFloat, ncclSum, lease.c, s), "all-reduce");
     }
     void broadcast(void * buf, size_t bytes, int root, cudaStream_t s) override {
-        nck(ncclBroadcast(buf, buf, bytes, ncclUint8, root, live_comm(), s), "broadcast");
+        CommLease lease(*this);
+        nck(ncclBroadcast(buf, buf, bytes, ncclUint8, root, lease.c, s), "broadcast");
     }
     void all_gather(const void * sendp, void * recvp, size_t bytes, cudaStream_t s) override {
-        nck(ncclAllGather(sendp, recvp, bytes, ncclUint8, live_comm(), s), "all-gather");
+        CommLease lease(*this);
+        nck(ncclAllGather(sendp, recvp, bytes, ncclUint8, lease.c, s), "all-gather");
     }
     void send(const void * buf, size_t bytes, int peer, cudaStream_t s) override {
-        nck(ncclSend(buf, bytes, ncclUint8, peer, live_comm(), s), "send");
+        CommLease lease(*this);
+        nck(ncclSend(buf, bytes, ncclUint8, peer, lease.c, s), "send");
     }
     void recv(void * buf, size_t bytes, int peer, cudaStream_t s) override {
-        nck(ncclRecv(buf, bytes, ncclUint8, peer, live_comm(), s), "recv");
+        CommLease lease(*this);
+        nck(ncclRecv(buf, bytes, ncclUint8, peer, lease.c, s), "recv");
     }
     void group_begin() override { nck(ncclGroupStart(), "group start"); }
     void group_end() override { nck(ncclGroupEnd(), "group end"); }
@@ -118,12 +184,14 @@ private:
     int rank_ = 0, world_ = 1;
     mutable std::mutex comm_mu_;
     ncclComm_t comm = nullptr;
+    bool abort_sent_ = false;
+    int in_flight_ = 0;
     std::unique_ptr<CtlStar> ctl;
     // a rank that dies (killed, out of memory) must not leave the others spinning in a collective: the watchdog sees a
     // control connection hang up, aborts the communicator (the pending NCCL call returns an error) and closes the other
     // links, so every remaining rank sees it too
     int uncaught_at_ctor_ = std::uncaught_exceptions();
-    std::atomic<bool> stop{false}, aborted{false}, clean_stop_{false};
+    std::atomic<bool> stop{false}, aborted{false}, clean_stop_{false}, in_destroy_{false};
     std::thread watchdog;
 };
 }  // namespace

@@ -2,7 +2,7 @@
 // Pure multi-process TpComm transport negotiation rules (no CUDA, NCCL, or sockets).
 #include <cstddef>
 #include <cstdint>
-#if __cplusplus >= 202002L
+#if __cplusplus >= 202002L || (defined(_MSVC_LANG) && _MSVC_LANG >= 202002L)
 #include <span>
 #endif
 #include <string>
@@ -12,7 +12,7 @@ namespace tqllm {
 enum class TpTransportChoice { Host, Nccl };
 enum class TpTeardownAction { Destroy, Abort };
 
-#if __cplusplus >= 202002L
+#if __cplusplus >= 202002L || (defined(_MSVC_LANG) && _MSVC_LANG >= 202002L)
 // Select the multi-process data transport from each rank's reported NCCL version (0 = unavailable in that rank's build).
 // Ranks must agree on the engine commit and protocol. NCCL is selected automatically when at least two ranks are present
 // and every rank reports the same positive NCCL version; otherwise all ranks use pinned host memory over TCP.

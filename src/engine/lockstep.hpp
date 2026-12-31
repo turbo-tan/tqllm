@@ -206,6 +206,11 @@ public:
     ~LockstepEngine() override {
         if (std::uncaught_exceptions() > uncaught_at_ctor_) {
             if (ch_) ch_->shutdown();
+            if (cleanup_) {
+                auto fn = std::move(cleanup_);
+                cleanup_ = nullptr;
+                try { fn(); } catch (...) {}
+            }
         } else {
             try { stop_followers(); } catch (...) {}
         }
