@@ -221,7 +221,7 @@ std::vector<int> MixedExpertCache::prepare_impl(int layer, const std::vector<int
             s.tier->mark_layer_seen(layer);
         }
     }
-    for (const auto & item : incoming) s.validate_prepacked(*bank, item.prepacked);
+    for (const auto & item : incoming) s.validate_prepacked(*bank, item.id, item.prepacked);
     if (demand_accounting) s.active = -1;
     bool all_loader = !s.tier && !stream_payloads && !s.staged_misses && !incoming.empty();
     if (all_loader && s.prepacked) for (const auto & item : incoming) if (item.prepacked) { all_loader = false; break; }
@@ -722,7 +722,7 @@ std::vector<int> MixedExpertCache::prepare_impl(int layer, const std::vector<int
             s.counters.transfer_bytes += off;
             batch_commit.push_back({id, target});
         } else if (packed_src) {
-            const size_t total = s.compact_host_block(*bank) ? SizedSlots::total(bank->sized->of(id)) : State::expert_bytes(*bank);
+            const size_t total = s.host_block_bytes(*bank, id);
             idle_host(); std::memcpy(s.staging + offset, packed_src, total);
             for_each_bank_plane(*bank, target, id, [&](char * dev, size_t po, size_t bytes) {
                 scatter.push_back({s.device_staging + offset + po, dev, bytes});
