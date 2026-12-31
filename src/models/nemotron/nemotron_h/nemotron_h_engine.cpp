@@ -1185,7 +1185,7 @@ struct NemotronHEngine final : OneTokenEngine, MongrelKvInjector {
         const ChspTargetContract contract = nemotron_h_build_chsp_contract(hp, context_);
         // Phase 1: full host decode, pure-NoPE & geometry validation (zero GPU mutation on error).
         ChspHydrationPlan plan;
-        const auto err = plan_chsp_hydration(page, contract, plan);
+        const auto err = plan_chsp_hydration(page, contract, plan, MongrelKvStageMode::Bf16Direct);
         if (!err.ok()) return err.code + ": " + err.message;
 
         // Phase 2: transpose CHSP conv_state from tap-major [d_conv - 1, d_conv_ch] to
@@ -1215,9 +1215,8 @@ struct NemotronHEngine final : OneTokenEngine, MongrelKvInjector {
         }
         for (size_t a = 0; a < plan.attn_layers.size(); ++a) {
             const auto & al = plan.attn_layers[a];
-            const size_t copy_bytes = al.k_bf16.size() * sizeof(uint16_t);
-            ck(cudaMemcpyAsync(kc_[a].p, al.k_bf16.data(), copy_bytes, cudaMemcpyHostToDevice, stream));
-            ck(cudaMemcpyAsync(vc_[a].p, al.v_bf16.data(), copy_bytes, cudaMemcpyHostToDevice, stream));
+            ck(cudaMemcpyAsync(kc_[a].p, al.k_bf16_raw(), al.k_bf16_bytes(), cudaMemcpyHostToDevice, stream));
+            ck(cudaMemcpyAsync(vc_[a].p, al.v_bf16_raw(), al.v_bf16_bytes(), cudaMemcpyHostToDevice, stream));
         }
         ck(cudaStreamSynchronize(stream));
         mk_guard_.arm(plan.n_pos, page.pinned_sha256);

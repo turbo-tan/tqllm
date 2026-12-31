@@ -11,6 +11,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -55,6 +56,11 @@ enum class MongrelKvQuant : uint8_t {
     Bf16 = 1,
     Int8Group32 = 2,
     Int4Group32 = 3,
+};
+
+enum class MongrelKvStageMode : uint8_t {
+    FullHostF32AndBf16 = 0,  // Populates owned k_f32/v_f32 and k_bf16/v_bf16 (default, conformance/export).
+    Bf16Direct = 1,          // Engine upload fast path: omits host FP32; zero-copy BF16 view when possible.
 };
 
 struct MongrelKvError {
@@ -166,6 +172,14 @@ struct MongrelKvLoadRequest {
 
     bool has_inline_page = false;
     std::vector<uint8_t> inline_page_bytes;
+    std::shared_ptr<const std::vector<uint8_t>> shared_inline_page_bytes;
+    struct PreverifiedPageMeta {
+        MongrelKvFormat format = MongrelKvFormat::Unknown;
+        uint32_t n_tokens = 0;
+        uint32_t crc32 = 0;
+        std::string sha256;
+    };
+    std::optional<PreverifiedPageMeta> preverified_page_meta;
     bool has_inline_manifest = false;
     std::string inline_manifest_json;
     bool has_inline_raw = false;
@@ -191,6 +205,7 @@ struct MongrelKvLoadRequest {
 struct MongrelKvVerifiedPage {
     MongrelKvFormat format = MongrelKvFormat::Unknown;
     std::vector<uint8_t> page_bytes;
+    std::shared_ptr<const std::vector<uint8_t>> shared_page_bytes;
     uint32_t pinned_crc32 = 0;
     std::string pinned_sha256;
     uint32_t pos_offset = 0;
@@ -200,6 +215,15 @@ struct MongrelKvVerifiedPage {
     std::string isolation_salt;  // normative "mongrelkv:<64-hex>"
     std::string effective_system_prompt_sha256;
     std::string effective_base_fingerprint;
+
+    const uint8_t * page_data() const noexcept {
+        return !page_bytes.empty() ? page_bytes.data()
+               : (shared_page_bytes ? shared_page_bytes->data() : nullptr);
+    }
+    size_t page_size() const noexcept {
+        return !page_bytes.empty() ? page_bytes.size()
+               : (shared_page_bytes ? shared_page_bytes->size() : 0u);
+    }
 
     // Worker-side TOCTOU re-verification before mutating any live KV or recurrent buffer.
     MongrelKvError verify_pinned_integrity() const;
@@ -265,6 +289,24 @@ struct MkkvStagedLayer {
     std::vector<float> v_f32;     // [n_tokens, n_kv_heads * head_dim]
     std::vector<uint16_t> k_bf16; // [n_tokens, n_kv_heads * head_dim]
     std::vector<uint16_t> v_bf16; // [n_tokens, n_kv_heads * head_dim]
+    // Non-owning little-endian BF16 views into MongrelKvVerifiedPage::page_data() (Bf16Direct mode).
+    const uint8_t * k_bf16_view = nullptr;
+    const uint8_t * v_bf16_view = nullptr;
+    size_t k_bf16_view_elems = 0;
+    size_t v_bf16_view_elems = 0;
+
+    const void * k_bf16_raw() const noexcept {
+        return k_bf16_view ? static_cast<const void *>(k_bf16_view)
+                           : static_cast<const void *>(k_bf16.data());
+    }
+    const void * v_bf16_raw() const noexcept {
+        return v_bf16_view ? static_cast<const void *>(v_bf16_view)
+                           : static_cast<const void *>(v_bf16.data());
+    }
+    size_t k_bf16_elems() const noexcept { return k_bf16_view ? k_bf16_view_elems : k_bf16.size(); }
+    size_t v_bf16_elems() const noexcept { return v_bf16_view ? v_bf16_view_elems : v_bf16.size(); }
+    size_t k_bf16_bytes() const noexcept { return k_bf16_elems() * sizeof(uint16_t); }
+    size_t v_bf16_bytes() const noexcept { return v_bf16_elems() * sizeof(uint16_t); }
 };
 
 struct MkkvHydrationPlan {
@@ -286,7 +328,8 @@ struct MkkvHydrationPlan {
 MongrelKvError plan_mkkv_hydration(
     const MongrelKvVerifiedPage & verified,
     const MkkvTargetContract & target,
-    MkkvHydrationPlan & out_plan);
+    MkkvHydrationPlan & out_plan,
+    MongrelKvStageMode stage_mode = MongrelKvStageMode::FullHostF32AndBf16);
 
 // Direct FP64 RoPE rebasing wrapper over mk_rope_rebase_keys_f32_checked.
 MongrelKvError mongrelkv_rebase_rope_keys_f32(
@@ -359,6 +402,10 @@ struct MhspStagedLayer {
     std::vector<float> v_f32;
     std::vector<uint16_t> k_bf16;
     std::vector<uint16_t> v_bf16;
+    const void * k_bf16_raw() const noexcept { return static_cast<const void *>(k_bf16.data()); }
+    const void * v_bf16_raw() const noexcept { return static_cast<const void *>(v_bf16.data()); }
+    size_t k_bf16_bytes() const noexcept { return k_bf16.size() * sizeof(uint16_t); }
+    size_t v_bf16_bytes() const noexcept { return v_bf16.size() * sizeof(uint16_t); }
     std::vector<float> conv_state;
     std::vector<float> gdn_state;
     uint32_t idx_n_pooled = 0;
@@ -380,7 +427,8 @@ struct MhspHydrationPlan {
 MongrelKvError plan_mhsp_hydration(
     const MongrelKvVerifiedPage & verified,
     const MhspTargetContract & target,
-    MhspHydrationPlan & out_plan);
+    MhspHydrationPlan & out_plan,
+    MongrelKvStageMode stage_mode = MongrelKvStageMode::FullHostF32AndBf16);
 
 // ---- Hybrid CHSP (Nemotron-H / Cascade 3: Mamba-2 + Pure-NoPE Attention) ----
 
@@ -413,6 +461,10 @@ struct ChspStagedAttnLayer {
     std::vector<float> v_f32;
     std::vector<uint16_t> k_bf16;
     std::vector<uint16_t> v_bf16;
+    const void * k_bf16_raw() const noexcept { return static_cast<const void *>(k_bf16.data()); }
+    const void * v_bf16_raw() const noexcept { return static_cast<const void *>(v_bf16.data()); }
+    size_t k_bf16_bytes() const noexcept { return k_bf16.size() * sizeof(uint16_t); }
+    size_t v_bf16_bytes() const noexcept { return v_bf16.size() * sizeof(uint16_t); }
 };
 
 struct ChspHydrationPlan {
@@ -427,7 +479,8 @@ struct ChspHydrationPlan {
 MongrelKvError plan_chsp_hydration(
     const MongrelKvVerifiedPage & verified,
     const ChspTargetContract & target,
-    ChspHydrationPlan & out_plan);
+    ChspHydrationPlan & out_plan,
+    MongrelKvStageMode stage_mode = MongrelKvStageMode::FullHostF32AndBf16);
 
 // ---- Speculative Decoding Rollback Prefix Guard ----
 
