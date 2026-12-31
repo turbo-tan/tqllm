@@ -3,6 +3,7 @@
 #endif
 
 #include "mongrelkv.hpp"
+#include "mongrelkv_fast.hpp"
 
 #include <mongrelkv.h>
 
@@ -12,6 +13,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <limits>
 #include <set>
 #include <unordered_map>
@@ -32,11 +34,6 @@ struct MkFreeDeleter {
     void operator()(void * p) const noexcept {
         if (p) mk_free(p);
     }
-};
-
-struct MkMkkvGuard {
-    mk_mkkv_page_t page{};
-    ~MkMkkvGuard() { mk_mkkv_page_free(&page); }
 };
 
 struct MkMhspGuard {
@@ -170,16 +167,11 @@ MongrelKvError read_trusted_regular_file(
 #endif
 }
 
-// Read a confined untrusted file across config.allowed_page_dirs using canonical mk_read_file_confined.
-// Returns which allowed_dir matched on success (so sidecars are resolved strictly under the same root).
-MongrelKvError read_confined_across_dirs(
+template <typename TryDirFn>
+MongrelKvError try_confined_dirs(
     const std::vector<std::string> & allowed_dirs,
     const std::string & req_path,
-    size_t max_bytes,
-    std::vector<uint8_t> & out_bytes,
-    std::string & matched_dir) {
-    out_bytes.clear();
-    matched_dir.clear();
+    TryDirFn && try_dir) {
     if (allowed_dirs.empty()) {
         return MongrelKvError::make(MongrelKvErrorKind::Disabled, "mongrel_kv_disabled",
                                     "disk page loading disabled: configure --enable-mongrel-kv-dir");
@@ -192,11 +184,28 @@ MongrelKvError read_confined_across_dirs(
         return MongrelKvError::make(MongrelKvErrorKind::Security, "mongrel_kv_security_error",
                                     "page path must be non-empty without NUL bytes");
     }
-
     bool saw_security = false;
     mk_status_t last_err = MK_ERR_IO;
     for (const auto & dir : allowed_dirs) {
         if (dir.empty()) continue;
+        const mk_status_t st = try_dir(dir);
+        if (st == MK_OK) return MongrelKvError::success();
+        last_err = st;
+        if (st == MK_ERR_SECURITY || st == MK_ERR_SIZE_LIMIT || st == MK_ERR_OVERFLOW) saw_security = true;
+    }
+    if (saw_security) {
+        return MongrelKvError::make(MongrelKvErrorKind::Security, "mongrel_kv_security_error",
+                                    "confined disk load rejected (path escape, symlink, FIFO, or size limit)");
+    }
+    return map_mk_error(last_err, "confined disk load failed");
+}
+
+MongrelKvError read_confined_across_dirs(
+    const std::vector<std::string> & allowed_dirs, const std::string & req_path,
+    size_t max_bytes, std::vector<uint8_t> & out_bytes, std::string & matched_dir) {
+    out_bytes.clear();
+    matched_dir.clear();
+    return try_confined_dirs(allowed_dirs, req_path, [&](const std::string & dir) {
         uint8_t * raw = nullptr;
         size_t len = 0;
         const mk_status_t st = mk_read_file_confined(dir.c_str(), req_path.c_str(), max_bytes, &raw, &len);
@@ -204,122 +213,96 @@ MongrelKvError read_confined_across_dirs(
         if (st == MK_OK) {
             out_bytes.assign(raw, raw + len);
             matched_dir = dir;
-            return MongrelKvError::success();
         }
-        last_err = st;
-        if (st == MK_ERR_SECURITY || st == MK_ERR_SIZE_LIMIT || st == MK_ERR_OVERFLOW) {
-            saw_security = true;
-        }
-    }
-    if (saw_security) {
-        return MongrelKvError::make(MongrelKvErrorKind::Security, "mongrel_kv_security_error",
-                                    "confined disk load rejected (path escape, symlink, FIFO, or size limit)");
-    }
-    return map_mk_error(last_err, "confined disk load failed");
+        return st;
+    });
 }
 
-// Read a page + sibling .manifest.json + .raw sidecars atomically relative to a single
-// pinned parent directory fd (`openat(O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC)`) via canonical
-// `mk_read_confined_bundle`.
 MongrelKvError read_confined_bundle_across_dirs(
-    const std::vector<std::string> & allowed_dirs,
-    const std::string & req_path,
-    size_t max_page_bytes,
-    std::vector<uint8_t> & out_page,
-    bool & out_has_manifest,
-    std::vector<uint8_t> & out_manifest,
-    bool & out_has_raw,
-    std::vector<uint8_t> & out_raw) {
+    const std::vector<std::string> & allowed_dirs, const std::string & req_path, size_t max_page_bytes,
+    std::vector<uint8_t> & out_page, uint32_t & out_page_crc32, uint8_t out_page_sha256[MK_SHA256_BYTES],
+    bool & out_has_manifest, std::vector<uint8_t> & out_manifest,
+    bool & out_has_raw, std::vector<uint8_t> & out_raw) {
     out_page.clear();
+    out_page_crc32 = 0u;
+    std::memset(out_page_sha256, 0, MK_SHA256_BYTES);
     out_has_manifest = false;
     out_manifest.clear();
     out_has_raw = false;
     out_raw.clear();
-    if (allowed_dirs.empty()) {
-        return MongrelKvError::make(MongrelKvErrorKind::Disabled, "mongrel_kv_disabled",
-                                    "disk page loading disabled: configure --enable-mongrel-kv-dir");
-    }
-    if (!mk_has_confined_posix_loader()) {
-        return MongrelKvError::make(MongrelKvErrorKind::Security, "mongrel_kv_security_error",
-                                    "confined POSIX openat(O_NOFOLLOW) loader unavailable on this platform");
-    }
-    if (req_path.empty() || req_path.find('\0') != std::string::npos) {
-        return MongrelKvError::make(MongrelKvErrorKind::Security, "mongrel_kv_security_error",
-                                    "page path must be non-empty without NUL bytes");
-    }
-
-    bool saw_security = false;
-    mk_status_t last_err = MK_ERR_IO;
-    for (const auto & dir : allowed_dirs) {
-        if (dir.empty()) continue;
-        mk_confined_bundle_t bundle{};
-        const mk_status_t st = mk_read_confined_bundle(dir.c_str(), req_path.c_str(), max_page_bytes, &bundle);
-        if (st == MK_OK) {
-            if (bundle.page_bytes && bundle.page_len > 0) {
-                out_page.assign(bundle.page_bytes, bundle.page_bytes + bundle.page_len);
-            }
-            if (bundle.has_manifest && bundle.manifest_json && bundle.manifest_len > 0) {
-                out_has_manifest = true;
-                out_manifest.assign(bundle.manifest_json, bundle.manifest_json + bundle.manifest_len);
-            }
-            if (bundle.has_raw && bundle.raw_bytes && bundle.raw_len > 0) {
-                out_has_raw = true;
-                out_raw.assign(bundle.raw_bytes, bundle.raw_bytes + bundle.raw_len);
-            }
-            mk_confined_bundle_free(&bundle);
-            return MongrelKvError::success();
-        }
-        mk_confined_bundle_free(&bundle);
-        last_err = st;
-        if (st == MK_ERR_SECURITY || st == MK_ERR_SIZE_LIMIT || st == MK_ERR_OVERFLOW) {
-            saw_security = true;
-        }
-    }
-    if (saw_security) {
-        return MongrelKvError::make(MongrelKvErrorKind::Security, "mongrel_kv_security_error",
-                                    "confined disk load rejected (path escape, symlink, FIFO, or size limit)");
-    }
-    return map_mk_error(last_err, "confined disk load failed");
+    return try_confined_dirs(allowed_dirs, req_path, [&](const std::string & dir) {
+        return mk_fast::read_confined_bundle_streaming(
+            dir.c_str(), req_path.c_str(), max_page_bytes,
+            out_page, out_page_crc32, out_page_sha256,
+            out_has_manifest, out_manifest, out_has_raw, out_raw);
+    });
 }
 
 mk_rope_style_t to_c_rope_style(MongrelKvRopeStyle style) {
     switch (style) {
-        case MongrelKvRopeStyle::None:
-            return MK_ROPE_NONE;
-        case MongrelKvRopeStyle::Gemma4Proportional:
-            return MK_ROPE_PROPORTIONAL;
-        case MongrelKvRopeStyle::NeoX:
-            return MK_ROPE_NEOX;
-        case MongrelKvRopeStyle::Norm:
-            return MK_ROPE_NORM;
+        case MongrelKvRopeStyle::None: return MK_ROPE_NONE;
+        case MongrelKvRopeStyle::Gemma4Proportional: return MK_ROPE_PROPORTIONAL;
+        case MongrelKvRopeStyle::NeoX: return MK_ROPE_NEOX;
+        case MongrelKvRopeStyle::Norm: return MK_ROPE_NORM;
     }
     return MK_ROPE_NONE;
 }
 
 mk_mkkv_quant_t to_c_quant(MongrelKvQuant q) {
     switch (q) {
-        case MongrelKvQuant::Bf16:
-            return MK_MKKV_QUANT_BF16;
-        case MongrelKvQuant::Int8Group32:
-            return MK_MKKV_QUANT_INT8_G32;
-        case MongrelKvQuant::Int4Group32:
-            return MK_MKKV_QUANT_INT4_G32;
+        case MongrelKvQuant::Bf16: return MK_MKKV_QUANT_BF16;
+        case MongrelKvQuant::Int8Group32: return MK_MKKV_QUANT_INT8_G32;
+        case MongrelKvQuant::Int4Group32: return MK_MKKV_QUANT_INT4_G32;
     }
     return MK_MKKV_QUANT_BF16;
 }
 
 MongrelKvError f32_vec_to_bf16_checked(const std::vector<float> & src, std::vector<uint16_t> & dst) {
     dst.resize(src.size());
-    for (size_t i = 0; i < src.size(); ++i) {
-        uint16_t bits = 0;
-        const mk_status_t st = mk_f32_to_bf16_finite(src[i], &bits);
-        if (st != MK_OK) {
-            dst.clear();
-            return map_mk_error(st, "non-finite float during BF16 conversion");
-        }
-        dst[i] = bits;
+    const mk_status_t st = mk_fast::f32_to_bf16_checked(src.data(), src.size(), dst.data());
+    if (st != MK_OK) {
+        dst.clear();
+        return map_mk_error(st, "non-finite float during BF16 conversion");
     }
     return MongrelKvError::success();
+}
+
+MongrelKvError stage_hybrid_kv_planes(
+    const uint8_t * k_bytes,
+    const uint8_t * v_bytes,
+    size_t kv_bytes_len,
+    uint8_t kv_type,
+    uint32_t n_pos,
+    uint32_t kv_heads,
+    uint32_t head_dim,
+    MongrelKvStageMode stage_mode,
+    const char * label,
+    std::vector<float> & k_f32,
+    std::vector<float> & v_f32,
+    std::vector<uint16_t> & k_bf16,
+    std::vector<uint16_t> & v_bf16) {
+    const size_t n_elems = static_cast<size_t>(n_pos) * kv_heads * head_dim;
+    if (stage_mode == MongrelKvStageMode::Bf16Direct) {
+        k_bf16.resize(n_elems);
+        v_bf16.resize(n_elems);
+        const mk_status_t kst = mk_fast::hybrid_kv_dequant_to_bf16(
+            k_bytes, kv_bytes_len, kv_type, n_pos, kv_heads, head_dim, k_bf16.data());
+        if (kst != MK_OK) return map_mk_error(kst, std::string(label) + " K direct-to-BF16 dequant failed");
+        const mk_status_t vst = mk_fast::hybrid_kv_dequant_to_bf16(
+            v_bytes, kv_bytes_len, kv_type, n_pos, kv_heads, head_dim, v_bf16.data());
+        if (vst != MK_OK) return map_mk_error(vst, std::string(label) + " V direct-to-BF16 dequant failed");
+        return MongrelKvError::success();
+    }
+    k_f32.resize(n_elems);
+    v_f32.resize(n_elems);
+    const mk_status_t kst = mk_hybrid_kv_dequantize(
+        k_bytes, kv_bytes_len, kv_type, n_pos, kv_heads, head_dim, k_f32.data(), k_f32.size());
+    if (kst != MK_OK) return map_mk_error(kst, std::string(label) + " K dequant failed");
+    const mk_status_t vst = mk_hybrid_kv_dequantize(
+        v_bytes, kv_bytes_len, kv_type, n_pos, kv_heads, head_dim, v_f32.data(), v_f32.size());
+    if (vst != MK_OK) return map_mk_error(vst, std::string(label) + " V dequant failed");
+    if (auto e = f32_vec_to_bf16_checked(k_f32, k_bf16); !e.ok()) return e;
+    return f32_vec_to_bf16_checked(v_f32, v_bf16);
 }
 
 }  // namespace
@@ -333,15 +316,11 @@ void mongrelkv_secure_wipe(void * ptr, size_t len) noexcept {
 }
 
 uint32_t mongrelkv_crc32(const uint8_t * data, size_t len) {
-    return mk_crc32(data, len);
+    return mk_fast::crc32(data, len);
 }
 
 std::string mongrelkv_sha256_hex(const uint8_t * data, size_t len) {
-    uint8_t digest[MK_SHA256_BYTES];
-    mk_sha256(data, len, digest);
-    char hex[MK_SHA256_HEX_LEN + 1];
-    mk_hex_encode(digest, MK_SHA256_BYTES, hex);
-    return std::string(hex, MK_SHA256_HEX_LEN);
+    return mk_fast::sha256_hex(data, len);
 }
 
 bool mongrelkv_ct_eq(const void * a, const void * b, size_t len) {
@@ -539,12 +518,16 @@ MongrelKvError MongrelKvConfig::validate_startup_policy() const {
 }
 
 MongrelKvError MongrelKvVerifiedPage::verify_pinned_integrity() const {
-    const uint32_t actual_crc = mk_crc32(page_bytes.data(), page_bytes.size());
+    const uint8_t * data = page_data();
+    const size_t len = page_size();
+    uint32_t actual_crc = 0u;
+    uint8_t actual_sha_bytes[MK_SHA256_BYTES];
+    mk_fast::crc32_and_sha256(data, len, actual_crc, actual_sha_bytes);
     if (actual_crc != pinned_crc32) {
         return MongrelKvError::make(MongrelKvErrorKind::Security, "mongrel_kv_security_error",
                                     "TOCTOU CRC32 mismatch before live tensor mutation");
     }
-    const std::string actual_sha = mongrelkv_sha256_hex(page_bytes.data(), page_bytes.size());
+    const std::string actual_sha = mk_fast::bytes_to_hex(actual_sha_bytes, MK_SHA256_BYTES);
     if (actual_sha.size() != pinned_sha256.size() ||
         !mk_ct_eq(actual_sha.data(), pinned_sha256.data(), actual_sha.size())) {
         return MongrelKvError::make(MongrelKvErrorKind::Security, "mongrel_kv_security_error",
@@ -595,6 +578,12 @@ MongrelKvError load_and_verify_mongrel_kv(
     }
 
     std::vector<uint8_t> page_bytes;
+    std::shared_ptr<const std::vector<uint8_t>> shared_page;
+    uint32_t pinned_crc = 0u;
+    uint8_t pinned_sha_bytes[MK_SHA256_BYTES]{};
+    std::string pinned_sha;
+    bool have_digests = false;
+    bool use_preverified = false;
     bool has_manifest = false;
     std::vector<uint8_t> manifest_bytes;
     bool has_raw = false;
@@ -605,8 +594,6 @@ MongrelKvError load_and_verify_mongrel_kv(
             return MongrelKvError::make(MongrelKvErrorKind::Validation, "mongrel_kv_invalid",
                                         "inline manifest_json/raw_base64 cannot be combined with disk page_path");
         }
-        // Single pinned parent dirfd (`mk_read_confined_bundle`) loads page + sibling sidecars
-        // without re-walking the path between page and sidecar reads.
         const size_t disk_limit = std::min(config.max_page_bytes, kMongrelKvMaxPageBytes);
         if (disk_limit == 0) {
             return MongrelKvError::make(MongrelKvErrorKind::Validation, "mongrel_kv_invalid",
@@ -614,8 +601,10 @@ MongrelKvError load_and_verify_mongrel_kv(
         }
         auto err = read_confined_bundle_across_dirs(
             config.allowed_page_dirs, req.page_path, disk_limit,
-            page_bytes, has_manifest, manifest_bytes, has_raw, raw_bytes);
+            page_bytes, pinned_crc, pinned_sha_bytes,
+            has_manifest, manifest_bytes, has_raw, raw_bytes);
         if (!err.ok()) return err;
+        have_digests = true;
 
         if (!req.manifest_path.empty()) {
             std::string ignored_dir;
@@ -643,13 +632,28 @@ MongrelKvError load_and_verify_mongrel_kv(
                                         "inline MongrelKV payloads are disabled by policy");
         }
         const size_t limit = std::min(config.max_inline_bytes, kMongrelKvMaxPageBytes);
-        if (req.inline_page_bytes.empty() || req.inline_page_bytes.size() > limit) {
-            return MongrelKvError::make(MongrelKvErrorKind::Security, "mongrel_kv_security_error",
-                                        "inline page size out of bounds");
+        if (req.shared_inline_page_bytes) {
+            if (req.shared_inline_page_bytes->empty() || req.shared_inline_page_bytes->size() > limit) {
+                return MongrelKvError::make(MongrelKvErrorKind::Security, "mongrel_kv_security_error",
+                                            "inline page size out of bounds");
+            }
+            shared_page = req.shared_inline_page_bytes;
+            if (req.preverified_page_meta.has_value() &&
+                req.preverified_page_meta->format != MongrelKvFormat::Unknown &&
+                mk_hex_decode_32(req.preverified_page_meta->sha256.c_str(), pinned_sha_bytes) == MK_OK) {
+                pinned_crc = req.preverified_page_meta->crc32;
+                pinned_sha = mk_fast::bytes_to_hex(pinned_sha_bytes, MK_SHA256_BYTES);
+                have_digests = true;
+                use_preverified = true;
+            }
+        } else {
+            if (req.inline_page_bytes.empty() || req.inline_page_bytes.size() > limit) {
+                return MongrelKvError::make(MongrelKvErrorKind::Security, "mongrel_kv_security_error",
+                                            "inline page size out of bounds");
+            }
+            page_bytes = req.inline_page_bytes;
         }
-        page_bytes = req.inline_page_bytes;
         if (req.has_inline_manifest) {
-            // Unsigned client-supplied manifest JSON must NEVER establish provenance.
             if (config.hmac_key.empty()) {
                 return MongrelKvError::make(
                     MongrelKvErrorKind::Security, "mongrel_kv_security_error",
@@ -672,58 +676,89 @@ MongrelKvError load_and_verify_mongrel_kv(
         }
     }
 
-    // Detect & strictly validate binary wire framing + finiteness via canonical <mongrelkv.h>.
-    const mk_format_t fmt = mk_detect_format(page_bytes.data(), page_bytes.size());
+    const uint8_t * raw_page_ptr = shared_page ? shared_page->data() : page_bytes.data();
+    const size_t raw_page_len = shared_page ? shared_page->size() : page_bytes.size();
+
+    // Detect & strictly validate binary wire framing + finiteness.
     MongrelKvFormat cpp_fmt = MongrelKvFormat::Unknown;
     uint32_t n_tokens = 0;
     bool is_hybrid = false;
     mk_hybrid_envelope_t hybrid_env{};
 
-    if (fmt == MK_FORMAT_MKKV) {
-        cpp_fmt = MongrelKvFormat::Mkkv;
-        MkMkkvGuard mkkv;
-        const mk_status_t st = mk_mkkv_parse(page_bytes.data(), page_bytes.size(), /*strict_bolt_geometry=*/0, &mkkv.page);
-        if (st != MK_OK) return map_mk_error(st, "MKKV decode failed");
-        n_tokens = mkkv.page.n_tokens;
-    } else if (fmt == MK_FORMAT_MHSP) {
-        if (req.pos_offset != 0) {
-            return MongrelKvError::make(MongrelKvErrorKind::Validation, "mongrel_kv_invalid",
-                                        "MHSP hybrid state pages require pos_offset=0");
+    if (use_preverified) {
+        cpp_fmt = req.preverified_page_meta->format;
+        n_tokens = req.preverified_page_meta->n_tokens;
+        is_hybrid = (cpp_fmt == MongrelKvFormat::Mhsp || cpp_fmt == MongrelKvFormat::Chsp);
+        if (is_hybrid) {
+            if (req.pos_offset != 0) {
+                return MongrelKvError::make(MongrelKvErrorKind::Validation, "mongrel_kv_invalid",
+                                            "hybrid MHSP/CHSP pages require pos_offset=0");
+            }
+            const mk_status_t env_st = mk_hybrid_envelope_decode(raw_page_ptr, raw_page_len, &hybrid_env);
+            if (env_st != MK_OK) return map_mk_error(env_st, "hybrid envelope decode failed");
         }
-        cpp_fmt = MongrelKvFormat::Mhsp;
-        is_hybrid = true;
-        MkMhspGuard mhsp;
-        const mk_status_t st = mk_mhsp_decode(page_bytes.data(), page_bytes.size(), &mhsp.page);
-        if (st != MK_OK) return map_mk_error(st, "MHSP decode failed");
-        n_tokens = mhsp.page.envelope.n_pos;
-        hybrid_env = mhsp.page.envelope;
-    } else if (fmt == MK_FORMAT_CHSP) {
-        if (req.pos_offset != 0) {
-            return MongrelKvError::make(MongrelKvErrorKind::Validation, "mongrel_kv_invalid",
-                                        "CHSP hybrid state pages require pos_offset=0");
-        }
-        cpp_fmt = MongrelKvFormat::Chsp;
-        is_hybrid = true;
-        MkChspGuard chsp;
-        const mk_status_t st = mk_chsp_decode(page_bytes.data(), page_bytes.size(), &chsp.page);
-        if (st != MK_OK) return map_mk_error(st, "CHSP decode failed");
-        n_tokens = chsp.page.envelope.n_pos;
-        hybrid_env = chsp.page.envelope;
     } else {
-        return MongrelKvError::make(MongrelKvErrorKind::Validation, "mongrel_kv_invalid",
-                                    "unknown or truncated MongrelKV magic (expected MKKV, MHSP, or CHSP)");
+        const mk_format_t fmt = mk_detect_format(raw_page_ptr, raw_page_len);
+        if (fmt == MK_FORMAT_MKKV) {
+            cpp_fmt = MongrelKvFormat::Mkkv;
+            mk_fast::MkkvParsedPage parsed;
+            const mk_status_t st = mk_fast::mkkv_parse_and_validate(raw_page_ptr, raw_page_len, /*strict_bolt_geometry=*/0, parsed);
+            if (st != MK_OK) return map_mk_error(st, "MKKV decode failed");
+            n_tokens = parsed.n_tokens;
+        } else if (fmt == MK_FORMAT_MHSP) {
+            if (req.pos_offset != 0) {
+                return MongrelKvError::make(MongrelKvErrorKind::Validation, "mongrel_kv_invalid",
+                                            "MHSP hybrid state pages require pos_offset=0");
+            }
+            cpp_fmt = MongrelKvFormat::Mhsp;
+            is_hybrid = true;
+            MkMhspGuard mhsp;
+            const mk_status_t st = mk_mhsp_decode(raw_page_ptr, raw_page_len, &mhsp.page);
+            if (st != MK_OK) return map_mk_error(st, "MHSP decode failed");
+            n_tokens = mhsp.page.envelope.n_pos;
+            hybrid_env = mhsp.page.envelope;
+        } else if (fmt == MK_FORMAT_CHSP) {
+            if (req.pos_offset != 0) {
+                return MongrelKvError::make(MongrelKvErrorKind::Validation, "mongrel_kv_invalid",
+                                            "CHSP hybrid state pages require pos_offset=0");
+            }
+            cpp_fmt = MongrelKvFormat::Chsp;
+            is_hybrid = true;
+            MkChspGuard chsp;
+            const mk_status_t st = mk_chsp_decode(raw_page_ptr, raw_page_len, &chsp.page);
+            if (st != MK_OK) return map_mk_error(st, "CHSP decode failed");
+            n_tokens = chsp.page.envelope.n_pos;
+            hybrid_env = chsp.page.envelope;
+        } else {
+            return MongrelKvError::make(MongrelKvErrorKind::Validation, "mongrel_kv_invalid",
+                                        "unknown or truncated MongrelKV magic (expected MKKV, MHSP, or CHSP)");
+        }
     }
 
-    // Build canonical bundle policy for mk_verify_manifest_bundle (never weakening server policy).
-    mk_bundle_policy_t pol{};
-    if (req.expected_crc32.has_value()) {
-        pol.check_crc32 = 1;
-        pol.expected_crc32 = *req.expected_crc32;
+    // Compute fast page digests once (already computed during streaming disk read or preverified handle).
+    if (!have_digests) {
+        mk_fast::crc32_and_sha256(raw_page_ptr, raw_page_len, pinned_crc, pinned_sha_bytes);
+        have_digests = true;
+    }
+    if (pinned_sha.empty()) {
+        pinned_sha = mk_fast::bytes_to_hex(pinned_sha_bytes, MK_SHA256_BYTES);
+    }
+
+    // Verify request-level CRC32 and SHA-256 against the single-pass digests (constant-time).
+    if (req.expected_crc32.has_value() && pinned_crc != *req.expected_crc32) {
+        return map_mk_error(MK_ERR_CRC_MISMATCH, "manifest/security bundle verification failed");
     }
     const std::string exp_page_sha = to_lower_trimmed(req.expected_sha256);
     if (!exp_page_sha.empty()) {
-        pol.expected_page_sha256 = exp_page_sha.c_str();
+        uint8_t exp_d[MK_SHA256_BYTES];
+        if (mk_hex_decode_32(exp_page_sha.c_str(), exp_d) != MK_OK ||
+            !mk_ct_eq(pinned_sha_bytes, exp_d, MK_SHA256_BYTES)) {
+            return map_mk_error(MK_ERR_DIGEST_MISMATCH, "manifest/security bundle verification failed");
+        }
     }
+
+    // Build canonical bundle policy for mk_verify_manifest_bundle (expected_crc32/sha256 already verified above).
+    mk_bundle_policy_t pol{};
     if (!config.hmac_key.empty()) {
         pol.hmac_key = config.hmac_key.data();
         pol.hmac_key_len = config.hmac_key.size();
@@ -756,7 +791,7 @@ MongrelKvError load_and_verify_mongrel_kv(
 
     MkManifestGuard mguard;
     const mk_status_t bundle_st = mk_verify_manifest_bundle(
-        page_bytes.data(), page_bytes.size(),
+        raw_page_ptr, raw_page_len,
         has_manifest ? manifest_bytes.data() : nullptr,
         has_manifest ? manifest_bytes.size() : 0u,
         has_raw ? raw_bytes.data() : nullptr,
@@ -886,9 +921,6 @@ MongrelKvError load_and_verify_mongrel_kv(
                                     "hybrid MHSP/CHSP pages require captured_token_origin=0");
     }
 
-    const uint32_t pinned_crc = mk_crc32(page_bytes.data(), page_bytes.size());
-    const std::string pinned_sha = mongrelkv_sha256_hex(page_bytes.data(), page_bytes.size());
-
     const std::string eff_sys = !manifest_sys.empty()
                                     ? manifest_sys
                                     : (!effective_req_sys.empty() ? effective_req_sys : config.expected_system_prompt_sha256);
@@ -902,8 +934,9 @@ MongrelKvError load_and_verify_mongrel_kv(
 
     out_page.format = cpp_fmt;
     out_page.page_bytes = std::move(page_bytes);
+    out_page.shared_page_bytes = std::move(shared_page);
     out_page.pinned_crc32 = pinned_crc;
-    out_page.pinned_sha256 = pinned_sha;
+    out_page.pinned_sha256 = std::move(pinned_sha);
     out_page.pos_offset = req.pos_offset;
     out_page.captured_token_origin = captured_origin;
     out_page.n_tokens = n_tokens;
@@ -948,7 +981,8 @@ MongrelKvError mongrelkv_rebase_rope_keys_f32(
 MongrelKvError plan_mkkv_hydration(
     const MongrelKvVerifiedPage & verified,
     const MkkvTargetContract & target,
-    MkkvHydrationPlan & out_plan) {
+    MkkvHydrationPlan & out_plan,
+    MongrelKvStageMode stage_mode) {
     out_plan = MkkvHydrationPlan{};
     if (verified.format != MongrelKvFormat::Mkkv) {
         return MongrelKvError::make(MongrelKvErrorKind::UnsupportedArchitecture,
@@ -960,20 +994,32 @@ MongrelKvError plan_mkkv_hydration(
                                     "mongrel_kv_unsupported_architecture",
                                     "MKKV cannot hydrate recurrent/hybrid models (use MHSP or CHSP)");
     }
-    if (auto err = verified.verify_pinned_integrity(); !err.ok()) return err;
 
-    MkMkkvGuard mkkv;
-    const mk_status_t st = mk_mkkv_parse(
-        verified.page_bytes.data(), verified.page_bytes.size(), /*strict_bolt_geometry=*/0, &mkkv.page);
-    if (st != MK_OK) return map_mk_error(st, "MKKV Phase-1 parse failed");
+    const uint8_t * wire_data = verified.page_data();
+    const size_t wire_len = verified.page_size();
+    std::future<MongrelKvError> verify_fut;
+    if (wire_len >= (1u << 20)) {
+        try {
+            verify_fut = std::async(std::launch::async, [&verified]() { return verified.verify_pinned_integrity(); });
+        } catch (...) {
+            if (auto err = verified.verify_pinned_integrity(); !err.ok()) return err;
+        }
+    } else if (auto err = verified.verify_pinned_integrity(); !err.ok()) {
+        return err;
+    }
+    auto finish_verify = [&]() -> MongrelKvError { return verify_fut.valid() ? verify_fut.get() : MongrelKvError::success(); };
+    auto fail_with = [&](MongrelKvError local_err) -> MongrelKvError { auto verr = finish_verify(); return verr.ok() ? local_err : verr; };
 
-    const uint64_t end_pos = static_cast<uint64_t>(verified.pos_offset) + static_cast<uint64_t>(mkkv.page.n_tokens);
+    mk_fast::MkkvParsedPage parsed;
+    const mk_status_t st = mk_fast::mkkv_parse_headers(wire_data, wire_len, /*strict_bolt_geometry=*/0, parsed);
+    if (st != MK_OK) return fail_with(map_mk_error(st, "MKKV Phase-1 parse failed"));
+
+    const uint64_t end_pos = static_cast<uint64_t>(verified.pos_offset) + static_cast<uint64_t>(parsed.n_tokens);
     if (end_pos > static_cast<uint64_t>(target.context_length)) {
-        return MongrelKvError::make(MongrelKvErrorKind::Validation, "mongrel_kv_invalid",
-                                    "MKKV pos_offset + n_tokens exceeds model context length");
+        return fail_with(MongrelKvError::make(MongrelKvErrorKind::Validation, "mongrel_kv_invalid",
+                                              "MKKV pos_offset + n_tokens exceeds model context length"));
     }
 
-    // Index target KV-owning layers by layer_id.
     std::unordered_map<uint16_t, const MkkvTargetLayerContract *> by_id;
     std::set<uint16_t> expected_global;
     std::set<uint16_t> expected_swa;
@@ -990,80 +1036,58 @@ MongrelKvError plan_mkkv_hydration(
     std::set<uint16_t> seen_layers;
     std::set<uint16_t> covered_global;
     std::set<uint16_t> covered_swa;
+    std::vector<const MkkvTargetLayerContract *> layer_contracts(parsed.layers.size(), nullptr);
 
     MkkvHydrationPlan plan;
     plan.pos_offset = verified.pos_offset;
     plan.captured_token_origin = verified.captured_token_origin;
     plan.delta_pos = delta_pos;
-    plan.n_tokens = mkkv.page.n_tokens;
+    plan.n_tokens = parsed.n_tokens;
     plan.new_position = static_cast<uint32_t>(end_pos);
-    plan.layers.reserve(mkkv.page.n_layers);
+    plan.layers.resize(parsed.layers.size());
 
-    for (size_t i = 0; i < mkkv.page.n_layers; ++i) {
-        const mk_mkkv_layer_view_t & lv = mkkv.page.layers[i];
+    // Validate all layer contracts BEFORE allocating staging buffers.
+    for (size_t i = 0; i < parsed.layers.size(); ++i) {
+        const auto & lv = parsed.layers[i];
         if (!seen_layers.insert(lv.layer_id).second) {
-            return MongrelKvError::make(MongrelKvErrorKind::Validation, "mongrel_kv_invalid",
-                                        "duplicate layer_id in MKKV page");
+            return fail_with(MongrelKvError::make(MongrelKvErrorKind::Validation, "mongrel_kv_invalid",
+                                                  "duplicate layer_id in MKKV page"));
         }
         const auto it = by_id.find(lv.layer_id);
         if (it == by_id.end()) {
-            return MongrelKvError::make(MongrelKvErrorKind::Validation, "mongrel_kv_invalid",
-                                        "MKKV layer_id " + std::to_string(lv.layer_id) + " has no KV cache in target model");
+            return fail_with(MongrelKvError::make(MongrelKvErrorKind::Validation, "mongrel_kv_invalid",
+                                                  "MKKV layer_id " + std::to_string(lv.layer_id) + " has no KV cache in target model"));
         }
         const MkkvTargetLayerContract & tc = *it->second;
         const bool lv_global = (lv.is_global != 0);
-        // MKKV v2 derives lv.is_global from Bolt's {5,11,17,23} helper; classify layers using
-        // the target model's own geometry (`tc.is_global`) so non-Bolt full-attention or SWA
-        // models are never tied to Bolt layer indices. In MKKV v1 on SWA models, the explicit
-        // wire is_global bit must agree with tc.is_global.
-        if (mkkv.page.version == MK_MKKV_VERSION_V1 && !expected_swa.empty() && lv_global != tc.is_global) {
-            return MongrelKvError::make(MongrelKvErrorKind::Validation, "mongrel_kv_invalid",
-                                        "MKKV layer " + std::to_string(lv.layer_id) + " is_global flag disagrees with target model");
+        if (parsed.version == MK_MKKV_VERSION_V1 && !expected_swa.empty() && lv_global != tc.is_global) {
+            return fail_with(MongrelKvError::make(MongrelKvErrorKind::Validation, "mongrel_kv_invalid",
+                                                  "MKKV layer " + std::to_string(lv.layer_id) + " is_global flag disagrees with target model"));
         }
-        if (mkkv.page.n_kv_heads != tc.n_kv_heads || lv.head_dim != tc.head_dim) {
-            return MongrelKvError::make(MongrelKvErrorKind::Validation, "mongrel_kv_invalid",
-                                        "MKKV layer " + std::to_string(lv.layer_id) + " head geometry mismatch");
+        if (parsed.n_kv_heads != tc.n_kv_heads || lv.head_dim != tc.head_dim) {
+            return fail_with(MongrelKvError::make(MongrelKvErrorKind::Validation, "mongrel_kv_invalid",
+                                                  "MKKV layer " + std::to_string(lv.layer_id) + " head geometry mismatch"));
         }
         if (!tc.is_global && delta_pos != 0) {
-            return MongrelKvError::make(MongrelKvErrorKind::Validation, "mongrel_kv_invalid",
-                                        "non-zero RoPE delta_pos forbidden on local SWA layer " + std::to_string(lv.layer_id));
+            return fail_with(MongrelKvError::make(MongrelKvErrorKind::Validation, "mongrel_kv_invalid",
+                                                  "non-zero RoPE delta_pos forbidden on local SWA layer " + std::to_string(lv.layer_id)));
         }
-
         if (tc.is_global) covered_global.insert(lv.layer_id);
         else covered_swa.insert(lv.layer_id);
+        layer_contracts[i] = &tc;
 
-        const size_t n_vecs = static_cast<size_t>(mkkv.page.n_tokens) * static_cast<size_t>(mkkv.page.n_kv_heads);
-        const size_t n_elems = n_vecs * static_cast<size_t>(lv.head_dim);
-        MkkvStagedLayer staged;
+        auto & staged = plan.layers[i];
         staged.layer_id = lv.layer_id;
         staged.is_global = tc.is_global;
-        staged.n_tokens = mkkv.page.n_tokens;
-        staged.n_kv_heads = mkkv.page.n_kv_heads;
+        staged.n_tokens = parsed.n_tokens;
+        staged.n_kv_heads = parsed.n_kv_heads;
         staged.head_dim = lv.head_dim;
-        staged.k_f32.resize(n_elems);
-        staged.v_f32.resize(n_elems);
-
-        const mk_status_t dst = mk_mkkv_dequantize_layer(&mkkv.page, i, staged.k_f32.data(), staged.v_f32.data(), n_elems);
-        if (dst != MK_OK) return map_mk_error(dst, "MKKV layer dequantization failed");
-
-        if (delta_pos != 0) {
-            auto rerr = mongrelkv_rebase_rope_keys_f32(
-                staged.k_f32, n_vecs, delta_pos, tc.rope_style,
-                tc.head_dim, tc.rope_dim, tc.rope_base, tc.freq_scale,
-                tc.has_k_norm_after_rope, tc.ext_factor, tc.freq_factors);
-            if (!rerr.ok()) return rerr;
-        }
-        if (auto kerr = f32_vec_to_bf16_checked(staged.k_f32, staged.k_bf16); !kerr.ok()) return kerr;
-        if (auto verr = f32_vec_to_bf16_checked(staged.v_f32, staged.v_bf16); !verr.ok()) return verr;
-        plan.layers.push_back(std::move(staged));
     }
 
-    // Fail closed if any global attention layer was omitted (prevents prior-tenant residue).
     if (covered_global != expected_global) {
-        return MongrelKvError::make(MongrelKvErrorKind::Validation, "mongrel_kv_invalid",
-                                    "MKKV page must cover 100% of target global attention layers");
+        return fail_with(MongrelKvError::make(MongrelKvErrorKind::Validation, "mongrel_kv_invalid",
+                                              "MKKV page must cover 100% of target global attention layers"));
     }
-    // Collect any uncovered SWA layers (global-only `fa_5_11_17_23` or partial-SWA `fa_plus_22`/`fa_plus_top17`).
     for (uint16_t lid : expected_swa) {
         if (covered_swa.find(lid) == covered_swa.end()) {
             plan.skipped_swa_layers.push_back(lid);
@@ -1071,14 +1095,76 @@ MongrelKvError plan_mkkv_hydration(
     }
     if (!plan.skipped_swa_layers.empty()) {
         if (!verified.allow_sparse_swa_compaction) {
-            return MongrelKvError::make(MongrelKvErrorKind::Validation, "mongrel_kv_invalid",
-                                        "sparse MKKV page with uncovered SWA layers rejected because sparse SWA compaction is disabled");
+            return fail_with(MongrelKvError::make(
+                MongrelKvErrorKind::Validation, "mongrel_kv_invalid",
+                "sparse MKKV page with uncovered SWA layers rejected because sparse SWA compaction is disabled"));
         }
         plan.sparse_global_only = covered_swa.empty();
         plan.swa_skip_lo = verified.pos_offset;
         plan.swa_skip_hi = plan.new_position;
     }
 
+    const size_t n_layers = parsed.layers.size();
+    const size_t n_vecs = static_cast<size_t>(parsed.n_tokens) * static_cast<size_t>(parsed.n_kv_heads);
+
+    if (stage_mode == MongrelKvStageMode::Bf16Direct) {
+        std::vector<mk_rope_params_t> rparams(n_layers);
+        std::vector<mk_fast::MkkvDirectPlaneTarget> targets;
+        targets.reserve(n_layers * 2u);
+        for (size_t i = 0; i < n_layers; ++i) {
+            const auto & tc = *layer_contracts[i];
+            if (delta_pos != 0) {
+                rparams[i].style = to_c_rope_style(tc.rope_style);
+                rparams[i].head_dim = tc.head_dim;
+                rparams[i].rope_dim = tc.rope_dim;
+                rparams[i].rope_base = tc.rope_base;
+                rparams[i].freq_scale = tc.freq_scale;
+                rparams[i].has_k_norm_after_rope = tc.has_k_norm_after_rope ? 1 : 0;
+                rparams[i].ext_factor = tc.ext_factor;
+                rparams[i].freq_factors = tc.freq_factors.empty() ? nullptr : tc.freq_factors.data();
+                rparams[i].freq_factors_len = tc.freq_factors.size();
+            }
+            auto & sl = plan.layers[i];
+            targets.push_back({&parsed.layers[i], delta_pos != 0 ? &rparams[i] : nullptr, true,
+                               &sl.k_bf16, &sl.k_bf16_view, &sl.k_bf16_view_elems});
+            targets.push_back({&parsed.layers[i], nullptr, false,
+                               &sl.v_bf16, &sl.v_bf16_view, &sl.v_bf16_view_elems});
+        }
+        size_t failed_idx = 0u;
+        const mk_status_t pst = mk_fast::mkkv_stage_planes_bf16_direct(targets, wire_len, n_vecs, delta_pos, failed_idx);
+        if (auto verr = finish_verify(); !verr.ok()) return verr;
+        if (pst != MK_OK) return map_mk_error(pst, "MKKV direct-to-BF16 staging failed");
+        out_plan = std::move(plan);
+        return MongrelKvError::success();
+    }
+
+    // Default FullHostF32AndBf16 path (conformance tests & callers inspecting k_f32/v_f32).
+    for (size_t i = 0; i < n_layers; ++i) {
+        const auto & lv = parsed.layers[i];
+        const auto & tc = *layer_contracts[i];
+        auto & staged = plan.layers[i];
+        staged.k_f32.resize(lv.n_elems);
+        staged.v_f32.resize(lv.n_elems);
+
+        mk_status_t dst = mk_fast::mkkv_dequant_slice_to_f32(
+            lv.k_data, lv.k_data_len, lv.k_scales_f16, lv.k_scales_len, lv.quant, 0u, lv.n_elems, staged.k_f32.data());
+        if (dst != MK_OK) return fail_with(map_mk_error(dst, "MKKV layer dequantization failed"));
+        dst = mk_fast::mkkv_dequant_slice_to_f32(
+            lv.v_data, lv.v_data_len, lv.v_scales_f16, lv.v_scales_len, lv.quant, 0u, lv.n_elems, staged.v_f32.data());
+        if (dst != MK_OK) return fail_with(map_mk_error(dst, "MKKV layer dequantization failed"));
+
+        if (delta_pos != 0) {
+            auto rerr = mongrelkv_rebase_rope_keys_f32(
+                staged.k_f32, n_vecs, delta_pos, tc.rope_style,
+                tc.head_dim, tc.rope_dim, tc.rope_base, tc.freq_scale,
+                tc.has_k_norm_after_rope, tc.ext_factor, tc.freq_factors);
+            if (!rerr.ok()) return fail_with(rerr);
+        }
+        if (auto kerr = f32_vec_to_bf16_checked(staged.k_f32, staged.k_bf16); !kerr.ok()) return fail_with(kerr);
+        if (auto verr = f32_vec_to_bf16_checked(staged.v_f32, staged.v_bf16); !verr.ok()) return fail_with(verr);
+    }
+
+    if (auto verr = finish_verify(); !verr.ok()) return verr;
     out_plan = std::move(plan);
     return MongrelKvError::success();
 }
@@ -1131,7 +1217,8 @@ MongrelKvError encode_mkkv_page(
 MongrelKvError plan_mhsp_hydration(
     const MongrelKvVerifiedPage & verified,
     const MhspTargetContract & target,
-    MhspHydrationPlan & out_plan) {
+    MhspHydrationPlan & out_plan,
+    MongrelKvStageMode stage_mode) {
     out_plan = MhspHydrationPlan{};
     if (verified.format != MongrelKvFormat::Mhsp) {
         return MongrelKvError::make(MongrelKvErrorKind::UnsupportedArchitecture,
@@ -1142,7 +1229,7 @@ MongrelKvError plan_mhsp_hydration(
 
     // Decode & validate wire payload BEFORE checking architecture support (fail-closed validation).
     MkMhspGuard mhsp;
-    const mk_status_t st = mk_mhsp_decode(verified.page_bytes.data(), verified.page_bytes.size(), &mhsp.page);
+    const mk_status_t st = mk_mhsp_decode(verified.page_data(), verified.page_size(), &mhsp.page);
     if (st != MK_OK) return map_mk_error(st, "MHSP Phase-1 decode failed");
 
     if (!target.supports_mhsp) {
@@ -1283,20 +1370,14 @@ MongrelKvError plan_mhsp_hydration(
                 return MongrelKvError::make(MongrelKvErrorKind::Validation, "mongrel_kv_invalid",
                                             "MHSP QSA head_dim mismatch");
             }
-            const size_t n_elems = static_cast<size_t>(plan.n_pos) * kv_heads * head_dim;
             staged.has_kv = true;
-            staged.k_f32.resize(n_elems);
-            staged.v_f32.resize(n_elems);
-            const mk_status_t kst = mk_hybrid_kv_dequantize(
-                ml.k_bytes, ml.kv_bytes_len, mhsp.page.header.kv_type, plan.n_pos, kv_heads, head_dim,
-                staged.k_f32.data(), staged.k_f32.size());
-            if (kst != MK_OK) return map_mk_error(kst, "MHSP QSA K dequant failed");
-            const mk_status_t vst = mk_hybrid_kv_dequantize(
-                ml.v_bytes, ml.kv_bytes_len, mhsp.page.header.kv_type, plan.n_pos, kv_heads, head_dim,
-                staged.v_f32.data(), staged.v_f32.size());
-            if (vst != MK_OK) return map_mk_error(vst, "MHSP QSA V dequant failed");
-            if (auto e = f32_vec_to_bf16_checked(staged.k_f32, staged.k_bf16); !e.ok()) return e;
-            if (auto e = f32_vec_to_bf16_checked(staged.v_f32, staged.v_bf16); !e.ok()) return e;
+            if (auto e = stage_hybrid_kv_planes(
+                    ml.k_bytes, ml.v_bytes, ml.kv_bytes_len, mhsp.page.header.kv_type,
+                    plan.n_pos, kv_heads, head_dim, stage_mode, "MHSP QSA",
+                    staged.k_f32, staged.v_f32, staged.k_bf16, staged.v_bf16);
+                !e.ok()) {
+                return e;
+            }
 
             if (has_idx) {
                 if (target.idx_pool_stride > 0 && ml.row.pool_stride != target.idx_pool_stride) {
@@ -1349,7 +1430,8 @@ MongrelKvError plan_mhsp_hydration(
 MongrelKvError plan_chsp_hydration(
     const MongrelKvVerifiedPage & verified,
     const ChspTargetContract & target,
-    ChspHydrationPlan & out_plan) {
+    ChspHydrationPlan & out_plan,
+    MongrelKvStageMode stage_mode) {
     out_plan = ChspHydrationPlan{};
     if (verified.format != MongrelKvFormat::Chsp) {
         return MongrelKvError::make(MongrelKvErrorKind::UnsupportedArchitecture,
@@ -1360,7 +1442,7 @@ MongrelKvError plan_chsp_hydration(
 
     // Decode & validate wire payload BEFORE checking architecture support (fail-closed validation).
     MkChspGuard chsp;
-    const mk_status_t st = mk_chsp_decode(verified.page_bytes.data(), verified.page_bytes.size(), &chsp.page);
+    const mk_status_t st = mk_chsp_decode(verified.page_data(), verified.page_size(), &chsp.page);
     if (st != MK_OK) return map_mk_error(st, "CHSP Phase-1 decode failed");
 
     if (!target.supports_chsp) {
@@ -1451,24 +1533,18 @@ MongrelKvError plan_chsp_hydration(
 
     const uint32_t kv_heads = chsp.page.header.n_kv_heads;
     const uint32_t head_dim = chsp.page.header.head_dim;
-    const size_t n_elems = static_cast<size_t>(plan.n_pos) * kv_heads * head_dim;
     plan.attn_layers.reserve(chsp.page.n_attn_layers);
     for (size_t i = 0; i < chsp.page.n_attn_layers; ++i) {
         const mk_chsp_attn_layer_t & al = chsp.page.attn_layers[i];
         ChspStagedAttnLayer staged;
         staged.attn_idx = static_cast<uint32_t>(i);
-        staged.k_f32.resize(n_elems);
-        staged.v_f32.resize(n_elems);
-        const mk_status_t kst = mk_hybrid_kv_dequantize(
-            al.k_bytes, al.kv_bytes_len, chsp.page.header.kv_type, plan.n_pos, kv_heads, head_dim,
-            staged.k_f32.data(), staged.k_f32.size());
-        if (kst != MK_OK) return map_mk_error(kst, "CHSP attention K dequant failed");
-        const mk_status_t vst = mk_hybrid_kv_dequantize(
-            al.v_bytes, al.kv_bytes_len, chsp.page.header.kv_type, plan.n_pos, kv_heads, head_dim,
-            staged.v_f32.data(), staged.v_f32.size());
-        if (vst != MK_OK) return map_mk_error(vst, "CHSP attention V dequant failed");
-        if (auto e = f32_vec_to_bf16_checked(staged.k_f32, staged.k_bf16); !e.ok()) return e;
-        if (auto e = f32_vec_to_bf16_checked(staged.v_f32, staged.v_bf16); !e.ok()) return e;
+        if (auto e = stage_hybrid_kv_planes(
+                al.k_bytes, al.v_bytes, al.kv_bytes_len, chsp.page.header.kv_type,
+                plan.n_pos, kv_heads, head_dim, stage_mode, "CHSP attention",
+                staged.k_f32, staged.v_f32, staged.k_bf16, staged.v_bf16);
+            !e.ok()) {
+            return e;
+        }
         plan.attn_layers.push_back(std::move(staged));
     }
 

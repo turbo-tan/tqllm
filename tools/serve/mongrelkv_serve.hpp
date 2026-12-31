@@ -14,6 +14,7 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <set>
@@ -234,13 +235,21 @@ public:
     static constexpr size_t kMaxPages = 64u;
     static constexpr size_t kMaxTotalBytes = tqllm::kMongrelKvDefaultInlineBytes;
 
+    struct SharedBytes {
+        std::shared_ptr<const std::vector<uint8_t>> ptr;
+        size_t size() const noexcept { return ptr ? ptr->size() : 0u; }
+        explicit operator bool() const noexcept { return static_cast<bool>(ptr); }
+    };
+
     struct Entry {
         std::string handle;
         std::string tenant_id;
         std::string format;
+        tqllm::MongrelKvFormat fmt_enum = tqllm::MongrelKvFormat::Unknown;
+        uint32_t n_tokens = 0;
         std::string sha256;
         uint32_t crc32 = 0;
-        std::vector<uint8_t> wire_bytes;
+        SharedBytes wire_bytes;
     };
 
     static bool valid_handle(const std::string & h) {
@@ -286,10 +295,11 @@ public:
             return "mongrel_kv_invalid: page payload empty or exceeds 256 MiB ceiling";
         }
 
-        // Verify page magic & format compatibility using canonical load_and_verify_mongrel_kv.
+        // Verify page magic & format compatibility using canonical load_and_verify_mongrel_kv (zero copy).
+        auto shared_wire = std::make_shared<const std::vector<uint8_t>>(std::move(wire_bytes));
         tqllm::MongrelKvLoadRequest vreq;
         vreq.has_inline_page = true;
-        vreq.inline_page_bytes = wire_bytes;
+        vreq.shared_inline_page_bytes = shared_wire;
         vreq.tenant_id = tenant_id;
         tqllm::MongrelKvVerifiedPage verified;
         if (const auto err = tqllm::load_and_verify_mongrel_kv(cfg, vreq, verified); !err.ok()) {
@@ -318,10 +328,11 @@ public:
         const auto key = std::make_pair(tenant_id, handle);
         const auto it = entries_.find(key);
         const size_t old_bytes = it == entries_.end() ? 0u : it->second.wire_bytes.size();
+        const size_t new_bytes = shared_wire->size();
         if (it == entries_.end() && entries_.size() >= kMaxPages) {
             return "mongrel_kv_invalid: resident MongrelKV page cache full (max page count)";
         }
-        if (total_bytes_ - old_bytes + wire_bytes.size() > kMaxTotalBytes) {
+        if (total_bytes_ - old_bytes + new_bytes > kMaxTotalBytes) {
             return "mongrel_kv_invalid: resident MongrelKV page cache full (byte budget)";
         }
 
@@ -329,10 +340,12 @@ public:
         e.handle = handle;
         e.tenant_id = tenant_id;
         e.format = fmt;
+        e.fmt_enum = verified.format;
+        e.n_tokens = verified.n_tokens;
         e.sha256 = verified.pinned_sha256;
         e.crc32 = verified.pinned_crc32;
-        e.wire_bytes = std::move(wire_bytes);
-        total_bytes_ = total_bytes_ - old_bytes + e.wire_bytes.size();
+        e.wire_bytes.ptr = std::move(shared_wire);
+        total_bytes_ = total_bytes_ - old_bytes + new_bytes;
         entries_[key] = e;
         out_entry = std::move(e);
         return {};
@@ -569,12 +582,14 @@ inline bool mongrelkv_finalize_request(
             return false;
         }
         const size_t limit = std::min(mk_cfg.max_inline_bytes, tqllm::kMongrelKvMaxPageBytes);
-        const auto derr = tqllm::mongrelkv_base64_decode_bounded(pb->str, limit, mk_req.inline_page_bytes);
+        auto decoded = std::make_shared<std::vector<uint8_t>>();
+        const auto derr = tqllm::mongrelkv_base64_decode_bounded(pb->str, limit, *decoded);
         if (!derr.ok()) {
             req.error = derr.code + ": " + derr.message;
             return false;
         }
         mk_req.has_inline_page = true;
+        mk_req.shared_inline_page_bytes = std::move(decoded);
     }
     if (!page_handle.empty()) {
         if (!mk_req.page_path.empty() || mk_req.has_inline_page) {
@@ -586,12 +601,14 @@ inline bool mongrelkv_finalize_request(
             return false;
         }
         MongrelKvPageStore::Entry entry;
-        if (!mongrelkv_page_store().lookup(mk_req.tenant_id, page_handle, entry)) {
+        if (!mongrelkv_page_store().lookup(mk_req.tenant_id, page_handle, entry) || !entry.wire_bytes) {
             req.error = "mongrel_kv_security_error: unknown or unauthorized MongrelKV page handle";
             return false;
         }
         mk_req.has_inline_page = true;
-        mk_req.inline_page_bytes = std::move(entry.wire_bytes);
+        mk_req.shared_inline_page_bytes = std::move(entry.wire_bytes.ptr);
+        mk_req.preverified_page_meta = tqllm::MongrelKvLoadRequest::PreverifiedPageMeta{
+            entry.fmt_enum, entry.n_tokens, entry.crc32, entry.sha256};
     }
     if (const auto * mj = (mk && mk->kind == tqllm::Json::Object) ? mk->get("manifest_json") : nullptr;
         mj && mj->kind != tqllm::Json::Null) {

@@ -589,7 +589,7 @@ std::string FlashNextEngine::inject_mongrel_kv(int slot, const tqllm::MongrelKvV
     }
 
     tqllm::MhspHydrationPlan plan;
-    if (const auto err = tqllm::plan_mhsp_hydration(page, contract, plan); !err.ok()) {
+    if (const auto err = tqllm::plan_mhsp_hydration(page, contract, plan, tqllm::MongrelKvStageMode::Bf16Direct); !err.ok()) {
         return err.code + ": " + err.message;
     }
     const int p = int(plan.n_pos);
@@ -682,8 +682,8 @@ std::string FlashNextEngine::inject_mongrel_kv(int slot, const tqllm::MongrelKvV
             const size_t max_rows = std::max(size_t(capn), size_t(cp.rt.kv_capacity_full));
             a.k = std::make_unique<KvBuf>(size_t(capn) * row_bf16, max_rows * row_bf16, false, size_t(capn) * row_bf16);
             a.v = std::make_unique<KvBuf>(size_t(capn) * row_bf16, max_rows * row_bf16, false, size_t(capn) * row_bf16);
-            ck(cudaMemcpyAsync(a.k->p, sl.k_bf16.data(), sl.k_bf16.size() * sizeof(uint16_t), cudaMemcpyHostToDevice, st));
-            ck(cudaMemcpyAsync(a.v->p, sl.v_bf16.data(), sl.v_bf16.size() * sizeof(uint16_t), cudaMemcpyHostToDevice, st));
+            ck(cudaMemcpyAsync(a.k->p, sl.k_bf16_raw(), sl.k_bf16_bytes(), cudaMemcpyHostToDevice, st));
+            ck(cudaMemcpyAsync(a.v->p, sl.v_bf16_raw(), sl.v_bf16_bytes(), cudaMemcpyHostToDevice, st));
             a.len = p;
 
             if (sl.has_indexer && cp.has_tensor("blk." + std::to_string(sl.layer_id) + ".indexer.k_proj.weight")) {
