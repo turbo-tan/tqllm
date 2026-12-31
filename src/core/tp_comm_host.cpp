@@ -8,7 +8,8 @@
 // Each op stays ordered on its CUDA stream and can be captured in a graph: a send copies device -> pinned staging, then a
 // host callback writes the bytes to the peer's data link; a recv's host callback takes the next bytes the link delivered
 // into staging, then a copy moves them to the device. A reader thread per link drains the socket into a queue, so a
-// rank's writes never wait for the other rank to post its recv (group_begin / group_end need no pairing).
+// rank's writes never wait for the other rank to post its recv. Balanced group_begin() / group_end() calls coalesce
+// adjacent same-direction, same-peer, same-stream transfers (up to kStage) into one host callback and socket write/read.
 // Layer split moves one hidden state per step (a few KB per column); a prefill chunk tens of MB.
 
 #include <algorithm>
@@ -18,6 +19,7 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <functional>
 #include <list>
 #include <mutex>
 #include <stdexcept>
@@ -30,7 +32,9 @@
 
 namespace tqllm {
 namespace {
-constexpr size_t kStage = size_t(64) << 20;  // pinned staging per link and direction; larger messages go in pieces
+constexpr size_t kStage = size_t(64) << 20;      // pinned staging per link and direction; larger messages go in pieces
+constexpr size_t kRecvChunk = size_t(1) << 20;   // pooled socket read buffer; avoids per-recv mmap/zero-init/munmap
+constexpr size_t kMaxFreeChunks = 4;             // retained pooled chunks per link across bursts
 
 void cck(cudaError_t e, const char * what) {
     if (e != cudaSuccess) throw std::runtime_error(std::string("tp: ") + what + ": " + cudaGetErrorString(e));
@@ -54,27 +58,90 @@ void read_all(sock::fd_t fd, void * p, size_t n) {
 
 // one TCP connection to one other rank: bytes written in call order, received bytes queued by a reader thread
 struct Link {
+    struct Chunk {
+        std::unique_ptr<char[]> data;
+        size_t len = 0;
+    };
     sock::fd_t fd = sock::kBad;
     char * out = nullptr;  // pinned staging, device -> host -> socket
     char * in = nullptr;   // pinned staging, socket -> host -> device
+    cudaEvent_t out_ev = nullptr;       // eager staging fence (never altered by graph capture)
+    cudaEvent_t in_ev = nullptr;
+    cudaStream_t out_stream = nullptr;
+    cudaStream_t in_stream = nullptr;
+    bool out_ev_valid = false;
+    bool in_ev_valid = false;
+    cudaEvent_t cap_out_ev = nullptr;   // intra-capture staging fence (scoped to cap_*_id)
+    cudaEvent_t cap_in_ev = nullptr;
+    unsigned long long cap_out_id = 0;
+    unsigned long long cap_in_id = 0;
+    cudaStream_t cap_out_stream = nullptr;
+    cudaStream_t cap_in_stream = nullptr;
     std::mutex m;
     std::condition_variable cv;
-    std::deque<std::vector<char>> q;  // received blocks, not yet taken (the first one from offset `head`)
+    std::deque<Chunk> q;  // received blocks, not yet taken (the first one from offset `head`)
+    std::vector<std::unique_ptr<char[]>> free_chunks;  // recycled read buffers (no zero-init / munmap on hot path)
     size_t head = 0;
     bool closed = false;
     std::thread reader;
-    std::atomic<bool> * dead = nullptr;
+    std::function<void()> on_fatal;
+
+    Link() = default;
+    Link(const Link &) = delete;
+    Link & operator=(const Link &) = delete;
+
+    void shutdown_fd() noexcept {
+        if (fd != sock::kBad) sock::shutdown(fd);
+    }
+
+    void stop_reader() noexcept {
+        shutdown_fd();
+        {
+            std::lock_guard<std::mutex> g(m);
+            closed = true;
+        }
+        cv.notify_all();
+        if (reader.joinable()) reader.join();
+    }
+
+    ~Link() {
+        stop_reader();
+        if (fd != sock::kBad) { sock::close(fd); fd = sock::kBad; }
+        if (out_ev) (void)cudaEventDestroy(out_ev);
+        if (in_ev) (void)cudaEventDestroy(in_ev);
+        if (cap_out_ev) (void)cudaEventDestroy(cap_out_ev);
+        if (cap_in_ev) (void)cudaEventDestroy(cap_in_ev);
+        if (out) (void)cudaFreeHost(out);
+        if (in) (void)cudaFreeHost(in);
+    }
 
     void start() {
+        free_chunks.reserve(kMaxFreeChunks);
         reader = std::thread([this] {
-            for (;;) {
-                std::vector<char> buf(size_t(4) << 20);
-                const std::ptrdiff_t k = sock::recv_some(fd, buf.data(), buf.size());
-                std::lock_guard<std::mutex> g(m);
-                if (k <= 0) { closed = true; cv.notify_all(); return; }
-                buf.resize(size_t(k));
-                q.push_back(std::move(buf));
+            try {
+                for (;;) {
+                    std::unique_ptr<char[]> buf;
+                    {
+                        std::lock_guard<std::mutex> g(m);
+                        if (!free_chunks.empty()) {
+                            buf = std::move(free_chunks.back());
+                            free_chunks.pop_back();
+                        }
+                    }
+                    if (!buf) buf.reset(new char[kRecvChunk]);
+                    const std::ptrdiff_t k = sock::recv_some(fd, buf.get(), kRecvChunk);
+                    std::lock_guard<std::mutex> g(m);
+                    if (k <= 0) { closed = true; cv.notify_all(); return; }
+                    q.push_back(Chunk{std::move(buf), size_t(k)});
+                    cv.notify_all();
+                }
+            } catch (...) {
+                {
+                    std::lock_guard<std::mutex> g(m);
+                    closed = true;
+                }
                 cv.notify_all();
+                if (on_fatal) on_fatal();
             }
         });
     }
@@ -84,11 +151,15 @@ struct Link {
         while (n) {
             cv.wait(g, [&] { return !q.empty() || closed; });
             if (q.empty()) return false;
-            const std::vector<char> & b = q.front();
-            const size_t k = std::min(n, b.size() - head);
-            std::memcpy(dst, b.data() + head, k);
+            Chunk & b = q.front();
+            const size_t k = std::min(n, b.len - head);
+            std::memcpy(dst, b.data.get() + head, k);
             head += k; dst += k; n -= k;
-            if (head == b.size()) { q.pop_front(); head = 0; }
+            if (head == b.len) {
+                if (free_chunks.size() < kMaxFreeChunks) free_chunks.push_back(std::move(b.data));
+                q.pop_front();
+                head = 0;
+            }
         }
         return true;
     }
@@ -164,37 +235,86 @@ public:
             if (l) {
                 void * a = nullptr; void * b = nullptr;
                 cck(cudaHostAlloc(&a, kStage, cudaHostAllocPortable), "pinned staging");
+                l->out = static_cast<char *>(a);
                 cck(cudaHostAlloc(&b, kStage, cudaHostAllocPortable), "pinned staging");
-                l->out = static_cast<char *>(a); l->in = static_cast<char *>(b);
-                l->dead = &aborted;
-                l->start();
+                l->in = static_cast<char *>(b);
+                cck(cudaEventCreateWithFlags(&l->out_ev, cudaEventDisableTiming), "staging event");
+                cck(cudaEventCreateWithFlags(&l->in_ev, cudaEventDisableTiming), "staging event");
+                cck(cudaEventCreateWithFlags(&l->cap_out_ev, cudaEventDisableTiming), "captured staging event");
+                cck(cudaEventCreateWithFlags(&l->cap_in_ev, cudaEventDisableTiming), "captured staging event");
+                l->on_fatal = [this] { abort_transport(); };
             }
-        watchdog = std::thread([this] {
-            const std::vector<std::intptr_t> fds = ctl->fds();
-            while (!stop) {
-                if (!sock::hung_up(fds.data(), fds.size(), 1000) || stop) continue;
-                std::fprintf(stderr, "tp: a rank went away\n");
-                aborted = true;
-                ctl->shutdown_all();
-                for (auto & l : link) if (l) sock::shutdown(l->fd);
-                return;
-            }
-        });
+        try {
+            for (auto & l : link) if (l) l->start();
+            watchdog = std::thread([this] {
+                const std::vector<std::intptr_t> fds = ctl->fds();
+                while (!stop) {
+                    if (!sock::hung_up(fds.data(), fds.size(), 1000) || stop) continue;
+                    std::fprintf(stderr, "tp: a rank went away\n");
+                    abort_transport();
+                    return;
+                }
+            });
+        } catch (...) {
+            stop_threads();
+            throw;
+        }
     }
 
+    struct RedBuf {
+        float * own = nullptr;
+        float * tmp = nullptr;
+        size_t cap = 0;
+        bool captured = false;
+
+        RedBuf() = default;
+        RedBuf(const RedBuf &) = delete;
+        RedBuf & operator=(const RedBuf &) = delete;
+        RedBuf(RedBuf && o) noexcept : own(o.own), tmp(o.tmp), cap(o.cap), captured(o.captured) {
+            o.own = nullptr; o.tmp = nullptr; o.cap = 0; o.captured = false;
+        }
+        RedBuf & operator=(RedBuf && o) noexcept {
+            if (this != &o) {
+                reset();
+                own = o.own; tmp = o.tmp; cap = o.cap; captured = o.captured;
+                o.own = nullptr; o.tmp = nullptr; o.cap = 0; o.captured = false;
+            }
+            return *this;
+        }
+        void reset() noexcept {
+            if (own) { (void)cudaFreeHost(own); own = nullptr; }
+            if (tmp) { (void)cudaFreeHost(tmp); tmp = nullptr; }
+            cap = 0;
+            captured = false;
+        }
+        ~RedBuf() { reset(); }
+    };
+
     ~HostTransport() override {
+        stop_threads();
+        link.clear();
+        red_.reset();
+        retired_red_.clear();
+    }
+
+    void stop_threads() noexcept {
         stop = true;
         if (watchdog.joinable()) watchdog.join();
-        for (auto & l : link)
-            if (l) {
-                sock::shutdown(l->fd);
-                if (l->reader.joinable()) l->reader.join();
-                sock::close(l->fd);
-                if (l->out) cudaFreeHost(l->out);
-                if (l->in) cudaFreeHost(l->in);
+        for (auto & l : link) if (l) l->stop_reader();
+    }
+
+    void abort_transport() noexcept {
+        aborted = true;
+        if (ctl) ctl->shutdown_all();
+        for (auto & l : link) {
+            if (!l) continue;
+            l->shutdown_fd();
+            {
+                std::lock_guard<std::mutex> g(l->m);
+                l->closed = true;
             }
-        if (red_own) cudaFreeHost(red_own);
-        if (red_tmp) cudaFreeHost(red_tmp);
+            l->cv.notify_all();
+        }
     }
 
     void live() const { if (aborted) throw std::runtime_error("tp: another rank went away"); }
@@ -239,12 +359,10 @@ public:
     }
 
     // queue op's host callback on s; a captured op is kept for the graph's lifetime
-    void launch(std::unique_ptr<Op> op, cudaStream_t s) {
-        cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
-        cck(cudaStreamIsCapturing(s, &cs), "capture status");
+    void launch(std::unique_ptr<Op> op, cudaStream_t s, bool capturing) {
         op->dead = &aborted;
         Op * raw = op.get();
-        if (cs != cudaStreamCaptureStatusNone) {
+        if (capturing) {
             raw->once = false;
             std::lock_guard<std::mutex> g(ops_m);
             kept.push_back(std::move(op));
@@ -254,26 +372,162 @@ public:
         cck(cudaLaunchHostFunc(s, &HostTransport::run, raw), "host callback");
     }
 
-    void send(const void * buf, size_t bytes, int peer, cudaStream_t s) override {
-        live();
-        Link & l = to(peer);
-        for (size_t off = 0; off < bytes; off += kStage) {  // stream order keeps the staging free between pieces
-            const size_t n = std::min(kStage, bytes - off);
-            cck(cudaMemcpyAsync(l.out, static_cast<const char *>(buf) + off, n, cudaMemcpyDeviceToHost, s), "send copy");
-            auto op = std::make_unique<Op>(); op->kind = Op::kSend; op->link = &l; op->bytes = n;
-            launch(std::move(op), s);
+    struct PendingSlice {
+        void * buf = nullptr;
+        size_t bytes = 0;
+    };
+
+    struct CaptureState {
+        bool active = false;
+        unsigned long long id = 0;
+    };
+
+    CaptureState capture_info(cudaStream_t s) const {
+        cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+        unsigned long long cid = 0;
+        cck(cudaStreamGetCaptureInfo(s, &cs, &cid), "capture status");
+        return {cs != cudaStreamCaptureStatusNone, cid};
+    }
+
+    void launch_link_op(Op::Kind kind, Link & l, size_t bytes, cudaStream_t s, bool capturing) {
+        auto op = std::make_unique<Op>();
+        op->kind = kind;
+        op->link = &l;
+        op->bytes = bytes;
+        launch(std::move(op), s, capturing);
+    }
+
+    void reset_group_state(bool mark_dead) noexcept {
+        group_depth_ = 0;
+        pending_.clear();
+        pending_bytes_ = 0;
+        group_submitted_ = false;
+        if (mark_dead) abort_transport();
+    }
+
+    void fence_staging_in(Link & l, bool is_send, cudaStream_t s, CaptureState cap) const {
+        if (cap.active) {
+            cudaEvent_t cev = is_send ? l.cap_out_ev : l.cap_in_ev;
+            const unsigned long long cid = is_send ? l.cap_out_id : l.cap_in_id;
+            cudaStream_t cs = is_send ? l.cap_out_stream : l.cap_in_stream;
+            if (cev && cid == cap.id && cs != s) {
+                cck(cudaStreamWaitEvent(s, cev, 0), "captured staging event wait");
+            }
+            return;  // never alter eager fence state during graph capture
+        }
+        cudaEvent_t ev = is_send ? l.out_ev : l.in_ev;
+        cudaStream_t last_s = is_send ? l.out_stream : l.in_stream;
+        bool & ev_valid = is_send ? l.out_ev_valid : l.in_ev_valid;
+        if (ev_valid && last_s != s) {
+            cck(cudaStreamWaitEvent(s, ev, 0), "staging event wait");
+            ev_valid = false;
         }
     }
 
-    void recv(void * buf, size_t bytes, int peer, cudaStream_t s) override {
-        live();
-        Link & l = to(peer);
-        for (size_t off = 0; off < bytes; off += kStage) {
-            const size_t n = std::min(kStage, bytes - off);
-            auto op = std::make_unique<Op>(); op->kind = Op::kRecv; op->link = &l; op->bytes = n;
-            launch(std::move(op), s);
-            cck(cudaMemcpyAsync(static_cast<char *>(buf) + off, l.in, n, cudaMemcpyHostToDevice, s), "recv copy");
+    void record_staging_out(Link & l, bool is_send, cudaStream_t s, CaptureState cap) const {
+        if (cap.active) {
+            cudaEvent_t cev = is_send ? l.cap_out_ev : l.cap_in_ev;
+            unsigned long long & cid = is_send ? l.cap_out_id : l.cap_in_id;
+            cudaStream_t & cs = is_send ? l.cap_out_stream : l.cap_in_stream;
+            cck(cudaEventRecord(cev, s), "captured staging event record");
+            cid = cap.id;
+            cs = s;
+            return;  // never alter eager fence state during graph capture
         }
+        cudaEvent_t ev = is_send ? l.out_ev : l.in_ev;
+        cudaStream_t & last_s = is_send ? l.out_stream : l.in_stream;
+        bool & ev_valid = is_send ? l.out_ev_valid : l.in_ev_valid;
+        cck(cudaEventRecord(ev, s), "staging event record");
+        last_s = s;
+        ev_valid = true;
+    }
+
+    void flush_group() {
+        if (pending_.empty()) return;
+        flush_buf_.clear();
+        flush_buf_.swap(pending_);
+        const size_t total = pending_bytes_;
+        const bool is_send = pending_send_;
+        const int peer = pending_peer_;
+        cudaStream_t s = pending_stream_;
+        pending_bytes_ = 0;
+        bool submitted = false;
+        try {
+            live();
+            Link & l = to(peer);
+            const CaptureState cap = capture_info(s);
+            submitted = true;
+            if (group_depth_ > 0) group_submitted_ = true;
+            fence_staging_in(l, is_send, s, cap);
+            if (is_send) {
+                size_t off = 0;
+                for (const auto & it : flush_buf_) {
+                    cck(cudaMemcpyAsync(l.out + off, it.buf, it.bytes, cudaMemcpyDeviceToHost, s), "send copy");
+                    off += it.bytes;
+                }
+                launch_link_op(Op::kSend, l, total, s, cap.active);
+            } else {
+                launch_link_op(Op::kRecv, l, total, s, cap.active);
+                size_t off = 0;
+                for (const auto & it : flush_buf_) {
+                    cck(cudaMemcpyAsync(it.buf, l.in + off, it.bytes, cudaMemcpyHostToDevice, s), "recv copy");
+                    off += it.bytes;
+                }
+            }
+            record_staging_out(l, is_send, s, cap);
+        } catch (...) {
+            reset_group_state(/*mark_dead=*/group_submitted_ || submitted);
+            throw;
+        }
+    }
+
+    void queue_or_run(bool is_send, void * buf, size_t bytes, int peer, cudaStream_t s) {
+        bool submitted = false;
+        try {
+            live();
+            Link & l = to(peer);
+            if (!bytes) return;
+            if (group_depth_ > 0 && bytes <= kStage) {
+                const bool compat = !pending_.empty() && pending_send_ == is_send && pending_peer_ == peer &&
+                                    pending_stream_ == s && pending_bytes_ + bytes <= kStage;
+                if (!pending_.empty() && !compat) flush_group();
+                if (pending_.empty()) {
+                    pending_send_ = is_send;
+                    pending_peer_ = peer;
+                    pending_stream_ = s;
+                }
+                pending_.push_back({buf, bytes});
+                pending_bytes_ += bytes;
+                return;
+            }
+            flush_group();
+            const CaptureState cap = capture_info(s);
+            submitted = true;
+            if (group_depth_ > 0) group_submitted_ = true;
+            fence_staging_in(l, is_send, s, cap);
+            for (size_t off = 0; off < bytes; off += kStage) {  // stream order keeps the staging free between pieces
+                const size_t n = std::min(kStage, bytes - off);
+                if (is_send) {
+                    cck(cudaMemcpyAsync(l.out, static_cast<const char *>(buf) + off, n, cudaMemcpyDeviceToHost, s), "send copy");
+                    launch_link_op(Op::kSend, l, n, s, cap.active);
+                } else {
+                    launch_link_op(Op::kRecv, l, n, s, cap.active);
+                    cck(cudaMemcpyAsync(static_cast<char *>(buf) + off, l.in, n, cudaMemcpyHostToDevice, s), "recv copy");
+                }
+            }
+            record_staging_out(l, is_send, s, cap);
+        } catch (...) {
+            reset_group_state(/*mark_dead=*/group_submitted_ || submitted);
+            throw;
+        }
+    }
+
+    void send(const void * buf, size_t bytes, int peer, cudaStream_t s) override {
+        queue_or_run(true, const_cast<void *>(buf), bytes, peer, s);
+    }
+
+    void recv(void * buf, size_t bytes, int peer, cudaStream_t s) override {
+        queue_or_run(false, buf, bytes, peer, s);
     }
 
     void broadcast(void * buf, size_t bytes, int root, cudaStream_t s) override {
@@ -282,41 +536,82 @@ public:
     }
 
     void all_gather(const void * sendp, void * recvp, size_t bytes, cudaStream_t s) override {
-        auto * out = static_cast<char *>(recvp);
-        cck(cudaMemcpyAsync(out + size_t(rank_) * bytes, sendp, bytes, cudaMemcpyDeviceToDevice, s), "all-gather own");
-        for (int r = 0; r < world_; ++r) if (r != rank_) send(sendp, bytes, r, s);
-        for (int r = 0; r < world_; ++r) if (r != rank_) recv(out + size_t(r) * bytes, bytes, r, s);
+        try {
+            live();
+            flush_group();
+            auto * out = static_cast<char *>(recvp);
+            cck(cudaMemcpyAsync(out + size_t(rank_) * bytes, sendp, bytes, cudaMemcpyDeviceToDevice, s), "all-gather own");
+            for (int r = 0; r < world_; ++r) if (r != rank_) send(sendp, bytes, r, s);
+            for (int r = 0; r < world_; ++r) if (r != rank_) recv(out + size_t(r) * bytes, bytes, r, s);
+        } catch (...) {
+            reset_group_state(/*mark_dead=*/group_submitted_);
+            throw;
+        }
     }
 
     void all_reduce_sum(float * x, size_t n, cudaStream_t s) override {
-        live();
-        const size_t bytes = n * sizeof(float);
-        if (n > red_n) {  // grows outside graph capture only: the first call of a size is an eager one
-            cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
-            cck(cudaStreamIsCapturing(s, &cs), "capture status");
-            if (cs != cudaStreamCaptureStatusNone) throw std::runtime_error("tp: all-reduce larger than any before it inside a graph capture");
-            cck(cudaStreamSynchronize(s), "all-reduce resize");
-            if (red_own) cudaFreeHost(red_own);
-            if (red_tmp) cudaFreeHost(red_tmp);
-            void * a = nullptr; void * b = nullptr;
-            cck(cudaHostAlloc(&a, bytes, cudaHostAllocPortable), "pinned all-reduce");
-            cck(cudaHostAlloc(&b, bytes, cudaHostAllocPortable), "pinned all-reduce");
-            red_own = static_cast<float *>(a); red_tmp = static_cast<float *>(b); red_n = n;
+        bool submitted = false;
+        try {
+            live();
+            const CaptureState cap = capture_info(s);
+            const size_t bytes = n * sizeof(float);
+            if (n > red_.cap && cap.active)
+                throw std::runtime_error("tp: all-reduce larger than any before it inside a graph capture");
+            flush_group();
+            if (n > red_.cap) {  // grows outside graph capture only: the first call of a size is an eager one
+                RedBuf next;
+                void * a = nullptr; void * b = nullptr;
+                cck(cudaHostAlloc(&a, bytes, cudaHostAllocPortable), "pinned all-reduce");
+                next.own = static_cast<float *>(a);
+                cck(cudaHostAlloc(&b, bytes, cudaHostAllocPortable), "pinned all-reduce");
+                next.tmp = static_cast<float *>(b);
+                next.cap = n;
+                if (red_.captured) retired_red_.reserve(retired_red_.size() + 1);
+                // Ensure any prior eager reduction (including on another stream) finished before reclaiming red_.
+                for (auto & lp : link) {
+                    if (!lp) continue;
+                    if (lp->out_ev_valid) cck(cudaEventSynchronize(lp->out_ev), "all-reduce resize sync");
+                    if (lp->in_ev_valid) cck(cudaEventSynchronize(lp->in_ev), "all-reduce resize sync");
+                }
+                cck(cudaStreamSynchronize(s), "all-reduce resize");
+                if (red_.captured) retired_red_.push_back(std::move(red_));
+                red_ = std::move(next);
+            }
+            submitted = true;
+            if (group_depth_ > 0) group_submitted_ = true;
+            // Order collective socket writes/reads after any prior P2P traffic on every peer link (eager or captured).
+            for (auto & lp : link) {
+                if (!lp) continue;
+                fence_staging_in(*lp, true, s, cap);
+                fence_staging_in(*lp, false, s, cap);
+            }
+            cck(cudaMemcpyAsync(red_.own, x, bytes, cudaMemcpyDeviceToHost, s), "all-reduce copy");
+            auto op = std::make_unique<Op>(); op->kind = Op::kReduce; op->bytes = bytes; op->own = red_.own; op->tmp = red_.tmp; op->rank = rank_;
+            for (int r = 0; r < world_; ++r) op->links.push_back(r == rank_ ? nullptr : &to(r));
+            launch(std::move(op), s, cap.active);
+            if (cap.active) red_.captured = true;
+            cck(cudaMemcpyAsync(x, red_.own, bytes, cudaMemcpyHostToDevice, s), "all-reduce copy back");
+            for (auto & lp : link) {
+                if (!lp) continue;
+                record_staging_out(*lp, true, s, cap);
+                record_staging_out(*lp, false, s, cap);
+            }
+        } catch (...) {
+            reset_group_state(/*mark_dead=*/group_submitted_ || submitted);
+            throw;
         }
-        cck(cudaMemcpyAsync(red_own, x, bytes, cudaMemcpyDeviceToHost, s), "all-reduce copy");
-        auto op = std::make_unique<Op>(); op->kind = Op::kReduce; op->bytes = bytes; op->own = red_own; op->tmp = red_tmp; op->rank = rank_;
-        for (int r = 0; r < world_; ++r) op->links.push_back(r == rank_ ? nullptr : &to(r));
-        launch(std::move(op), s);
-        cck(cudaMemcpyAsync(x, red_own, bytes, cudaMemcpyHostToDevice, s), "all-reduce copy back");
     }
 
     bool alive() const noexcept override { return !aborted; }
-    void shutdown() noexcept override {
-        aborted = true;
-        ctl->shutdown_all();
+    void shutdown() noexcept override { abort_transport(); }
+    void group_begin() override { ++group_depth_; }
+    void group_end() override {
+        if (group_depth_ <= 0) throw std::logic_error("tp: group_end without group_begin");
+        if (--group_depth_ == 0) {
+            flush_group();
+            group_submitted_ = false;
+        }
     }
-    void group_begin() override {}
-    void group_end() override {}
     void ctl_send(const void * buf, size_t bytes) override {
         if (rank_ == 0) ctl->fan_out(buf, bytes);
         else ctl->send(0, buf, bytes);
@@ -337,9 +632,16 @@ private:
     std::thread watchdog;
     std::mutex ops_m;
     std::list<std::unique_ptr<Op>> kept;  // ops captured into graphs
-    float * red_own = nullptr;
-    float * red_tmp = nullptr;
-    size_t red_n = 0;
+    RedBuf red_;
+    std::vector<RedBuf> retired_red_;  // prior reduction buffer pairs retained only when captured by a reduction graph
+    int group_depth_ = 0;
+    bool group_submitted_ = false;
+    bool pending_send_ = false;
+    int pending_peer_ = -1;
+    cudaStream_t pending_stream_ = nullptr;
+    std::vector<PendingSlice> pending_;
+    std::vector<PendingSlice> flush_buf_;
+    size_t pending_bytes_ = 0;
 };
 }  // namespace
 
