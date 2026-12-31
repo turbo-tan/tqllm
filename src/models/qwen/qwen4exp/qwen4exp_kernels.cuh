@@ -142,6 +142,7 @@ constexpr int gdn_key_head(int head, int kh, int vh, bool grouped) {
 }
 size_t fn_gdn_workspace_bytes();
 void fn_gdn_release_workspaces();
+void fn_gdn_release_stream(cudaStream_t);  // before a stream that ran fn_gdn is destroyed: its workspace is freed
 void fn_gdn(const float * qkv, const float * alpha, const float * beta, const float * neg_a,
             const float * dt_bias, const float * state, float * next_state, float * out,
             int kheads, int vheads, int dim, int tokens, float epsilon, cudaStream_t, bool state_f16 = false, bool grouped = false,

@@ -477,6 +477,18 @@ static void wy_c16_and_pool_test() {
             worker.join();
             require(tqllm_cuda::fn_gdn_workspace_bytes() == bytes_before_worker,
                     "worker thread exit must release its default-stream GDN workspace");
+
+            // Every chat has its own accept stream: the workspace of a stream goes with it.
+            for (int iter = 0; iter < 4; ++iter) {
+                cudaStream_t own = nullptr;
+                ck(cudaStreamCreateWithFlags(&own, cudaStreamNonBlocking));
+                tqllm_cuda::fn_gdn(dx1.p, da.p, db.p, dn.p, dw.p, ds.p, dn1.p, dy1.p, kh, vh, dim, n, 1e-6f, own, false, true);
+                ck(cudaStreamSynchronize(own));
+                require(dy1.get() == r1, "fn_gdn on a fresh stream");
+                tqllm_cuda::fn_gdn_release_stream(own);
+                ck(cudaStreamDestroy(own));
+            }
+            require(tqllm_cuda::fn_gdn_workspace_bytes() == bytes_before_worker, "a finished stream must release its GDN workspace");
         } catch (...) {
             cudaStreamDestroy(s3); cudaStreamDestroy(s2); cudaStreamDestroy(s1);
             throw;

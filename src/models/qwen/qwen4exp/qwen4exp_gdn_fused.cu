@@ -1139,10 +1139,10 @@ struct GdnWsPool {
         release_prefill_stream(dev, cudaStreamLegacy);
     }
 
-    // Called when a worker thread exits: free its per-thread default-stream slot, except buffers a captured
-    // graph still holds (those move to pinned). The main thread's slot is left for process exit.
-    void release_thread(uint64_t owner) noexcept {
-        if (!owner) return;
+    // Called when a worker thread exits (owner != 0) or just before a stream that ran fn_gdn is destroyed
+    // (owner == 0, matched by stream); captured buffers stay until their exec is destroyed.
+    void release_slots(uint64_t owner, cudaStream_t stream = nullptr) noexcept {
+        if (!owner && !stream) return;
         struct Pending {
             int dev = 0;
             cudaStream_t stream = nullptr;
@@ -1154,7 +1154,7 @@ struct GdnWsPool {
         try {
             std::lock_guard<std::mutex> lk(mu);
             for (auto it = slots.begin(); it != slots.end();) {
-                if (it->first.owner != owner) {
+                if (it->first.owner != owner || (!owner && it->first.stream != stream)) {
                     ++it;
                     continue;
                 }
@@ -1251,7 +1251,7 @@ struct GdnThreadOwner {
     ~GdnThreadOwner() noexcept {
         if (std::this_thread::get_id() == g_gdn_main_thread) return;
         try {
-            gdn_ws_pool().release_thread(id);
+            gdn_ws_pool().release_slots(id);
         } catch (...) {
         }
     }
@@ -1328,6 +1328,7 @@ void launch_gdn_wy(int dev, const float * qkv, const float * qk, const float * g
 }  // namespace
 
 size_t fn_gdn_workspace_bytes() { return gdn_ws_pool().total_bytes(); }
+void fn_gdn_release_stream(cudaStream_t s) { gdn_ws_pool().release_slots(0, s); }
 void fn_gdn_release_workspaces() {
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) {

@@ -1142,6 +1142,24 @@ void test_gdn() {
         if (shared) (void) tqllm::graph_exec_destroy(shared);
     }
 
+    // A stream that ran GDN releases its slot before destroy (accept streams of finished chats).
+    {
+        const size_t decode_bytes = (size_t(3) << 19) * sizeof(float);
+        tqllm_cuda::fn_gdn_release_workspaces();
+        const size_t before = tqllm_cuda::fn_gdn_workspace_bytes();
+        for (int iter = 0; iter < 4; ++iter) {
+            cudaStream_t own = nullptr;
+            ck(cudaStreamCreateWithFlags(&own, cudaStreamNonBlocking), "gdn own stream create");
+            tqllm_cuda::fn_gdn(d_qkv.p, d_a.p, d_b.p, d_na.p, d_bi.p, d_st.p, d_nx.p, d_out.p,
+                               KH, VH, D, 4, 1e-6f, own, false, true);
+            ck(cudaStreamSynchronize(own), "gdn own stream sync");
+            tqllm_cuda::fn_gdn_release_stream(own);
+            ck(cudaStreamDestroy(own), "gdn own stream destroy");
+        }
+        check(tqllm_cuda::fn_gdn_workspace_bytes() <= before + decode_bytes,
+              "finished accept streams must release their GDN workspaces");
+    }
+
     tqllm_cuda::fn_gdn_release_workspaces();
     std::printf("ok: gdn (N=%d kh_err=%.4g, wy_err=%.4g, multi_bitexact=ok, fused=ok, streams=ok, tree=ok, release_iso=ok)\n",
                 N, kh_oerr, wy_oerr);
