@@ -564,12 +564,16 @@ struct Nvfp4gHip final : WeightFormat {
 
 }  // namespace
 
-// Registers NVF4 (1018) and GGML_NVFP4G (323) dense + routed-expert formats on HIP; other Q4/IQ4 formats stay unregistered.
+void register_kquant_hip();
+
+// Registers NVF4/NVFP4G, K-quants (K4/Q4_K, K5/Q5_K, K6/Q6_K), and IQ4 (IQ4N/IQ4_XS, IQ4L/IQ4_NL) on HIP;
+// other Q4/IQ formats stay unregistered.
 void register_q4() {
     auto nvf4 = std::make_unique<Nvf4Hip>();
     const WeightFormat * nvf4_ptr = nvf4.get();
     register_weight_format(kIdNvf4, std::move(nvf4));
     register_weight_format(GGML_NVFP4G, std::make_unique<Nvfp4gHip>(nvf4_ptr));
+    register_kquant_hip();
 }
 
 }  // namespace tqllm::formats

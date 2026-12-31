@@ -235,6 +235,11 @@ set(TQLLM_HIP_SOURCES
   ${TQ_HIP_SRC}/mxfp8_hip.hip
   ${TQ_HIP_SRC}/nvfp4_hip.hip
   ${TQ_HIP_SRC}/nvfp4_experts_hip.hip
+  ${TQ_HIP_SRC}/kquant_hip.hip
+  ${TQ_HIP_SRC}/kquant_k56_hip.hip
+  ${TQ_HIP_SRC}/iq4_hip.hip
+  ${TQ_HIP_SRC}/kquant_experts_hip.hip
+  ${TQ_HIP_SRC}/iq4_experts_hip.hip
   ${TQ_HIP_SRC}/fp8_gemm_hip.hip
   ${TQ_HIP_SRC}/mxfp4_hip.hip
   ${TQ_HIP_SRC}/mxfp4_experts_hip.hip
@@ -353,6 +358,12 @@ if(BUILD_TESTING)
   target_link_libraries(test-nvfp4-hip PRIVATE tqllm-nemochonk-host tqllm)
   add_test(NAME nvfp4-hip COMMAND test-nvfp4-hip)
 
+  add_executable(test-kquant-hip tests/kquant_hip.cpp)
+  target_include_directories(test-kquant-hip BEFORE PRIVATE ${TQ_HIP_SHIM})
+  target_include_directories(test-kquant-hip PRIVATE ${TQ_HIP_SRC})
+  target_link_libraries(test-kquant-hip PRIVATE tqllm-nemochonk-host tqllm)
+  add_test(NAME kquant-hip COMMAND test-kquant-hip)
+
   add_executable(test-fitq2-hip tests/fitq2_hip.cpp)
   target_include_directories(test-fitq2-hip BEFORE PRIVATE ${TQ_HIP_SHIM})
   target_include_directories(test-fitq2-hip PRIVATE ${TQ_HIP_SRC})
@@ -393,7 +404,7 @@ if(BUILD_TESTING)
 
   list(APPEND TQLLM_BACKEND_GPU_TESTS
     kv_mem_count graph_runner tp-comm-host tp-comm-inproc hip-device kv-vmm-hip nemochonk-hip q8-hip mxfp8-hip nvfp4-hip
-    fitq2-hip ds41-hip
+    kquant-hip fitq2-hip ds41-hip
     scheduler-vision-encode-failure scheduler-vision-embeddings-failure direct-vision-encode-failure
     direct-stream-vision-encode-failure direct-vision-attachment-failure direct-stream-vision-attachment-failure
     scheduler-vision-cache scheduler-vision-release)
