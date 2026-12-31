@@ -8,6 +8,7 @@
     (with the drafter found beside each) and the default; the pick is remembered as the next default.
 tqllm pull [--qsa | --flash-next]       download them only
 tqllm models                             list the downloaded models (the same list the picker shows)
+tqllm settings                           show the settings file path and the default model
 tqllm claude | codex | opencode [--port N] [--native PATH] [args]
                                          start a coding agent pointed at the server; starts the server first when none
                                          answers on the port (it keeps running: tqllm stop); in a terminal it
@@ -28,6 +29,8 @@ import sys
 import time
 import urllib.request
 from pathlib import Path
+
+from . import settings
 
 MLX_REPO, TQ_REPO = "YTan2000/Qwen3.8-27B-MLX-tqLLM", "YTan2000/Qwen3.8-27B-TQ"
 DRAFTER = "Qwen3.8-27B-DFlash2-MLX-4bit.gguf"
@@ -291,14 +294,30 @@ def tqserve_main():
     os.execv(str(exe), [str(exe)] + sys.argv[1:])
 
 
-def linux_plan(vram, flash_next=False):
-    """((repo, file) pairs, tqserve arguments with paths relative to the models folder) for a Linux / NVIDIA serve."""
+def chosen(skip=()):
+    """[(key, (repo, file))] of the model files that settings.yaml names, the model first; empty without a model.
+    skip names the keys left out: an option of the command line wins over the file, one by one."""
+    s = settings.read()
+    return [(k, settings.pair(s[k])) for k in ("model", "drafter", "draft_vocab") if k in s and k not in skip]
+
+
+def linux_plan(vram, flash_next=False, skip=()):
+    """((repo, file) pairs, tqserve arguments with paths relative to the models folder) for a Linux / NVIDIA serve.
+    skip names the settings.yaml keys left out (an option of the command line wins over the file)."""
     if flash_next:
         files = [(FN_REPO, f) for f in FN_FILES]
         return files, ["--model", "flashnext-tqllm.tqfn", "--tokenizer", "flashnext-tokenizer.gguf"]
     model = (TQ34S_REPO, TQ34S) if vram >= LARGE_CARD_GB or not vram else (TQ_REPO, TQ_S)
     files = [model, (TQ_REPO, TQ_DRAFTER), (TQ_REPO, TQ_VOCAB)]
-    return files, ["--model", model[1], "-md", TQ_DRAFTER, "--draft-vocab", TQ_VOCAB]
+    own = chosen(skip)
+    if own:
+        flag = {"model": "--model", "drafter": "-md", "draft_vocab": "--draft-vocab"}
+        return [f for _, f in own], [a for k, f in own for a in (flag[k], f[1])]
+    files = [f for k, f in zip(("model", "drafter", "draft_vocab"), files) if k not in skip]
+    args = [] if "model" in skip else ["--model", model[1]]
+    args += [] if "drafter" in skip else ["-md", TQ_DRAFTER]
+    args += [] if "draft_vocab" in skip else ["--draft-vocab", TQ_VOCAB]
+    return files, args
 
 
 def linux_command(args, vram=None, native=None, download=None):
@@ -307,18 +326,36 @@ def linux_command(args, vram=None, native=None, download=None):
     download = download or fetch
     flash_next = "--flash-next" in args
     out = [a for a in args if a != "--flash-next"]
-    files, model_args = linux_plan(vram_gb() if vram is None else vram, flash_next)
-    if has_option(out, "--model", "-m"):
-        files, model_args = [], []
+    if has_option(out, "--model", "-m"):  # the option wins: settings.yaml is not read at all
+        files, model_args, s = [], [], {}
+    else:
+        # the options win over the file, one by one: a drafter of the command line leaves the file's drafter and its
+        # vocabulary out (the vocabulary belongs to the other drafter), unless --draft-vocab is given
+        skip = tuple(k for k, given in (("drafter", has_option(out, "-md", "--model-draft")),
+                                        ("draft_vocab", has_option(out, "--draft-vocab"))) if given)
+        if "drafter" in skip and "draft_vocab" not in skip:
+            skip += ("draft_vocab",)  # the file's vocabulary belongs to the file's drafter
+        files, model_args = linux_plan(vram_gb() if vram is None else vram, flash_next, skip)
+        s = settings.read()
     download(files)
     port = option(out, "--port", str(PORT))
     if not has_option(out, "--context", "-c"):
-        out += ["--context", "32768" if flash_next else "65536"]
+        out += ["--context", str(s.get("context", 32768 if flash_next else 65536))]
     d = models_dir()
     if native:
         rel = [str(d / a) if i % 2 and not a.startswith("-") else a for i, a in enumerate(model_args)]
         return [native] + rel + out
-    rel = ["/models/" + a if i % 2 and not a.startswith("-") else a for i, a in enumerate(model_args)]
+    rel = []
+    for i, a in enumerate(model_args):
+        if i % 2 and not a.startswith("-"):
+            if Path(a).is_absolute():
+                try:
+                    a = str(Path(a).relative_to(d.resolve()))  # the models folder may be a symbolic link
+                except ValueError:
+                    raise SystemExit(f"tqllm: Docker sees only the files in {d}: move {a} there.")
+            rel.append("/models/" + a)
+        else:
+            rel.append(a)
     pre = str(d) + os.sep  # a model picked from the cache: its host path as the container sees it
     out = ["/models/" + a[len(pre):] if a.startswith(pre) else a for a in out]
     if not has_option(out, "--host"):
@@ -331,7 +368,7 @@ def linux_command(args, vram=None, native=None, download=None):
 
 def fetch(files):
     d = models_dir()
-    missing = [(r, f) for r, f in files if not (d / f).exists()]
+    missing = [(r, f) for r, f in files if r and not (d / f).exists()]
     if not missing:
         return
     from .download import download
@@ -345,6 +382,9 @@ def serve_args(args, ram=None, download=fetch, exists=remote_exists):
     """tqserve arguments: the default model and drafter (downloaded if missing) unless --model / -md are given, and a
     context of 65,536 unless --context is given (tqserve's own default is 2,048)."""
     out = [a for a in args if a != "--qsa"]
+    given_model = has_option(args, "--model", "-m")  # the person's own model: the settings file is not read for it
+    model = drafter = vocab = None
+    own = []
     for name in ("--model", "-m"):
         if name in out and out.index(name) + 1 < len(out):
             i = out.index(name) + 1
@@ -354,17 +394,40 @@ def serve_args(args, ram=None, download=fetch, exists=remote_exists):
     if has_option(out, "--model", "-m"):
         given = option(out, "--model") or option(out, "-m") or ""
         # the drafter is for Qwen3.8-27B GGUFs only; with another model tqserve ends
-        need = [(MLX_REPO, DRAFTER)] if given.endswith(".gguf") and draft_base(DRAFTER).lower() in Path(given).name.lower() else []
+        if given.endswith(".gguf") and draft_base(DRAFTER).lower() in Path(given).name.lower():
+            drafter = (MLX_REPO, DRAFTER)
     else:
-        need = plan("--qsa" in args, ram, exists)
-    if has_option(out, "-md", "--model-draft"):
-        need = [x for x in need if x[1] != DRAFTER]
-    download(need)
+        own = [] if "--qsa" in args else chosen()
+        # the options win over the file, one by one: a drafter of the command line leaves the file's drafter and its
+        # vocabulary out (the vocabulary belongs to the other drafter), unless --draft-vocab is given
+        skip = set()
+        if has_option(out, "-md", "--model-draft"):
+            skip.add("drafter")
+        if "drafter" in skip and not has_option(out, "--draft-vocab"):
+            skip.add("draft_vocab")  # the file's vocabulary belongs to the file's drafter
+        own = [(k, f) for k, f in own if k not in skip]
+        model = next((f for k, f in own if k == "model"), None)
+        drafter = next((f for k, f in own if k == "drafter"), None)
+        vocab = next((f for k, f in own if k == "draft_vocab"), None)
+        if not own:
+            model, drafter = plan("--qsa" in args, ram, exists)
+            vocab = None
+    if has_option(out, "-md", "--model-draft"):  # the person's own drafter: neither the file's nor the default one
+        drafter = None
+    need = [f for f in (model, drafter, vocab) if f]
+    download([f for f in need if f[0] is not None])  # the repo files are downloaded; the files on this disk are not
     d = models_dir()
-    for repo, f in need:
-        out = (["-md", str(d / f)] if f == DRAFTER else ["--model", str(d / f)]) + out
+    for pair in need:
+        if pair == drafter:
+            out = ["-md", str(d / pair[1])] + out
+        elif pair != vocab:  # the model; the vocabulary is added below, not as a --model
+            out = ["--model", str(d / pair[1])] + out
+    if own and not has_option(out, "--draft-vocab"):  # the file's vocabulary, as on Linux
+        if vocab:
+            out += ["--draft-vocab", vocab[1] if vocab[0] is None else str(d / vocab[1])]
     if not has_option(out, "--context", "-c"):
-        out += ["--context", "65536"]
+        context = settings.read().get("context", 65536) if not given_model else 65536
+        out += ["--context", str(context)]
     return out
 
 
@@ -444,6 +507,9 @@ def remember(choice):
 
 def default_name(mac, vram=None):
     """The file a plain serve would use, from local files only (no network): what the picker's last line offers."""
+    own = chosen()
+    if own:
+        return Path(own[0][1][1]).name
     if mac:
         cands = model_candidates()
         return next((f for _, f in cands if (models_dir() / f).exists()), cands[0][1])
@@ -486,19 +552,25 @@ def interactive():
 
 def choose_model(args, mac, ask=input, out=sys.stderr, tty=None, default=None):
     """Extra tqserve arguments from the model picker: a numbered menu of the cached models when a terminal is attached,
-    no --model / --qsa / --flash-next is given and the cache holds a model; [] (today's default) otherwise. The last
-    pick is preselected and remembered."""
+    no --model / --qsa / --flash-next is given and the cache holds a model; [] (today's default) otherwise. settings.yaml
+    names the model of the last line whatever was used last; picking it returns [] so that the file's model, drafter and
+    vocabulary are used. The last pick is remembered."""
     if not (interactive() if tty is None else tty) or has_option(args, "--model", "-m", "--qsa", "--flash-next"):
         return []
     models = cached_models()
     if not models:
         return []
     last = last_choice()
-    default = default or default_name(mac)
-    pre = next((i for i, e in enumerate(models, 1) if str(e["path"]) == last), None)
-    if pre is None:
-        pre = len(models) + 1 if last == "default" else next(
-            (i for i, e in enumerate(models, 1) if e["path"].name == default), 1)
+    own = chosen()
+    if own:  # settings.yaml names the model: the last line is it, whatever was used last
+        default = Path(own[0][1][1]).name
+        pre = len(models) + 1
+    else:
+        default = default or default_name(mac)
+        pre = next((i for i, e in enumerate(models, 1) if str(e["path"]) == last), None)
+        if pre is None:
+            pre = len(models) + 1 if last == "default" else next(
+                (i for i, e in enumerate(models, 1) if e["path"].name == default), 1)
     print(f"tqllm: models in {models_dir()}:", file=out)
     print("\n".join(model_lines(models, last, default)), file=out, flush=True)
     for _ in range(3):
@@ -515,6 +587,8 @@ def choose_model(args, mac, ask=input, out=sys.stderr, tty=None, default=None):
             continue
         e = models[n - 1] if n <= len(models) else None
         remember(str(e["path"]) if e else "default")
+        if own and (e is None or e["path"] == models_dir() / own[0][1][1]):  # the file's model: its own drafter and vocabulary
+            return []
         if e and not mac and e["path"].name == default:  # Linux: the default file keeps linux_plan's drafter + vocab
             return []
         if e and not mac and e["path"] == models_dir() / FN_FILES[0]:  # Flash-Next is served by its manifest
@@ -762,7 +836,11 @@ def main(argv=None):
     cmd, rest = argv[0], argv[1:]
     mac = sys.platform == "darwin" and platform.machine() == "arm64"
     if cmd == "pull":
-        fetch(plan("--qsa" in rest) if mac else linux_plan(vram_gb(), "--flash-next" in rest)[0])
+        if mac:
+            own = chosen()
+            fetch([f for _, f in own] if own else plan("--qsa" in rest))  # a pair with no repo is a file on this disk
+        else:
+            fetch(linux_plan(vram_gb(), "--flash-next" in rest)[0])
         print("done: tqllm serve" + "".join(f" {x}" for x in ("--qsa", "--flash-next") if x in rest))
         return 0
     if cmd == "stop":
@@ -771,6 +849,11 @@ def main(argv=None):
         return doctor()
     if cmd == "models":
         return list_models(mac)
+    if cmd == "settings":
+        p = settings.create()
+        print(p)
+        print(f"default model: {default_name(mac)}" + (" (from settings.yaml)" if chosen() else " (chosen for this computer)"))
+        return 0
     if cmd == "serve":
         native = None if mac else option(rest, "--native")
         args = without(rest, "--native")
@@ -795,7 +878,7 @@ def main(argv=None):
         model = tqllm_model(port, cmd)
         context = server_context(port) if cmd == "claude" else None
         os.execve(exe, [exe] + agent_args(cmd, args, model, port, context), agent_env(cmd, port, model=model))
-    raise SystemExit(f"unknown command {cmd!r}: tqllm serve | pull | models | stop | doctor | " + " | ".join(AGENTS))
+    raise SystemExit(f"unknown command {cmd!r}: tqllm serve | pull | models | settings | stop | doctor | " + " | ".join(AGENTS))
 
 
 if __name__ == "__main__":

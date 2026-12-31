@@ -75,6 +75,19 @@ EngineOptions parse_opts(std::initializer_list<const char *> args) {
     return o;
 }
 
+struct ToyInfoKv final : KvFormat {
+    KvFormatInfo desc;
+    size_t row_bytes_per_head;
+    ToyInfoKv(KvFormatInfo d, size_t rb) : desc(std::move(d)), row_bytes_per_head(rb) {}
+    const char * name() const override { return desc.name.c_str(); }
+    KvCodecs codecs() const override { return desc.codecs; }
+    KvFormatInfo info() const override { return desc; }
+    bool selected_ok() const override { return desc.caps.selected; }
+    size_t key_bytes(int64_t ctx, int kvh, int) const override { return size_t(ctx) * kvh * row_bytes_per_head; }
+    size_t value_bytes(int64_t ctx, int kvh, int) const override { return size_t(ctx) * kvh * row_bytes_per_head; }
+    void write_and_attend(const KvStep &) const override {}
+};
+
 void check_toy_refused(const char * name, size_t expected_row_bytes) {
     const KvFormat * f = kv_format(name);
     CHECK(f->selected_ok(), "%s: test setup expects selected_ok() == true", name);
@@ -171,6 +184,67 @@ int main() {
     CHECK(throws_with([&] { (void)opt_kv({"--kv", "q4/q4"}); }, "q4/q4", no_sel_msg), "--kv q4/q4 refused");
     CHECK(throws_with([&] { (void)opt_kv({"--kv", "toy-small"}); }, "toy-small", codec_msg),
           "--kv toy-small refused by codec check");
+
+    // Minimal descriptor checks across all built-in registered formats.
+    size_t builtin_count = 0;
+    size_t auto_eligible_count = 0;
+    for (const KvFormat * f : kv_formats()) {
+        const std::string nm = f->name();
+        if (nm.rfind("toy-", 0) == 0) continue;
+        ++builtin_count;
+        const KvFormatInfo d = f->info();
+        CHECK(!d.name.empty() && d.name == nm, "%s: info.name matches name()", nm.c_str());
+        CHECK(d.codecs == f->codecs(), "%s: info.codecs matches codecs()", nm.c_str());
+        CHECK(d.caps.selected == f->selected_ok(), "%s: info.caps.selected matches selected_ok()", nm.c_str());
+        if (const KvQualityRow * q = d.quality_for(KvModelFamily::Qwen4); q && q->auto_eligible) {
+            ++auto_eligible_count;
+            CHECK(nm == "bf16" || nm == "qsa-q8" || nm == "qsa-q8q4",
+                  "%s: unexpected built-in Qwen4 auto_eligible format", nm.c_str());
+        }
+    }
+    CHECK(builtin_count >= 5 && auto_eligible_count == 3,
+          "expected >= 5 built-in formats and exactly 3 Qwen4 auto_eligible (got %zu, %zu)",
+          builtin_count, auto_eligible_count);
+    auto check_rank = [&](const char * nm, KvLossKind kind, int rank) {
+        const KvFormatInfo d = kv_format(nm)->info();
+        const KvQualityRow * q = d.quality_for(KvModelFamily::Qwen4);
+        CHECK(d.loss == kind && q && q->auto_eligible && q->loss_rank == rank,
+              "%s: expected loss=%d auto_eligible=1 loss_rank=%d", nm, int(kind), rank);
+    };
+    check_rank("bf16", KvLossKind::Lossless, 0);
+    check_rank("qsa-q8", KvLossKind::Measured, 1);
+    check_rank("qsa-q8q4", KvLossKind::Measured, 2);
+
+    // Live registry auto-selection: measured smaller toy format wins without editing loader; unmeasured is skipped.
+    {
+        const KvFormatInfo small_info{"toy-auto-small",
+                                      {{KvCodecId::RawQ4, KvBasis::Raw}, {KvCodecId::RawQ4, KvBasis::Raw}},
+                                      KvLossKind::Measured, {true}, {{KvModelFamily::Qwen4, true, 3}}};
+        register_kv_format("toy-auto-small", std::make_unique<ToyInfoKv>(small_info, 128));
+
+        const KvFormatInfo tiny_info{"toy-unmeasured-tiny",
+                                     {{KvCodecId::RawQ4, KvBasis::Raw}, {KvCodecId::RawQ4, KvBasis::Raw}},
+                                     KvLossKind::Unmeasured, {true}, {}};
+        register_kv_format("toy-unmeasured-tiny", std::make_unique<ToyInfoKv>(tiny_info, 64));
+
+        const size_t MiB = size_t(1) << 20;
+        auto need_of = [](const KvFormat * kf) {
+            return size_t(131072) * (kf->key_bytes(1, 2, 256) + kf->value_bytes(1, 2, 256));
+        };
+        const FnAutoKvRequest req{90 * MiB, ~size_t(0), false, 131072, true, true, false, false, KvModelFamily::Qwen4};
+        const auto def_pick = fn_select_auto_kv_from_registry(req, need_of);
+        CHECK(def_pick.format == q8, "default support predicate ignores toy-auto-small and borrows qsa-q8");
+
+        auto allow_toys = [](const KvFormat & kf) {
+            const std::string n = kf.name();
+            return (kf.selected_ok() && fn_kv_codecs_supported(kf.codecs())) ||
+                   n == "toy-auto-small" || n == "toy-unmeasured-tiny";
+        };
+        const auto toy_pick = fn_select_auto_kv_from_registry(req, need_of, allow_toys);
+        CHECK(toy_pick.format && std::string(toy_pick.format->name()) == "toy-auto-small" &&
+              !toy_pick.borrow_banks && toy_pick.disable_host_kv,
+              "registry auto-KV picks toy-auto-small automatically without editing loader");
+    }
 
     std::printf("fn_kv_codecs: %s (%d failures)\n", fails ? "FAIL" : "PASS", fails);
     return fails ? 1 : 0;

@@ -677,17 +677,109 @@ void test_routed_experts_mixed_codes() {
 
         const auto yg = d_yg.get(size_t(total_a) * size_t(rows));
         const auto yu = d_yu.get(size_t(total_a) * size_t(rows));
-        // Also verify grouped prefill with host_counts == nullptr matches bit-for-bit
+        // Also verify host_counts == nullptr, runtime-only (meta != nullptr, slot_layouts == nullptr), deliberately
+        // wrong host slot_layouts hint, FP32 non-shared bit-exact parity, and grouped HIP graph replay across
+        // mutating device counts (mixed -> hot-only -> all-zero) including untouched inactive sentinel rows.
+        const __nv_bfloat16 kSent = __float2bfloat16_rn(-7.25f);
+        const std::vector<__nv_bfloat16> sent(yg.size(), kSent);
         A8ExpertRoutes r_no_hc = r_grp;
         r_no_hc.host_counts = nullptr;
-        DevBuf<__nv_bfloat16> d_yg2{size_t(total_a) * size_t(rows)}, d_yu2{size_t(total_a) * size_t(rows)};
-        DevBuf<char> d_ex2{fmt->expert_a8_extra_bytes(rows, cols, r_no_hc, true)};
-        fmt->expert_gateup_a8(mg, mu, rows, nullptr, r_no_hc, {d_yg2.p}, {d_yu2.p}, true, nullptr, nullptr, shared, d_ex2.p);
-        ck(cudaDeviceSynchronize());
-        const auto yg2 = d_yg2.get(size_t(total_a) * size_t(rows));
-        const auto yu2 = d_yu2.get(size_t(total_a) * size_t(rows));
-        CHK(std::memcmp(yg.data(), yg2.data(), yg.size() * 2) == 0);
-        CHK(std::memcmp(yu.data(), yu2.data(), yu.size() * 2) == 0);
+        const size_t ex2_bytes = fmt->expert_a8_extra_bytes(rows, cols, r_no_hc, true);
+        DevBuf<__nv_bfloat16> d_yg2{yg.size()}, d_yu2{yu.size()};
+        DevBuf<char> d_ex2{ex2_bytes};
+        auto run_bf16 = [&](const Mat & g_mat, const Mat & u_mat, const A8ExpertRoutes & r, void * ex_p, size_t ex_b) {
+            d_yg2.put(sent); d_yu2.put(sent);
+            ck(cudaMemset(ex_p, 0xFF, ex_b));
+            fmt->expert_gateup_a8(g_mat, u_mat, rows, nullptr, r, {d_yg2.p}, {d_yu2.p}, true, nullptr, nullptr, shared, ex_p);
+            ck(cudaDeviceSynchronize());
+            return std::make_pair(d_yg2.get(yg.size()), d_yu2.get(yu.size()));
+        };
+        {
+            const auto [yg2, yu2] = run_bf16(mg, mu, r_no_hc, d_ex2.p, ex2_bytes);
+            CHK(std::memcmp(yg.data(), yg2.data(), yg.size() * 2u) == 0);
+            CHK(std::memcmp(yu.data(), yu2.data(), yu.size() * 2u) == 0);
+        }
+        std::vector<uint64_t> pad_offs(static_cast<size_t>(E));
+        for (int e = 0; e < E; ++e) pad_offs[size_t(e)] = uint64_t(e) * uint64_t(max_sb);
+        DevBuf<uint64_t> d_pad_offs{pad_offs.size()};
+        d_pad_offs.put(pad_offs);
+        Mat mg_rt = mg, mu_rt = mu;
+        mg_rt.meta = d_pad_offs.p; mu_rt.meta = d_pad_offs.p;
+        mg_rt.slot_layouts = nullptr; mu_rt.slot_layouts = nullptr;
+        {
+            const auto [yg_rt, yu_rt] = run_bf16(mg_rt, mu_rt, r_grp, d_ex2.p, ex2_bytes);
+            CHK(std::memcmp(yg.data(), yg_rt.data(), yg.size() * 2u) == 0);
+            CHK(std::memcmp(yu.data(), yu_rt.data(), yu.size() * 2u) == 0);
+
+            std::vector<uint8_t> bad_lay(E, fitq2_pack_layout(kFitqCodeFq3, true));
+            bad_lay[1] = fitq2_pack_layout(kFitqCodeFq2p5, true);
+            Mat mg_bad = mg, mu_bad = mu;
+            mg_bad.slot_layouts = bad_lay.data(); mu_bad.slot_layouts = bad_lay.data();
+            const auto [yg_bad, yu_bad] = run_bf16(mg_bad, mu_bad, r_grp, d_ex2.p, ex2_bytes);
+            CHK(std::memcmp(yg.data(), yg_bad.data(), yg.size() * 2u) == 0);
+            CHK(std::memcmp(yu.data(), yu_bad.data(), yu.size() * 2u) == 0);
+        }
+        // FP32 non-shared grouped parity (specialized multi-code vs runtime-only + non-shared all-zero early exit)
+        {
+            A8ExpertRoutes r_nosh = r_grp;
+            r_nosh.shared_row_map = nullptr;
+            DevBuf<float> d_fg_s{yg.size()}, d_fu_s{yu.size()}, d_fg_r{yg.size()}, d_fu_r{yu.size()};
+            DevBuf<char> d_act_ns{2u * fmt->a8_act_bytes(cols, total_a)};
+            fmt->expert_gateup_a8(mg, mu, rows, d_x.p, r_nosh, {d_fg_s.p}, {d_fu_s.p}, false, nullptr, d_act_ns.p, {}, d_ex2.p);
+            fmt->expert_gateup_a8(mg_rt, mu_rt, rows, d_x.p, r_nosh, {d_fg_r.p}, {d_fu_r.p}, false, nullptr, d_act_ns.p, {}, d_ex2.p);
+            ck(cudaDeviceSynchronize());
+            const auto fgs = d_fg_s.get(yg.size()), fus = d_fu_s.get(yu.size());
+            const auto fgr = d_fg_r.get(yg.size()), fur = d_fu_r.get(yu.size());
+            CHK(std::memcmp(fgs.data(), fgr.data(), fgs.size() * sizeof(float)) == 0);
+            CHK(std::memcmp(fus.data(), fur.data(), fus.size() * sizeof(float)) == 0);
+
+            DevBuf<int> d_zcnt{size_t(E)};
+            d_zcnt.put(std::vector<int>(E, 0));
+            const std::vector<float> fsent(yg.size(), -9.5f);
+            d_fg_s.put(fsent); d_fu_s.put(fsent);
+            A8ExpertRoutes r_nsz = r_nosh;
+            r_nsz.counts = d_zcnt.p; r_nsz.host_counts = nullptr;
+            fmt->expert_gateup_a8(mg, mu, rows, d_x.p, r_nsz, {d_fg_s.p}, {d_fu_s.p}, false, nullptr, d_act_ns.p, {}, d_ex2.p);
+            ck(cudaDeviceSynchronize());
+            CHK(d_fg_s.get(yg.size()) == fsent && d_fu_s.get(yu.size()) == fsent);
+        }
+        // Grouped HIP graph capture (host_counts == nullptr) replayed across mixed -> hot-only -> all-zero device counts
+        {
+            DevBuf<int> d_dyn_cnt{size_t(E)};
+            A8ExpertRoutes r_gr = r_no_hc;
+            r_gr.counts = d_dyn_cnt.p;
+            cudaStream_t cap_s = nullptr;
+            ck(cudaStreamCreateWithFlags(&cap_s, cudaStreamNonBlocking));
+            cudaGraph_t gr = nullptr;
+            cudaGraphExec_t gx = nullptr;
+            ck(cudaStreamBeginCapture(cap_s, cudaStreamCaptureModeThreadLocal));
+            fmt->expert_gateup_a8(mg, mu, rows, nullptr, r_gr, {d_yg2.p}, {d_yu2.p}, true, cap_s, nullptr, shared, d_ex2.p);
+            ck(cudaStreamEndCapture(cap_s, &gr));
+            CHK(gr != nullptr);
+            ck(cudaGraphInstantiate(&gx, gr, 0));
+            std::vector<int> hot_cnt(E, 0);
+            hot_cnt[0] = 7; hot_cnt[8] = 2; hot_cnt[9] = 5; hot_cnt[10] = 4; hot_cnt[11] = 3;
+            const std::vector<int> zero_cnt(E, 0);
+            for (const std::vector<int> & cur_cnt : {h_counts, hot_cnt, zero_cnt}) {
+                d_dyn_cnt.put(cur_cnt);
+                d_yg2.put(sent); d_yu2.put(sent);
+                ck(cudaGraphLaunch(gx, cap_s));
+                ck(cudaStreamSynchronize(cap_s));
+                const auto gy = d_yg2.get(yg.size()), uy = d_yu2.get(yu.size());
+                for (int e = 0; e < E; ++e) {
+                    for (int j = 0; j < h_counts[size_t(e)]; ++j) {
+                        const int a = h_groups[size_t(e) * size_t(cap) + size_t(j)];
+                        const __nv_bfloat16 * eg = (j < cur_cnt[size_t(e)]) ? &yg[size_t(a * rows)] : sent.data();
+                        const __nv_bfloat16 * eu = (j < cur_cnt[size_t(e)]) ? &yu[size_t(a * rows)] : sent.data();
+                        CHK(std::memcmp(&gy[size_t(a * rows)], eg, size_t(rows) * 2u) == 0);
+                        CHK(std::memcmp(&uy[size_t(a * rows)], eu, size_t(rows) * 2u) == 0);
+                    }
+                }
+            }
+            ck(cudaGraphExecDestroy(gx));
+            ck(cudaGraphDestroy(gr));
+            ck(cudaStreamDestroy(cap_s));
+        }
         for (int e = 0; e < E; ++e) {
             for (int j = 0; j < h_counts[size_t(e)]; ++j) {
                 const int a = h_groups[size_t(e) * size_t(cap) + size_t(j)];

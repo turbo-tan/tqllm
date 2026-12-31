@@ -470,6 +470,10 @@ add_executable(test-kv-names tests/kv_names.cpp)  # Single KV alias translator a
 target_include_directories(test-kv-names PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 add_test(NAME kv-names COMMAND test-kv-names)
 set_tests_properties(kv-names PROPERTIES LABELS cpu)
+add_executable(test-kv-policy tests/kv_policy.cpp)  # Minimal KvFormatInfo + table-driven auto-KV 4096-case sweep (no CUDA)
+target_include_directories(test-kv-policy PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+add_test(NAME kv-policy COMMAND test-kv-policy)
+set_tests_properties(kv-policy PROPERTIES LABELS cpu)
 add_executable(test-split-draft-len tests/split_draft_len.cpp)  # --split layer spec_advance draft window agreement (no CUDA)
 target_include_directories(test-split-draft-len PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(test-split-draft-len PRIVATE Threads::Threads)
@@ -2305,6 +2309,7 @@ if(BUILD_TESTING)
   add_test(NAME docs_map COMMAND python3 -m unittest discover -s ${CMAKE_CURRENT_SOURCE_DIR}/tests -p test_docs_map.py)
   add_test(NAME python_cli COMMAND python3 -m unittest discover -s ${CMAKE_CURRENT_SOURCE_DIR}/tests -p test_python_cli.py)
   add_test(NAME python_download COMMAND python3 -m unittest discover -s ${CMAKE_CURRENT_SOURCE_DIR}/tests -p test_python_download.py)
+  add_test(NAME python_settings COMMAND python3 -m unittest discover -s ${CMAKE_CURRENT_SOURCE_DIR}/tests -p test_python_settings.py)
   add_test(NAME coherence_gate COMMAND python3 -m unittest discover -s ${CMAKE_CURRENT_SOURCE_DIR}/tests -p test_coherence_gate.py)
   # Host-only gates for the MoE work. Both are plain C++ (no CUDA, no GPU, no model), so they
   # build and run regardless of TQLLM_CUDA. Sources are compiled directly into the test so they
