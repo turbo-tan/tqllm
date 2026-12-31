@@ -825,13 +825,13 @@ void test_adaptive_heat_policy() {
         const uint64_t slot_b = 450ull * MiB;  // ~450 MiB/slot across 40 layers (EXL3 2.68bpw scale)
         const uint64_t non_exp_40 = 4500ull * MiB;
         auto run_cut = [&](uint64_t extra_last) {
-            const uint64_t tot_b = b0 + (b1 - head_b - extra_last);
+            const uint64_t b1_net = b1 - head_b - extra_last;
+            const uint64_t tot_b = b0 + b1_net;
             const uint64_t sl = ds41_split_elastic_slots(tot_b, non_exp_40, slot_b, 6, 384);
             std::vector<uint64_t> cost(40, (non_exp_40 + sl * slot_b) / 40u);
             cost[1] += 200ull * MiB; cost[14] += 200ull * MiB;  // Engram layers slightly weight lower half
-            cost.back() += head_b + extra_last;
-            auto bnd = bounds_by_budget(cost, {b0, b1}, {0, 0});
-            prefer_clean_cuts(bnd, cost, {b0, b1}, {0, 0}, [](uint32_t c) { return c == 1 || c == 2 || c == 20; });
+            auto bnd = bounds_by_budget(cost, {b0, b1_net}, {0, 0});
+            prefer_clean_cuts(bnd, cost, {b0, b1_net}, {0, 0}, [](uint32_t c) { return c == 1 || c == 2 || c == 20; });
             return bnd[0];
         };
         check(run_cut(0) == 20 && run_cut(dspark_b) == 20,
