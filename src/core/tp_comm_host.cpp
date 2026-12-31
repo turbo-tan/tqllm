@@ -651,7 +651,7 @@ TpComm::TpComm(int rank, int world, const std::string & peer, int port, const st
         throw std::invalid_argument("tp: rank " + std::to_string(rank) + " of " + std::to_string(world) +
                                     " (2 .. " + std::to_string(kMaxRanks) + " ranks)");
     std::vector<char> blob;
-    std::string tag = std::string(TQLLM_COMMIT) + "/tp";
+    std::string tag = std::string(TQLLM_COMMIT) + "/tp2";
     if (!protocol.empty()) tag += "/" + protocol;
     auto ctl = std::make_unique<CtlStar>(rank, world, peer, port, blob, tag);
     const int32_t my_nccl = nccl_transport_version();
