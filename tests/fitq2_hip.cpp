@@ -336,8 +336,8 @@ void test_dense_all_16_codes() {
         CHK(std::memcmp(gf.data(), gg.data(), gf.size() * sizeof(float)) == 0);
     }
 
-    // 3b. Exercise exact KW=2 (nb <= 10 * splits) vs KW=4 (nb > 10 * splits) boundary, plain8 ping-pong LDS
-    //     wraparound & nb%4={1,2,3} tails, fused/non-fused, uneven split-K, half-integer centre (fq4),
+    // 3b. Exercise exact KW=2 (nb <= 10 * splits) vs KW=4 (nb > 10 * splits) boundary, plain8 WMMA
+    //     nb%4={1,2,3} tails, fused/non-fused, uneven split-K, half-integer centre (fq4),
     //     all MaxTok transitions n={1..8}, poisoned d_y + d_ws, and bitwise column parity including token 7.
     {
         static constexpr struct {
@@ -353,8 +353,8 @@ void test_dense_all_16_codes() {
             {kFitqCodeFq3p5,  256, 2688, false, 2},  // nb=21, splits=2 (boundary +1, uneven) -> KW=4 split-K unrotated
             {kFitqCodeFq4,    256, 2688, true,  2},  // nb=21, splits=2 (kHasCentre, uneven)  -> KW=4 split-K rotated
             {kFitqCodePlain8, 256, 640,  false, 1},  // nb=5  (nb%4=1 tail), plain8 fused
-            {kFitqCodePlain8, 256, 1280, false, 1},  // nb=10 (nb%4=2, 3 iters ping-pong wrap), plain8 fused + modes
-            {kFitqCodePlain8, 256, 1408, true,  1},  // nb=11 (nb%4=3, 3 iters ping-pong wrap), plain8 rotated
+            {kFitqCodePlain8, 256, 1280, false, 1},  // nb=10 (nb%4=2, 3 iters/K-warp), plain8 fused + modes
+            {kFitqCodePlain8, 256, 1408, true,  1},  // nb=11 (nb%4=3, 3 iters/K-warp), plain8 rotated
         };
         uint32_t kseed = 9100u;
         for (const auto & tc : kDecodeCases) {
@@ -505,7 +505,7 @@ void test_dense_all_16_codes() {
         const std::vector<float> x(size_t(cols) * 10u, 128.0f);
         DevBuf<float> d_x{x.size()}, d_y{size_t(rows) * 10u};
         d_x.put(x);
-        // Check decode (n=1), all multi-token LDS paths (n=2,4,6,8), and prefill (n=10)
+        // Check decode (n=1), multi-token tile=8 WMMA (n=2,4,6,8), and prefill (n=10).
         for (int n : {1, 2, 4, 6, 8, 10}) {
             DevBuf<char> d_ws{fmt->a8_workspace_bytes(m, n, false)};
             fmt->project_a8(m, d_x.p, d_y.p, A8OutMode::F32, n, nullptr, d_ws.p, nullptr);
@@ -1307,7 +1307,7 @@ void test_fitq2_nemochonk_e2e() {
 void test_grouped_slices_a8() {
     uint32_t seed = 31000u;
     auto run_grouped_case = [&](uint8_t code, int groups, int rows, int cols, bool rot_out, bool mixed_rot_in,
-                                const std::vector<int> & ns, bool test_all_modes, bool test_graph) {
+                                const std::vector<int> & ns, bool test_all_modes, bool test_graph, int graph_n = 6) {
         const WeightFormat * fmt = weight_format(fitq2_dense_gguf_type(code));
         CHK(fmt != nullptr);
         OwnedPool pool;
@@ -1380,7 +1380,7 @@ void test_grouped_slices_a8() {
         }
 
         if (test_graph) {
-            const int gn = 6;
+            const int gn = graph_n;
             const size_t gn_elems = size_t(gn) * size_t(groups) * size_t(rows);
             const size_t gn_ws = fmt->grouped_slices_a8_workspace_bytes(slices.data(), groups, gn);
             DevBuf<char> dws_g{gn_ws + 2u};
@@ -1393,6 +1393,8 @@ void test_grouped_slices_a8() {
             CHK(fmt->grouped_slices_project_a8(slices.data(), groups, dxg.p, dyg_eg.p, A8OutMode::F32, gn, nullptr,
                                                nullptr));
             ck(cudaDeviceSynchronize());
+            ck(cudaMemset(dws_g.p, 0xFF, gn_ws + 2u));
+            ck(cudaMemset(dyg_gr.p, 0x5A, gn_elems * sizeof(float)));
 
             cudaStream_t gs = nullptr;
             ck(cudaStreamCreateWithFlags(&gs, cudaStreamNonBlocking));
@@ -1407,6 +1409,8 @@ void test_grouped_slices_a8() {
             ck(cudaStreamSynchronize(gs));
             const auto g1 = dyg_gr.get(gn_elems), e1 = dyg_eg.get(gn_elems);
             CHK(std::memcmp(g1.data(), e1.data(), gn_elems * sizeof(float)) == 0);
+            ck(cudaMemset(dws_g.p, 0xFF, gn_ws + 2u));
+            ck(cudaMemset(dyg_gr.p, 0x5A, gn_elems * sizeof(float)));
             ck(cudaMemcpyAsync(dxg.p, x2.data(), x2.size() * sizeof(float), cudaMemcpyHostToDevice, gs));
             ck(cudaGraphLaunch(gx, gs));
             ck(cudaStreamSynchronize(gs));
@@ -1443,6 +1447,8 @@ void test_grouped_slices_a8() {
     }
     run_grouped_case(kFitqCodePlain8, 8, 256,  512,  true,  false, {1, 4, 6, 8}, true,  true);
     run_grouped_case(kFitqCodePlain8, 4, 128,  256,  false, true,  {1, 6},       true,  false);
+    // Uneven multi-iter K-loop (nb=5) grouped plain8 fused rot_out=false with n=5 graph replay & per-slice parity.
+    run_grouped_case(kFitqCodePlain8, 4, 256,  640,  false, true,  {1, 5},       false, true, 5);
     run_grouped_case(kFitqCodeFq6,    8, 256,  4096, true,  false, {1, 6},       false, true);
     run_grouped_case(kFitqCodeFq6,    4, 128,  512,  false, false, {1, 4},       true,  false);
     // fq5: non-zero negative centre shift + HIP KW=4 + splits=2 + rot_out=1 + 4-warp epilogue (6*8*8=384>=328)
@@ -1505,6 +1511,243 @@ void test_grouped_slices_a8() {
     std::fprintf(stderr, "fitq2-hip: grouped_slices_project_a8 (all 16 codes, KW=2/4, centre_shift, 4-warp, graph, contracts) OK\n");
 }
 
+void test_plain8_wmma8_edges() {
+    const WeightFormat * fmt = weight_format(GGML_FITQ2_PLAIN8);
+    CHK(fmt != nullptr);
+    uint32_t seed = 41000u;
+
+    // Cover nb={1, 3, 5} (3 idle K-warps, 1 idle K-warp, multi-iter uneven tail), rot_out={false, true},
+    // rot_in={false, true}, simultaneous +4B weight & act.q misalignment, poisoned workspace/output canaries,
+    // trailing act.amax (NaN) / act.q contamination detection across n=8..1, fused vs unfused bitwise parity,
+    // unfused multi-tile n=9, single-slice HIP graph replay, and an independent modulo-4 pairwise oracle.
+    static constexpr struct { int rows; int cols; bool rot_in; bool rot_out; } kCases[] = {
+        {128, 128, false, false},  // nb=1, fused, single active K-warp
+        {128, 384, true,  false},  // nb=3, fused, 3 active + 1 idle K-warp
+        {256, 640, true,  true},   // nb=5, rotated, multi-iter uneven tail
+    };
+
+    for (const auto & tc : kCases) {
+        const auto raw = make_v2_payload(kFitqCodePlain8, tc.rows, tc.cols, tc.rot_out, false, seed++, nullptr, tc.rot_in);
+        OwnedPool pool;
+        const Mat m = fmt->load(raw, tc.rows, tc.cols, pool.uploader(), nullptr);
+        const int nb = tc.cols >> 7;
+        const auto x8 = make_inputs(tc.cols, 8, seed++);
+        DevBuf<float> d_x8{x8.size()};
+        d_x8.put(x8);
+
+        std::vector<float> ref8(8u * size_t(tc.rows));
+        for (int t = 0; t < 8; ++t) {
+            fitq2_a8_block128_matvec(raw, x8.data() + size_t(t) * size_t(tc.cols),
+                                     ref8.data() + size_t(t) * size_t(tc.rows), tc.rows, tc.cols);
+        }
+
+        const size_t act_b = fmt->a8_act_bytes(tc.cols, 8);
+        DevBuf<char> d_act8{act_b};
+        A8Act act16 = fmt->a8_act_view(d_act8.p, tc.cols, 8);
+        fmt->act_a8(m, d_x8.p, 8, tc.cols, act16, nullptr);
+
+        const size_t y8_elems = 8u * size_t(tc.rows);
+        const size_t ws8_b = fmt->a8_workspace_bytes(m, 8, true);
+        DevBuf<char> d_ws{ws8_b};
+        if (ws8_b) ck(cudaMemset(d_ws.p, 0xA5, ws8_b));
+        DevBuf<float> d_y8{y8_elems};
+        fmt->project_a8(m, nullptr, d_y8.p, A8OutMode::F32, 8, nullptr, ws8_b ? d_ws.p : nullptr, &act16);
+        ck(cudaDeviceSynchronize());
+        const auto y8_aligned = d_y8.get(y8_elems);
+        CHK(max_abs_finite(y8_aligned, ref8) < 1e-2);
+
+        // Simultaneously misalign weight (+4B) AND act.q (+4B); run descending n = 8..1 with poisoned
+        // workspace (0xA5, tail checked) and output canary (0x5A, tail checked), plus poisoned trailing
+        // act.amax (NaN) and act.q (0x7F) for n < 8 to detect contamination of active outputs.
+        const size_t w_bytes = size_t(tc.rows) * size_t(tc.cols);
+        DevBuf<char> d_wpad{w_bytes + 4u};
+        ck(cudaMemcpy(d_wpad.p + 4, m.p, w_bytes, cudaMemcpyDeviceToDevice));
+        Mat m_unaligned = m;
+        m_unaligned.p = d_wpad.p + 4;
+        DevBuf<char> d_act_u{act_b + 4u};
+        A8Act act_unaligned = fmt->a8_act_view(d_act_u.p + 4, tc.cols, 8);
+        fmt->act_a8(m_unaligned, d_x8.p, 8, tc.cols, act_unaligned, nullptr);
+
+        DevBuf<char> d_y_n{y8_elems * sizeof(float)};
+        std::vector<uint8_t> got_bytes(y8_elems * sizeof(float));
+        std::vector<uint8_t> ws_bytes(ws8_b);
+        for (int n = 8; n >= 1; --n) {
+            if (n < 8) {
+                ck(cudaMemset(act_unaligned.amax + size_t(n) * size_t(nb), 0xFF, size_t(nb) * sizeof(float)));
+                ck(cudaMemset(act_unaligned.q + size_t(n) * size_t(tc.cols), 0x7F, size_t(tc.cols)));
+            }
+            if (ws8_b) ck(cudaMemset(d_ws.p, 0xA5, ws8_b));
+            ck(cudaMemset(d_y_n.p, 0x5A, got_bytes.size()));
+            const size_t wsn_b = fmt->a8_workspace_bytes(m_unaligned, n, true);
+            fmt->project_a8(m_unaligned, nullptr, d_y_n.p, A8OutMode::F32, n, nullptr,
+                            wsn_b ? d_ws.p : nullptr, &act_unaligned);
+            ck(cudaDeviceSynchronize());
+            ck(cudaMemcpy(got_bytes.data(), d_y_n.p, got_bytes.size(), cudaMemcpyDeviceToHost));
+            const size_t active_b = size_t(n) * size_t(tc.rows) * sizeof(float);
+            CHK(std::memcmp(got_bytes.data(), y8_aligned.data(), active_b) == 0);
+            for (size_t i = active_b; i < got_bytes.size(); ++i) CHK(got_bytes[i] == 0x5Au);
+            if (ws8_b > wsn_b) {
+                ck(cudaMemcpy(ws_bytes.data(), d_ws.p, ws8_b, cudaMemcpyDeviceToHost));
+                for (size_t i = wsn_b; i < ws8_b; ++i) CHK(ws_bytes[i] == 0xA5u);
+            }
+        }
+
+        // Direct bitwise fused vs explicit unfused (v2_mma_plain8(..., accum, nullptr) + v2_epilogue).
+        if (!tc.rot_out && tc.cols == 384) {
+            DevBuf<float> d_acc{y8_elems}, d_yu{y8_elems};
+            ck(cudaMemset(d_acc.p, 0xFF, y8_elems * sizeof(float)));
+            ck(cudaMemset(d_yu.p, 0x5A, y8_elems * sizeof(float)));
+            v2_mma_plain8(m, act16, 8, 8, 1, d_acc.p, nullptr, A8OutMode::F32, nullptr);
+            v2_epilogue(m, d_acc.p, d_yu.p, A8OutMode::F32, 8, 1, nullptr);
+            ck(cudaDeviceSynchronize());
+            const auto yu = d_yu.get(y8_elems);
+            CHK(std::memcmp(yu.data(), y8_aligned.data(), y8_elems * sizeof(float)) == 0);
+        }
+
+        // Explicit unfused multi-tile (tokens=9, blockIdx.y>0, accum!=nullptr) bitwise vs per-token n=1.
+        if (tc.rot_out && tc.cols == 640) {
+            const int n9 = 9;
+            const auto x9 = make_inputs(tc.cols, n9, seed++);
+            DevBuf<float> d_x9{x9.size()}, d_acc9{size_t(n9) * size_t(tc.rows)}, d_y9{size_t(n9) * size_t(tc.rows)};
+            d_x9.put(x9);
+            DevBuf<char> d_act9{fmt->a8_act_bytes(tc.cols, n9)};
+            A8Act act9 = fmt->a8_act_view(d_act9.p, tc.cols, n9);
+            fmt->act_a8(m, d_x9.p, n9, tc.cols, act9, nullptr);
+            ck(cudaMemset(d_acc9.p, 0xFF, size_t(n9) * size_t(tc.rows) * sizeof(float)));
+            v2_mma_plain8(m, act9, n9, 8, 1, d_acc9.p, nullptr, A8OutMode::F32, nullptr);
+            v2_epilogue(m, d_acc9.p, d_y9.p, A8OutMode::F32, n9, 1, nullptr);
+            ck(cudaDeviceSynchronize());
+            const auto y9 = d_y9.get(size_t(n9) * size_t(tc.rows));
+            const size_t ws1_b = fmt->a8_workspace_bytes(m, 1, false);
+            DevBuf<char> d_ws1{ws1_b};
+            DevBuf<float> d_y1{size_t(tc.rows)};
+            for (int t = 0; t < n9; ++t) {
+                if (ws1_b) ck(cudaMemset(d_ws1.p, 0xA5, ws1_b));
+                fmt->project_a8(m, d_x9.p + size_t(t) * size_t(tc.cols), d_y1.p, A8OutMode::F32, 1, nullptr,
+                                ws1_b ? d_ws1.p : nullptr, nullptr);
+                ck(cudaDeviceSynchronize());
+                const auto y1 = d_y1.get(size_t(tc.rows));
+                CHK(std::memcmp(y9.data() + size_t(t) * size_t(tc.rows), y1.data(),
+                                size_t(tc.rows) * sizeof(float)) == 0);
+            }
+        }
+
+        // Single-slice HIP graph capture & 2-input replay for fused (rot_out=false) and unfused (rot_out=true).
+        if (tc.cols == 384 || tc.cols == 640) {
+            const int gn = 6;
+            const size_t gn_elems = size_t(gn) * size_t(tc.rows);
+            const size_t gn_ws = fmt->a8_workspace_bytes(m, gn, false);
+            DevBuf<char> d_gws{gn_ws};
+            const auto x2 = make_inputs(tc.cols, gn, seed++);
+            DevBuf<float> d_xg{size_t(gn) * size_t(tc.cols)}, d_yg{gn_elems}, d_ye{gn_elems};
+            ck(cudaMemcpy(d_xg.p, x8.data(), size_t(gn) * size_t(tc.cols) * sizeof(float), cudaMemcpyHostToDevice));
+            if (gn_ws) ck(cudaMemset(d_gws.p, 0xA5, gn_ws));
+            fmt->project_a8(m, d_xg.p, d_ye.p, A8OutMode::F32, gn, nullptr, gn_ws ? d_gws.p : nullptr, nullptr);
+            ck(cudaDeviceSynchronize());
+            if (gn_ws) ck(cudaMemset(d_gws.p, 0xFF, gn_ws));
+            ck(cudaMemset(d_yg.p, 0x5A, gn_elems * sizeof(float)));
+
+            cudaStream_t gs = nullptr;
+            ck(cudaStreamCreateWithFlags(&gs, cudaStreamNonBlocking));
+            cudaGraph_t gr = nullptr;
+            cudaGraphExec_t gx = nullptr;
+            ck(cudaStreamBeginCapture(gs, cudaStreamCaptureModeThreadLocal));
+            fmt->project_a8(m, d_xg.p, d_yg.p, A8OutMode::F32, gn, gs, gn_ws ? d_gws.p : nullptr, nullptr);
+            ck(cudaStreamEndCapture(gs, &gr));
+            ck(cudaGraphInstantiate(&gx, gr, 0));
+            ck(cudaGraphLaunch(gx, gs));
+            ck(cudaStreamSynchronize(gs));
+            const auto yg1 = d_yg.get(gn_elems), ye1 = d_ye.get(gn_elems);
+            CHK(std::memcmp(yg1.data(), ye1.data(), gn_elems * sizeof(float)) == 0);
+            CHK(std::memcmp(yg1.data(), y8_aligned.data(), gn_elems * sizeof(float)) == 0);
+
+            if (gn_ws) ck(cudaMemset(d_gws.p, 0xFF, gn_ws));
+            ck(cudaMemset(d_yg.p, 0x5A, gn_elems * sizeof(float)));
+            ck(cudaMemcpyAsync(d_xg.p, x2.data(), x2.size() * sizeof(float), cudaMemcpyHostToDevice, gs));
+            ck(cudaGraphLaunch(gx, gs));
+            ck(cudaStreamSynchronize(gs));
+            const auto yg2 = d_yg.get(gn_elems);
+            if (gn_ws) ck(cudaMemset(d_gws.p, 0xA5, gn_ws));
+            fmt->project_a8(m, d_xg.p, d_ye.p, A8OutMode::F32, gn, gs, gn_ws ? d_gws.p : nullptr, nullptr);
+            ck(cudaStreamSynchronize(gs));
+            const auto ye2 = d_ye.get(gn_elems);
+            CHK(std::memcmp(yg2.data(), ye2.data(), gn_elems * sizeof(float)) == 0);
+
+            ck(cudaGraphExecDestroy(gx));
+            ck(cudaGraphDestroy(gr));
+            ck(cudaStreamDestroy(gs));
+        }
+    }
+
+    // Independent 5-block reduction-order oracle: exact block contributions [2^25, 1, -2^25, 1, 1] (unit scale).
+    // Sequential CPU sum yields 2.0f; modulo-4 left-fold or modulo-8 yields 1.0f; modulo-4 pairwise
+    // ((s0+s1)+(s2+s3)) uniquely yields exact +0.0f on both fused and explicit unfused paths.
+    {
+        const int rows = 128, cols = 640;
+        FitqMat hdr{};
+        hdr.code = kFitqCodePlain8;
+        hdr.rows = uint32_t(rows);
+        hdr.cols = uint32_t(cols);
+        hdr.rot_in_log2 = 0;
+        hdr.rot_out_log2 = 0;
+        hdr.flags = kFitqV2Plain8Flags;
+        hdr.sign_bytes = 0u;
+        hdr.row_scale_bytes = uint32_t(rows) * 4u;
+        hdr.out_sign_bytes = 0u;
+        hdr.unit = 1.0f;
+        hdr.centre = fitq_code_centre(kFitqCodePlain8);
+        hdr.stream_bytes = uint32_t(size_t(rows) * size_t(cols));
+        const size_t stream_off = fitq_stream_offset(hdr, false);
+        std::vector<char> raw(stream_off + hdr.stream_bytes, 0);
+        std::memcpy(raw.data(), &hdr, sizeof hdr);
+        const float one = 1.0f;
+        for (int r = 0; r < rows; ++r) std::memcpy(raw.data() + sizeof hdr + size_t(r) * 4u, &one, 4u);
+        std::memset(raw.data() + stream_off, 0x80, hdr.stream_bytes);  // weight 0 after XOR 0x80
+        for (int r = 0; r < rows; ++r) {
+            for (int b = 0; b < 5; ++b) {
+                raw[stream_off + size_t(r) * size_t(cols) + size_t(b * 128 + 1)] = char(uint8_t(0x81u));  // +1
+            }
+        }
+        OwnedPool pool;
+        const Mat m = fmt->load(raw, rows, cols, pool.uploader(), nullptr);
+        std::vector<float> x1(size_t(cols), 0.0f);
+        static constexpr float kVal[5] = {33554432.0f, 1.0f, -33554432.0f, 1.0f, 1.0f};
+        for (int b = 0; b < 5; ++b) {
+            const float mag = std::fabs(kVal[b]);
+            x1[size_t(b * 128 + 0)] = 127.0f * mag;  // exact in BF16 -> step = mag
+            x1[size_t(b * 128 + 1)] = kVal[b];       // q[1] = +-1 -> dot * step = kVal[b]
+        }
+        std::vector<float> ref_cpu(size_t(rows), 0.0f);
+        fitq2_a8_block128_matvec(raw, x1.data(), ref_cpu.data(), rows, cols);
+        for (float v : ref_cpu) CHK(v == 2.0f);
+
+        std::vector<float> x8(8u * size_t(cols));
+        for (int t = 0; t < 8; ++t) std::memcpy(x8.data() + size_t(t) * size_t(cols), x1.data(), size_t(cols) * sizeof(float));
+        DevBuf<float> d_x8{x8.size()};
+        d_x8.put(x8);
+        DevBuf<char> d_act{fmt->a8_act_bytes(cols, 8)};
+        A8Act act = fmt->a8_act_view(d_act.p, cols, 8);
+        fmt->act_a8(m, d_x8.p, 8, cols, act, nullptr);
+        const uint32_t pos_zero = 0u;
+        for (int n : {1, 5, 8}) {
+            const size_t ne = size_t(n) * size_t(rows);
+            DevBuf<float> d_yf{ne}, d_acc{ne}, d_yu{ne};
+            ck(cudaMemset(d_yf.p, 0x5A, ne * sizeof(float)));
+            ck(cudaMemset(d_acc.p, 0xFF, ne * sizeof(float)));
+            ck(cudaMemset(d_yu.p, 0x5A, ne * sizeof(float)));
+            v2_mma_plain8(m, act, n, 8, 1, nullptr, d_yf.p, A8OutMode::F32, nullptr);
+            v2_mma_plain8(m, act, n, 8, 1, d_acc.p, nullptr, A8OutMode::F32, nullptr);
+            v2_epilogue(m, d_acc.p, d_yu.p, A8OutMode::F32, n, 1, nullptr);
+            ck(cudaDeviceSynchronize());
+            for (const auto & got : {d_yf.get(ne), d_yu.get(ne)}) {
+                for (float v : got) CHK(std::memcmp(&v, &pos_zero, sizeof(uint32_t)) == 0);
+            }
+        }
+    }
+
+    std::fprintf(stderr, "fitq2-hip: plain8 wmma8 edges (nb=1/3/5, +4B w+act, poisoned ws/tail/amax, fused/unfused, n=9, graph, mod-4 oracle) OK\n");
+}
+
 }  // namespace
 
 int main() {
@@ -1515,6 +1758,7 @@ int main() {
     test_async_alloc_interleave_and_capture();
     test_dense_all_16_codes();
     test_grouped_slices_a8();
+    test_plain8_wmma8_edges();
     test_routed_experts_mixed_codes();
     test_splits_and_half_interfaces();
     test_fitq2_nemochonk_e2e();
