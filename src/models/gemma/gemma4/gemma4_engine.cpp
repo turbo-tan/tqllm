@@ -147,6 +147,9 @@ struct Gemma4Engine final : OneTokenEngine, MongrelKvInjector {
     uint32_t swa_skip_hi_ = 0;
     std::vector<uint8_t> swa_skip_layer_;
     bool graphs_disabled_by_mk_ = false;
+#if TQLLM_ENABLE_MONGRELKV
+    StripedCopy mk_upload_;
+#endif
 
     // Workspace buffers
     uint32_t max_qd_ = 0;
@@ -233,6 +236,9 @@ struct Gemma4Engine final : OneTokenEngine, MongrelKvInjector {
         inputs_.reset();
         host_emb_stage_.reset();
         host_ple_stage_.reset();
+#if TQLLM_ENABLE_MONGRELKV
+        mk_upload_.reset();
+#endif
         if (blas_) {
             cublasDestroy(blas_);
             blas_ = nullptr;
@@ -1035,8 +1041,9 @@ struct Gemma4Engine final : OneTokenEngine, MongrelKvInjector {
             contract.layers.push_back(std::move(tc));
         }
         MkkvHydrationPlan plan;
-        const auto err = plan_mkkv_hydration(page, contract, plan);
+        const auto err = plan_mkkv_hydration(page, contract, plan, MongrelKvStageMode::Bf16Direct);
         if (!err.ok()) return err.code + ": " + err.message;
+        size_t total_upload_bytes = 0u;
         for (const auto & sl : plan.layers) {
             if (sl.layer_id >= kv_cap_.size() || kv_cap_[sl.layer_id] == 0) {
                 return "mongrel_kv_invalid: target layer has no allocated KV slab";
@@ -1046,17 +1053,27 @@ struct Gemma4Engine final : OneTokenEngine, MongrelKvInjector {
                        " end_pos (" + std::to_string(plan.new_position) +
                        ") exceeds allocated KV ring capacity (" + std::to_string(kv_cap_[sl.layer_id]) + ")";
             }
+            total_upload_bytes += sl.k_bf16_bytes() + sl.v_bf16_bytes();
         }
 
-        // Phase 2: atomic device upload into allocated KV slabs.
+        // Phase 2: atomic device upload into allocated KV slabs (pinned StripedCopy ring for large pages).
+        if (!mk_upload_ && total_upload_bytes >= (4u << 20)) {
+            (void) mk_upload_.try_init(8u << 20);
+        }
         for (const auto & sl : plan.layers) {
             const size_t row_elems = static_cast<size_t>(sl.n_kv_heads) * static_cast<size_t>(sl.head_dim);
             const size_t offset_elems = static_cast<size_t>(plan.pos_offset) * row_elems;
-            const size_t copy_bytes = sl.k_bf16.size() * sizeof(uint16_t);
-            ck(cudaMemcpyAsync(kc_[sl.layer_id].as<uint16_t>() + offset_elems,
-                               sl.k_bf16.data(), copy_bytes, cudaMemcpyHostToDevice, stream_));
-            ck(cudaMemcpyAsync(vc_[sl.layer_id].as<uint16_t>() + offset_elems,
-                               sl.v_bf16.data(), copy_bytes, cudaMemcpyHostToDevice, stream_));
+            const size_t k_bytes = sl.k_bf16_bytes();
+            const size_t v_bytes = sl.v_bf16_bytes();
+            uint16_t * k_dst = kc_[sl.layer_id].as<uint16_t>() + offset_elems;
+            uint16_t * v_dst = vc_[sl.layer_id].as<uint16_t>() + offset_elems;
+            if (mk_upload_) {
+                mk_upload_.upload(k_dst, sl.k_bf16_raw(), k_bytes, stream_, "gemma4 mongrelkv K upload");
+                mk_upload_.upload(v_dst, sl.v_bf16_raw(), v_bytes, stream_, "gemma4 mongrelkv V upload");
+            } else {
+                ck(cudaMemcpyAsync(k_dst, sl.k_bf16_raw(), k_bytes, cudaMemcpyHostToDevice, stream_));
+                ck(cudaMemcpyAsync(v_dst, sl.v_bf16_raw(), v_bytes, cudaMemcpyHostToDevice, stream_));
+            }
         }
         ck(cudaStreamSynchronize(stream_));
 

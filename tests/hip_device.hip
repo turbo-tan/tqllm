@@ -252,7 +252,26 @@ void test_device_caps() {
 
 void test_kv_memory_and_store(hipStream_t stream) {
     auto mem = tqllm::make_kv_memory(stream);
-    check(mem != nullptr && mem->granule() == 0, "make_kv_memory returns HipKvMemory with granule() == 0");
+    int dev = 0, vmm_attr = 0;
+    const bool got_attr = hipGetDevice(&dev) == hipSuccess &&
+                          hipDeviceGetAttribute(&vmm_attr, hipDeviceAttributeVirtualMemoryManagementSupported, dev) ==
+                              hipSuccess;
+    check(mem != nullptr && got_attr, "make_kv_memory returns HipKvMemory and VMM attribute query succeeds");
+    if (!mem) return;
+    if (vmm_attr) {
+        hipMemAllocationProp prop{};
+        prop.type = hipMemAllocationTypePinned;
+        prop.location.type = hipMemLocationTypeDevice;
+        prop.location.id = dev;
+        size_t hw_min = 0;
+        const bool got_min =
+            hipMemGetAllocationGranularity(&hw_min, &prop, hipMemAllocationGranularityMinimum) == hipSuccess && hw_min > 0;
+        const size_t g = mem->granule();
+        check(got_min && g >= (size_t(2) << 20) && (g % hw_min) == 0,
+              "HipKvMemory granule() >= 2 MiB and multiple of hardware minimum");
+    } else {
+        check(mem->granule() == 0, "HipKvMemory granule() == 0 when VMM attribute is unsupported");
+    }
 
     const size_t before = tqllm_cuda::dev_bytes();
     const tqllm::KvGeometry geo{/*layers=*/2, /*key_row=*/256, /*value_row=*/256, /*page=*/16, /*device_rows=*/-1};

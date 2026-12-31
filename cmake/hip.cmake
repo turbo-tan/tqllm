@@ -231,6 +231,7 @@ set(TQLLM_HIP_SOURCES
   ${TQ_HIP_SRC}/kv_memory_hip.cpp
   ${TQ_HIP_SRC}/fp_hip.hip
   ${TQ_HIP_SRC}/q8_hip.hip
+  ${TQ_HIP_SRC}/q8_experts_hip.hip
   ${TQ_HIP_SRC}/mxfp8_hip.hip
   ${TQ_HIP_SRC}/nvfp4_hip.hip
   ${TQ_HIP_SRC}/nvfp4_experts_hip.hip
@@ -326,6 +327,13 @@ if(BUILD_TESTING)
   target_link_libraries(test-hip-device PRIVATE tqllm)
   add_test(NAME hip-device COMMAND test-hip-device)
 
+  add_executable(test-kv-vmm-hip tests/kv_vmm_hip.hip)
+  target_include_directories(test-kv-vmm-hip BEFORE PRIVATE ${TQ_HIP_SHIM})
+  target_include_directories(test-kv-vmm-hip PRIVATE ${TQ_HIP_SRC})
+  target_link_libraries(test-kv-vmm-hip PRIVATE tqllm)
+  add_test(NAME kv-vmm-hip COMMAND test-kv-vmm-hip)
+  set_tests_properties(kv-vmm-hip PROPERTIES RUN_SERIAL TRUE)
+
   add_executable(test-nemochonk-hip tests/nemochonk_hip.cpp)
   target_include_directories(test-nemochonk-hip BEFORE PRIVATE ${TQ_HIP_SHIM})
   target_include_directories(test-nemochonk-hip PRIVATE ${TQ_HIP_SRC})
@@ -395,7 +403,7 @@ if(BUILD_TESTING)
   add_test(NAME scheduler-vision-release COMMAND test-scheduler-vision release)
 
   list(APPEND TQLLM_BACKEND_GPU_TESTS
-    kv_mem_count graph_runner tp-comm-host tp-comm-inproc hip-device nemochonk-hip q8-hip mxfp8-hip nvfp4-hip
+    kv_mem_count graph_runner tp-comm-host tp-comm-inproc hip-device kv-vmm-hip nemochonk-hip q8-hip mxfp8-hip nvfp4-hip
     kquant-hip fitq2-hip ds41-hip
     scheduler-vision-encode-failure scheduler-vision-embeddings-failure direct-vision-encode-failure
     direct-stream-vision-encode-failure direct-vision-attachment-failure direct-stream-vision-attachment-failure

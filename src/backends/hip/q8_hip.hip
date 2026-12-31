@@ -4,6 +4,7 @@
 // v_dot2_f32_f16 / v_dot2acc_f32_f16 with FP32 accumulation, and RDNA4 512-multiple grid.x cliff padding. Each column
 // keeps its own accumulator, lane walk, and reduction tree so output bits are independent of batch width.
 #include "hip_device.cuh"
+#include "q8_hip.cuh"
 #include "mxfp8_hip.cuh"
 #include "nvfp4_hip.cuh"
 #include "device_caps.hpp"
@@ -31,14 +32,8 @@ using tqllm_hip::dot16_h2_scalar;
 using tqllm_hip::dot16_h2_vec;
 using tqllm_hip::f16x2;
 using tqllm_hip::pad_grid_x;
+using tqllm_hip::q8::unpack_i8_16_to_f16x2;
 using tqllm_hip::to_f;
-
-__device__ __forceinline__ void unpack_i8_16_to_f16x2(const int8_t (&qb)[16], f16x2 (&wh)[8]) {
-#pragma unroll
-    for (int j = 0; j < 8; ++j) {
-        wh[j] = f16x2{static_cast<_Float16>(qb[2 * j]), static_cast<_Float16>(qb[2 * j + 1])};
-    }
-}
 
 // Max FP16 scale d = 515.5 ensures 127 * d = 65468.5 < 65520 so every dequantized FP16 weight is finite
 // (F16 65504 would otherwise round scale to 516 -> 127 * 516 = 65532 -> +Inf; huge BF16 / +/-Inf -> +Inf * 0 = NaN).
@@ -120,11 +115,8 @@ __global__ void __launch_bounds__(128) q8e_matvec_k(
     if (vec16) {
         const uint4 * wr4 = reinterpret_cast<const uint4 *>(wr);
         for (int hb = lane; hb < n_half; hb += 32) {
-            const uint4 wv = wr4[hb];
-            int8_t qb[16];
-            std::memcpy(qb, &wv, sizeof(qb));
             f16x2 wh[8];
-            unpack_i8_16_to_f16x2(qb, wh);
+            unpack_i8_16_to_f16x2(wr4[hb], wh);
             const float s = __half2float(sr[hb >> 1]);
             const size_t col = size_t(hb) << 4;
 #pragma unroll
@@ -179,11 +171,8 @@ __global__ void __launch_bounds__(128) q8e_matvec_splitk4_k(
     const __half * sr = sc + size_t(row) * size_t(k >> 5);
     float acc[N] = {};
     for (int hb = warp * 32 + lane; hb < n_half; hb += 128) {
-        const uint4 wv = wr4[hb];
-        int8_t qb[16];
-        std::memcpy(qb, &wv, sizeof(qb));
         f16x2 wh[8];
-        unpack_i8_16_to_f16x2(qb, wh);
+        unpack_i8_16_to_f16x2(wr4[hb], wh);
         const float s = __half2float(sr[hb >> 1]);
         const size_t col = size_t(hb) << 4;
 #pragma unroll
@@ -283,27 +272,61 @@ namespace tqllm::formats {
 namespace {
 
 // Compact Q8E (engine id 1020): int8 per weight + 1 FP16 scale per 32 weights (34 B/32).
-// Handles every cols % 32 == 0 dense matrix natively on wave32 HIP without I8H scale duplication.
+// Handles dense matrices and routed MoE experts natively on wave32 HIP without I8H scale duplication.
 struct Q8eHip final : ContiguousRowsWeightFormat {
     const char * name() const override { return "Q8E"; }
+    void check_expert_support() const override { tqllm::require_bf16("Q8E weights"); }
     int max_exact_cols() const override { return 16; }
     int max_batch_cols() const override { return 16; }
     bool has_matvec_ld() const override { return true; }
-    size_t row_bytes(int cols) const override { return cols > 0 ? size_t(cols) : 0u; }
-    size_t aux_row_bytes(int cols) const override { return cols > 0 ? (size_t(cols) / 32u * sizeof(__half)) : 0u; }
+    bool has_load_into() const override { return true; }
+    bool has_row_split_load_into() const override { return true; }
+    bool has_expert_matvec() const override { return true; }
+    bool has_expert_matvec2() const override { return true; }
+    bool can_expert_matvec2(const Mat & a, const Mat & b, int rows) const override {
+        return WeightFormat::can_expert_matvec2(a, b, rows) && rows > 0 && a.rows == b.rows && a.rows >= rows;
+    }
+    bool has_expert_matvec2_swiglu() const override { return true; }
+    bool has_expert_dedup() const override { return true; }
+    bool has_expert_matvec_dedup2_swiglu() const override { return true; }
+    bool has_expert_gemm() const override { return true; }
+    size_t row_bytes(int cols) const override {
+        return (cols > 0 && (cols % 32) == 0) ? size_t(cols) : 0u;
+    }
+    size_t aux_row_bytes(int cols) const override {
+        return (cols > 0 && (cols % 32) == 0) ? (size_t(cols) / 32u * sizeof(__half)) : 0u;
+    }
     Basis basis() const override { return Basis::Plain; }
+    static void copy_q8_block(const char * blk, void * dst_q, void * dst_sc) noexcept {
+        std::memcpy(dst_sc, blk, 2u);
+        std::memcpy(dst_q, blk + 2u, 32u);
+    }
+    bool load_into(const char * raw, size_t raw_bytes, int rows, int cols,
+                   void * dst_p, size_t dst_bytes, void * dst_aux, size_t aux_bytes,
+                   Mat & out) const override {
+        if (!raw || !dst_p || !dst_aux || rows <= 0 || cols <= 0 || (cols % 32) != 0) return false;
+        const uint64_t nb = (uint64_t(rows) * uint64_t(cols)) / 32u;
+        if (nb > std::numeric_limits<size_t>::max() / 34u) return false;
+        if (raw_bytes != size_t(nb) * 34u || dst_bytes != size_t(nb) * 32u || aux_bytes != size_t(nb) * 2u)
+            return false;
+        auto * q = static_cast<char *>(dst_p);
+        auto * sc = static_cast<char *>(dst_aux);
+        for (uint64_t b = 0; b < nb; ++b) {
+            copy_q8_block(raw + size_t(b) * 34u, q + size_t(b) * 32u, sc + size_t(b) * 2u);
+        }
+        out = {dst_p, kIdQ8e, rows, cols, dst_aux, this};
+        return true;
+    }
     Mat load(const std::vector<char> & raw, int rows, int cols, const Upload & up, cudaStream_t) const override {
         if (rows <= 0 || cols <= 0 || (cols % 32) != 0)
             throw std::invalid_argument("Q8E: invalid matrix shape");
         const uint64_t nb = (uint64_t(rows) * uint64_t(cols)) / 32u;
-        if (nb == 0u || nb > std::numeric_limits<size_t>::max() / 34u || raw.size() != size_t(nb) * 34u)
+        if (nb > std::numeric_limits<size_t>::max() / 34u || raw.size() != size_t(nb) * 34u)
             throw std::invalid_argument("Q8E: invalid matrix byte count");
         std::vector<int8_t> q(static_cast<size_t>(nb) * 32u);
         std::vector<__half> sc(static_cast<size_t>(nb));
         tqllm::parallel_blocks(int64_t(nb), [&](int64_t b) {
-            const char * blk = raw.data() + size_t(b) * 34u;
-            std::memcpy(&sc[size_t(b)], blk, 2u);
-            std::memcpy(q.data() + size_t(b) * 32u, blk + 2u, 32u);
+            copy_q8_block(raw.data() + size_t(b) * 34u, q.data() + size_t(b) * 32u, &sc[size_t(b)]);
         });
         const void * p = up(q.data(), q.size());
         const void * a = up(sc.data(), sc.size() * sizeof(__half));
@@ -325,6 +348,96 @@ struct Q8eHip final : ContiguousRowsWeightFormat {
     void dequant_h(const Mat & m, __half * out, cudaStream_t s) const override {
         launch_q8e_dequant(static_cast<const int8_t *>(m.p), static_cast<const __half *>(m.aux),
                            out, m.rows, m.cols, s);
+    }
+    static void check_expert_bank(const char * op, const Mat & m, int rows, int experts, int capacity) {
+        if (experts < 0 || capacity < 0)
+            throw std::invalid_argument(std::string("Q8E: ") + op + " negative experts or capacity");
+        if (experts > 0 && capacity > 0 && (rows <= 0 || int64_t(experts) * int64_t(rows) > int64_t(m.rows)))
+            throw std::invalid_argument(std::string("Q8E: ") + op + " rows exceed matrix bank");
+    }
+    static int check_matvec_bank(const char * op, const Mat & m, int rows) {
+        if (rows <= 0 || m.rows < rows)
+            throw std::invalid_argument(std::string("Q8E: ") + op + " rows exceed matrix bank");
+        return m.rows / rows;
+    }
+    int check_paired_banks(const char * op, const Mat & a, const Mat & b, int rows) const {
+        if (a.fmt != this || b.fmt != this)
+            throw std::invalid_argument(std::string("Q8E: ") + op + " requires Q8E paired matrices");
+        if (a.cols != b.cols)
+            throw std::runtime_error(std::string("Q8E: ") + op + " paired experts need equal columns");
+        if (a.rows != b.rows || rows <= 0 || a.rows < rows)
+            throw std::invalid_argument(std::string("Q8E: ") + op + " paired bank rows mismatch or undersized");
+        return a.rows / rows;
+    }
+    bool expert_gemm(const Mat & m, const __half * x, __nv_bfloat16 * y, int rows,
+                     const int * counts, const int * groups, int capacity, int experts,
+                     int topk, bool per_slot_input, cudaStream_t s) const override {
+        check_expert_bank("expert_gemm", m, rows, experts, capacity);
+        tqllm_hip::q8::expert_gemm(m.p, m.aux, x, y, rows, m.cols, counts, groups, capacity, experts, topk,
+                                   per_slot_input, s);
+        return true;
+    }
+    bool expert_gemm_with_host_counts(const Mat & m, const __half * x, __nv_bfloat16 * y, int rows,
+                                      const int * counts, const int * host_counts, const int * groups,
+                                      int capacity, int experts, int topk, bool per_slot_input,
+                                      cudaStream_t s) const override {
+        check_expert_bank("expert_gemm_with_host_counts", m, rows, experts, capacity);
+        tqllm_hip::q8::expert_gemm_with_host_counts(m.p, m.aux, x, y, rows, m.cols, counts, host_counts, groups,
+                                                    capacity, experts, topk, per_slot_input, s);
+        return true;
+    }
+    bool expert_gemm_clamped_relu_sqr_h(const Mat & m, const __half * x, __half * y, int rows, float clamp_scale,
+                                        const int * counts, const int * host_counts, const int * groups,
+                                        int capacity, int experts, int topk, bool per_slot_input,
+                                        cudaStream_t s) const override {
+        check_expert_bank("expert_gemm_clamped_relu_sqr_h", m, rows, experts, capacity);
+        tqllm_hip::q8::expert_gemm_clamped_relu_sqr_h(m.p, m.aux, x, y, rows, m.cols, clamp_scale, counts,
+                                                      host_counts, groups, capacity, experts, topk,
+                                                      per_slot_input, s);
+        return true;
+    }
+    bool expert_gemm_gateup(const Mat & g, const Mat & u, const __half * x, __half * y, int rows,
+                            const int * counts, const int * groups, int capacity, int experts,
+                            int topk, cudaStream_t s) const override {
+        if (g.fmt != this || u.fmt != this || g.cols != u.cols || g.rows != u.rows) return false;
+        check_expert_bank("expert_gemm_gateup", g, rows, experts, capacity);
+        tqllm_hip::q8::expert_gemm_gateup(g.p, g.aux, u.p, u.aux, x, y, rows, g.cols, counts, groups,
+                                          capacity, experts, topk, s);
+        return true;
+    }
+    void expert_matvec(const Mat & m, const __half * x, __nv_bfloat16 * y, int rows,
+                       const int * ids, int n, int topk, bool per_expert_input, cudaStream_t s) const override {
+        const int max_experts = check_matvec_bank("expert_matvec", m, rows);
+        tqllm_hip::q8::expert_matvec(m.p, m.aux, x, y, rows, m.cols, max_experts, ids, n, topk,
+                                     per_expert_input, s);
+    }
+    void expert_matvec2(const Mat & a, const Mat & b, const __half * x, __nv_bfloat16 * ya, __nv_bfloat16 * yb,
+                        int rows, const int * ids, int n, int topk, cudaStream_t s) const override {
+        const int max_experts = check_paired_banks("expert_matvec2", a, b, rows);
+        tqllm_hip::q8::expert_matvec2(a.p, a.aux, b.p, b.aux, x, ya, yb, rows, a.cols, max_experts, ids, n, topk, s);
+    }
+    void expert_matvec2_swiglu(const Mat & g, const Mat & u, const __half * x, __half * ax,
+                               int rows, const int * ids, int n, int topk, cudaStream_t s) const override {
+        const int max_experts = check_paired_banks("expert_matvec2_swiglu", g, u, rows);
+        tqllm_hip::q8::expert_matvec2_swiglu(g.p, g.aux, u.p, u.aux, x, ax, rows, g.cols, max_experts,
+                                             ids, n, topk, s);
+    }
+    void expert_matvec_dedup(const Mat & m, const __half * x, __nv_bfloat16 * y, int rows,
+                             const int * dmap, int groups, cudaStream_t s) const override {
+        const int max_experts = check_matvec_bank("expert_matvec_dedup", m, rows);
+        tqllm_hip::q8::expert_matvec_dedup(m.p, m.aux, x, y, rows, m.cols, max_experts, dmap, groups, s);
+    }
+    void expert_matvec_dedup2(const Mat & a, const Mat & b, const __half * x, __nv_bfloat16 * ya, __nv_bfloat16 * yb,
+                              int rows, const int * dmap, int groups, cudaStream_t s) const override {
+        const int max_experts = check_paired_banks("expert_matvec_dedup2", a, b, rows);
+        tqllm_hip::q8::expert_matvec_dedup2(a.p, a.aux, b.p, b.aux, x, ya, yb, rows, a.cols, max_experts,
+                                            dmap, groups, s);
+    }
+    void expert_matvec_dedup2_swiglu(const Mat & g, const Mat & u, const __half * x, __half * ax,
+                                     int rows, const int * dmap, int groups, cudaStream_t s) const override {
+        const int max_experts = check_paired_banks("expert_matvec_dedup2_swiglu", g, u, rows);
+        tqllm_hip::q8::expert_matvec_dedup2_swiglu(g.p, g.aux, u.p, u.aux, x, ax, rows, g.cols, max_experts,
+                                                   dmap, groups, s);
     }
 };
 
