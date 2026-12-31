@@ -451,12 +451,33 @@ void test_chunks() {
     };
     const std::vector<std::tuple<int, int, int>> off_cases = {{6, 1, 1}, {6, 1, 0}, {6, 0, 1}, {9, 1, 0}, {9, 0, 1}};
     check_mv("mv_f32",         29,   300,  0, {2, 3, 4, 5, 6, 7, 8, 9, 20},     off_cases);
-    check_mv("mv_f32",         29,   301,  0, {2, 6, 9},                        {});
+    // Crosses spread_scalar (<=64 rows, <=1 MiB, <=64 tok -> NT=1) vs grouped scalar NT=8 (>64 tok / >64 rows / >1 MiB).
+    check_mv("mv_f32",         37,   777,  0, {2, 6, 8, 64, 70},                {});
+    check_mv("mv_f32",         72,   300,  0, {6, 8},                           {{6, 1, 0}, {8, 0, 1}, {9, 0, 1}});
+    check_mv("mv_f32",         72,   301,  0, {2, 6, 8, 13},                    {});
+    check_mv("mv_f32",         64,  4097,  0, {2, 6, 8, 9},                     {});
     check_mv("mv_f32",          1,     3,  0, {2, 6, 9},                        {});
     check_mv("mv_f32",          1,     4,  0, {2, 6, 9},                        {{6, 1, 0}});
     check_mv("mv_f32 split-K", 24, 16384, 32, {2, 3, 4, 5, 6, 7, 8, 9, 20, 70}, off_cases);
-    check_mv("mv_f32 split-K", 24, 16385, 32, {2, 6, 9},                        {});
+    check_mv("mv_f32 split-K", 24, 16385, 32, {2, 6, 8, 9},                     {});
     check_mv("mv_f32 split-K",  1,     4,  8, {2, 6, 9},                        {{6, 0, 1}});
+    {   // Clamped scalar tail (t >= n -> token 0): NaN/Inf in token 0 must not taint valid tokens 1..n-1.
+        const int r = 72, c = 301, nc = 6;
+        auto W = rnd(size_t(r) * size_t(c)), x = rnd(size_t(nc) * size_t(c));
+        x[0] = std::numeric_limits<float>::quiet_NaN();
+        x[1] = std::numeric_limits<float>::infinity();
+        float * dW = dev(W), * dx = dev(x), * dy = dev0<float>(size_t(nc) * size_t(r)), * dy1 = dev0<float>(size_t(r));
+        tqllm_cuda::common::mv_f32(dW, dx, dy, r, c, nc, nullptr);
+        const auto got = host(dy, size_t(nc) * size_t(r));
+        std::vector<float> tail_got(got.begin() + r, got.end()), tail_seq;
+        for (int t = 1; t < nc; ++t) {
+            tqllm_cuda::common::mv_f32(dW, dx + size_t(t) * size_t(c), dy1, r, c, 1, nullptr);
+            const auto row = host(dy1, size_t(r));
+            tail_seq.insert(tail_seq.end(), row.begin(), row.end());
+        }
+        compare_bits("mv_f32 scalar tail ignores NaN/Inf in token 0", tail_got, tail_seq);
+        cudaFree(dW); cudaFree(dx); cudaFree(dy); cudaFree(dy1);
+    }
     {   // Boundary crossing kMaxChunk = 8 * 65535 for both mv_f32 and mv_f32_splitk
         const int rows = 1, cols = 4, sp = 2, big_n = 8 * 65535 + 3;
         auto W = rnd(size_t(rows) * cols), x = rnd(size_t(big_n) * cols);
