@@ -467,6 +467,16 @@ static void wy_c16_and_pool_test() {
             ck(cudaStreamSynchronize(s3));
             require(dy1.get() == r1, "cold side-stream capture or cross-thread release corrupted output");
             ck(cudaGraphExecDestroy(e3));
+
+            // A worker thread's per-thread default-stream 6 MB decode slot is returned when the thread exits.
+            const size_t bytes_before_worker = tqllm_cuda::fn_gdn_workspace_bytes();
+            std::thread worker([&] {
+                tqllm_cuda::fn_gdn(dx1.p, da.p, db.p, dn.p, dw.p, ds.p, dn1.p, dy1.p, kh, vh, dim, n, 1e-6f, nullptr, false, true);
+                ck(cudaDeviceSynchronize());
+            });
+            worker.join();
+            require(tqllm_cuda::fn_gdn_workspace_bytes() == bytes_before_worker,
+                    "worker thread exit must release its default-stream GDN workspace");
         } catch (...) {
             cudaStreamDestroy(s3); cudaStreamDestroy(s2); cudaStreamDestroy(s1);
             throw;

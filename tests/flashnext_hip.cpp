@@ -1006,7 +1006,64 @@ void test_gdn() {
         check(t2_ok, "gdn t2 WY launches stayed valid across t1 release");
         check(bytes_after_t2_second == bytes_after_t1, "gdn t2 reused its still-live wbuf without reallocation");
         const size_t bytes_after_t2 = tqllm_cuda::fn_gdn_workspace_bytes();
-        check(bytes_after_t2 + wbuf_bytes == bytes_after_t1, "gdn t2 release frees t2 wbuf");
+        const size_t decode_bytes = (size_t(3) << 19) * sizeof(float);
+        check(bytes_after_t2 + wbuf_bytes + decode_bytes == bytes_after_t1,
+              "gdn t2 exit frees t2 wbuf and decode workspace");
+    }
+
+    // Worker thread exit must free its per-thread decode slot, but pin a captured graph's buffer.
+    {
+        tqllm_cuda::fn_gdn_set_kh(1);
+        tqllm_cuda::fn_gdn_release_workspaces();
+        int cur = 0;
+        ck(cudaGetDevice(&cur), "gdn thread-exit getDevice");
+        const int dev = cur;
+        DevBuf<float> cap_o(size_t(4) * VH * D), cap_s(size_t(VH) * D * D), ref_o_buf(size_t(4) * VH * D);
+        tqllm_cuda::fn_gdn(d_qkv.p, d_a.p, d_b.p, d_na.p, d_bi.p, d_st.p, d_nx.p, ref_o_buf.p,
+                           KH, VH, D, 4, 1e-6f, nullptr, false, true);
+        ck(cudaDeviceSynchronize(), "gdn cap ref sync");
+        const auto ref_o = ref_o_buf.download(), ref_s = d_nx.download();
+        cudaGraphExec_t exec = nullptr;
+        size_t bytes_capture = 0;
+        std::thread cap_thread([&] {
+            if (cudaSetDevice(dev) != cudaSuccess) return;
+            tqllm_cuda::fn_gdn(d_qkv.p, d_a.p, d_b.p, d_na.p, d_bi.p, d_st.p, cap_s.p, cap_o.p,
+                               KH, VH, D, 4, 1e-6f, nullptr, false, true);
+            if (cudaStreamSynchronize(cudaStreamPerThread) != cudaSuccess) return;
+            cudaGraph_t g = nullptr;
+            if (cudaStreamBeginCapture(cudaStreamPerThread, cudaStreamCaptureModeThreadLocal) != cudaSuccess) return;
+            tqllm_cuda::fn_gdn(d_qkv.p, d_a.p, d_b.p, d_na.p, d_bi.p, d_st.p, cap_s.p, cap_o.p,
+                               KH, VH, D, 4, 1e-6f, nullptr, false, true);
+            if (cudaStreamEndCapture(cudaStreamPerThread, &g) != cudaSuccess) return;
+            if (cudaGraphInstantiate(&exec, g, 0) != cudaSuccess) {
+                (void) cudaGraphDestroy(g);
+                return;
+            }
+            (void) cudaGraphDestroy(g);
+            bytes_capture = tqllm_cuda::fn_gdn_workspace_bytes();
+        });
+        cap_thread.join();
+        check(exec != nullptr, "captured GDN graph created on worker thread");
+        if (exec) {
+            check(tqllm_cuda::fn_gdn_workspace_bytes() == bytes_capture,
+                  "captured GDN workspace stays accounted after owner thread exit");
+            constexpr size_t kDecodeFloats = size_t(3) << 19;
+            DevBuf<float> poison(kDecodeFloats);
+            ck(cudaMemsetAsync(poison.p, 0x7F, kDecodeFloats * sizeof(float), nullptr), "gdn poison memset");
+            ck(cudaMemsetAsync(cap_o.p, 0, cap_o.n * sizeof(float), nullptr), "gdn cap clear out");
+            ck(cudaMemsetAsync(cap_s.p, 0, cap_s.n * sizeof(float), nullptr), "gdn cap clear state");
+            ck(cudaGraphLaunch(exec, nullptr), "gdn cap graph launch");
+            ck(cudaStreamSynchronize(nullptr), "gdn cap graph sync");
+            check(max_abs_diff(cap_o.download(), ref_o) == 0.0f &&
+                      max_abs_diff(cap_s.download(), ref_s) == 0.0f,
+                  "captured GDN graph output after owner thread exit");
+            const auto hp = poison.download();
+            float pbits = 0.0f;
+            const uint32_t raw_p = 0x7F7F7F7Fu;
+            std::memcpy(&pbits, &raw_p, sizeof(pbits));
+            for (float v : hp) check(v == pbits, "captured GDN workspace was freed and reused");
+            (void) cudaGraphExecDestroy(exec);
+        }
     }
 
     tqllm_cuda::fn_gdn_release_workspaces();

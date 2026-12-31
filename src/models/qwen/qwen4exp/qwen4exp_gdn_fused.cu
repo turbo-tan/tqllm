@@ -14,6 +14,7 @@
 #include <map>
 #include <mutex>
 #include <stdexcept>
+#include <thread>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -670,11 +671,8 @@ struct GdnBuf {
     bool captured = false;
 };
 
-uint64_t gdn_thread_id() noexcept {
-    static std::atomic<uint64_t> next_id{1u};
-    thread_local const uint64_t id = next_id.fetch_add(1u, std::memory_order_relaxed);
-    return id;
-}
+const std::thread::id g_gdn_main_thread = std::this_thread::get_id();
+uint64_t gdn_thread_id() noexcept;
 
 struct GdnScopedRelaxedCapture {
     cudaStreamCaptureMode saved = cudaStreamCaptureModeGlobal;
@@ -941,12 +939,98 @@ struct GdnWsPool {
         release_prefill_stream(dev, cudaStreamPerThread);
         release_prefill_stream(dev, cudaStreamLegacy);
     }
+
+    // Called when a worker thread exits: free its per-thread default-stream slot, except buffers a captured
+    // graph still holds (those move to pinned). The main thread's slot is left for process exit.
+    void release_thread(uint64_t owner) noexcept {
+        if (!owner) return;
+        struct Pending {
+            int dev = 0;
+            cudaStream_t stream = nullptr;
+            float * ptrs[3] = {nullptr, nullptr, nullptr};
+            size_t caps[3] = {0, 0, 0};
+            int count = 0;
+        };
+        std::vector<Pending> pending;
+        try {
+            std::lock_guard<std::mutex> lk(mu);
+            for (auto it = slots.begin(); it != slots.end();) {
+                if (it->first.owner != owner) {
+                    ++it;
+                    continue;
+                }
+                Pending p;
+                p.dev = it->first.dev;
+                p.stream = it->first.stream;
+                for (GdnBuf * b : {&it->second.decode_work, &it->second.work, &it->second.wbuf}) {
+                    if (!b->p) continue;
+                    if (b->captured) {
+                        pinned.push_back({b->p, b->cap});
+                    } else {
+                        p.ptrs[p.count] = b->p;
+                        p.caps[p.count] = b->cap;
+                        ++p.count;
+                    }
+                    *b = {};
+                }
+                if (p.count) pending.push_back(p);
+                it = slots.erase(it);
+            }
+        } catch (...) {
+            return;
+        }
+        if (pending.empty()) return;
+        int cur_dev = -1;
+        const bool have_dev = (cudaGetDevice(&cur_dev) == cudaSuccess);
+        if (!have_dev) (void) cudaGetLastError();
+        for (auto & p : pending) {
+            bool ok = (cudaSetDevice(p.dev) == cudaSuccess);
+            if (!ok) (void) cudaGetLastError();
+            if (ok) {
+                GdnScopedRelaxedCapture relaxed;
+                ok = (cudaStreamSynchronize(p.stream) == cudaSuccess);
+                if (!ok) (void) cudaGetLastError();
+            }
+            for (int i = 0; i < p.count; ++i) {
+                if (ok) {
+                    free_buf(p.ptrs[i]);
+                } else {
+                    try {
+                        std::lock_guard<std::mutex> lk(mu);
+                        pinned.push_back({p.ptrs[i], p.caps[i]});
+                    } catch (...) {
+                    }
+                }
+            }
+        }
+        if (have_dev) (void) cudaSetDevice(cur_dev);
+    }
 };
 
 GdnWsPool & gdn_ws_pool() {
     // Intentionally leaked: freeing GPU allocations in a static destructor can run after the runtime is gone.
     static GdnWsPool * pool = new GdnWsPool;
     return *pool;
+}
+
+struct GdnThreadOwner {
+    uint64_t id;
+    GdnThreadOwner() noexcept {
+        static std::atomic<uint64_t> next_id{1u};
+        id = next_id.fetch_add(1u, std::memory_order_relaxed);
+    }
+    ~GdnThreadOwner() noexcept {
+        if (std::this_thread::get_id() == g_gdn_main_thread) return;
+        try {
+            gdn_ws_pool().release_thread(id);
+        } catch (...) {
+        }
+    }
+};
+
+uint64_t gdn_thread_id() noexcept {
+    static thread_local GdnThreadOwner owner;
+    return owner.id;
 }
 
 int gdn_current_device() {
