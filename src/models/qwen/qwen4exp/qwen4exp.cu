@@ -987,10 +987,10 @@ __global__ void fn_attention_split_k(const float * q, const __nv_bfloat16 * k, c
                          head / (heads / kvheads), kvheads, dim, pos + token + 1, split, chunk);
 }
 __global__ void fn_attention_split_dpos_k(const float * q, const __nv_bfloat16 * k, const __nv_bfloat16 * v, float * part,
-                                          int heads, int kvheads, int dim, const int * d_pos, int chunk, int splits) {
+                                          int heads, int kvheads, int dim, const int * d_pos, int chunk, int splits, int tok_off) {
     const int head = blockIdx.x, token = blockIdx.y, split = blockIdx.z;
     attention_split_body(q + (int64_t(token) * heads + head) * dim, k, v, part + ((int64_t(token) * heads + head) * splits + split) * (dim + 2),
-                         head / (heads / kvheads), kvheads, dim, (*d_pos) + token + 1, split, chunk);
+                         head / (heads / kvheads), kvheads, dim, (*d_pos) + tok_off + token + 1, split, chunk);
 }
 __device__ __forceinline__ int attn_seq_of(const AttnSeqs & s, int row) {
     int q = 0;
@@ -1367,13 +1367,18 @@ void fn_dense_attention_dpos(const float * q, const __nv_bfloat16 * k, const __n
         !d_pos || max_pos < 0 || !q || !k || !v || !out || out == q || !workspace)
         throw std::invalid_argument("Flash-Next dense attention dpos: invalid shape or workspace");
     const int chunk = 128, splits = (max_pos + n + chunk - 1) / chunk;  // the same for every n (fn_dense_attention)
-    if (dim == 256 && ((heads / kvheads) % 8) == 0 && ((uintptr_t(k) | uintptr_t(v)) & 15) == 0)
-        fn_attention_split_gqa8(q, k, v, workspace, heads, kvheads, n, 0, d_pos, chunk, splits, s);
-    else if ((heads / kvheads) <= 4 && ((uintptr_t(k) | uintptr_t(v)) & 15) == 0)
-        fn_attention_split_gqa(q, k, v, workspace, heads, kvheads, dim, n, 0, d_pos, chunk, splits, s);
-    else
-        fn_attention_split_dpos_k<<<dim3(heads, n, splits), 256, (chunk + 8 * dim) * sizeof(float), s>>>(q, k, v, workspace, heads, kvheads, dim, d_pos, chunk, splits);
-    fn_attention_merge_k<<<dim3(heads, n), 128, 0, s>>>(workspace, out, heads, dim, splits);
+    const int block = int(std::max<size_t>(1u, fn_dense_attention_workspace(heads, dim, n, max_pos) / (size_t(heads) * splits * (dim + 2))));
+    for (int b = 0; b < n; b += block) {
+        const int nb = std::min(block, n - b);
+        const float * qb = q + int64_t(b) * heads * dim; float * ob = out + int64_t(b) * heads * dim;
+        if (dim == 256 && ((heads / kvheads) % 8) == 0 && ((uintptr_t(k) | uintptr_t(v)) & 15) == 0)
+            fn_attention_split_gqa8(qb, k, v, workspace, heads, kvheads, nb, 0, d_pos, chunk, splits, s, b);
+        else if ((heads / kvheads) <= 4 && ((uintptr_t(k) | uintptr_t(v)) & 15) == 0)
+            fn_attention_split_gqa(qb, k, v, workspace, heads, kvheads, dim, nb, 0, d_pos, chunk, splits, s, b);
+        else
+            fn_attention_split_dpos_k<<<dim3(heads, nb, splits), 256, (chunk + 8 * dim) * sizeof(float), s>>>(qb, k, v, workspace, heads, kvheads, dim, d_pos, chunk, splits, b);
+        fn_attention_merge_k<<<dim3(heads, nb), 128, 0, s>>>(workspace, ob, heads, dim, splits);
+    }
 }
 static int attn_seqs_rows(const AttnSeqs & seqs, bool need_kv) {
     int rows = 0;

@@ -187,7 +187,7 @@ __global__ void __launch_bounds__(128) dflash_conv_v8_fq4_k(
     int C,
     int group
 ) {
-    __shared__ alignas(16) uint32_t sm_w[4][64];
+    __shared__ __align__(16) uint32_t sm_w[4][64];
     const int t = int(blockIdx.y);
     const int c0 = (int(blockIdx.x) * 128 + int(threadIdx.x)) * 8;
     if (c0 >= C) return;
@@ -824,7 +824,7 @@ __global__ void __launch_bounds__(256) dfl_rms_v8_fq4_k(
     float eps
 ) {
     __shared__ float sh[8];
-    __shared__ alignas(16) uint32_t sm_w[8][64];
+    __shared__ __align__(16) uint32_t sm_w[8][64];
     const int i = int(blockIdx.x);
     const int tid = int(threadIdx.x);
     const int warp = tid >> 5;
@@ -979,7 +979,7 @@ __global__ void __launch_bounds__(256) dfl_swiglu_v8_fq4_k(
     DflFq4ActGrp * __restrict__ fq4_meta,
     int valid_n
 ) {
-    __shared__ alignas(16) uint32_t sm_w[8][64];
+    __shared__ __align__(16) uint32_t sm_w[8][64];
     const int tkn = int(blockIdx.y);
     const int f8 = int(blockIdx.x) * 256 + int(threadIdx.x);
     if (f8 >= F8) return;

@@ -154,7 +154,7 @@ __global__ void fn_attention_prep_tree_k(const float * qg, const float * k, cons
 template <int GQ>
 __global__ void fn_attention_split_tree_k(const float * q, const __nv_bfloat16 * k, const __nv_bfloat16 * v, float * part,
                                           int heads, int kvheads, int dim, int n, const int * d_pos, const int * d_par,
-                                          int chunk, int splits, int tok_off = 0) {
+                                          int chunk, int splits, int tok_off) {
     const int gqa = heads / kvheads, groups = gqa / GQ;
     const int kh = int(blockIdx.x) / groups, h0 = kh * gqa + (int(blockIdx.x) % groups) * GQ;
     const int lt = int(blockIdx.y), token = tok_off + lt, split = int(blockIdx.z);
@@ -279,7 +279,7 @@ template <bool DPOS, int GQA_MAX = 4, int BN = 2>
 __global__ void fn_attention_split_gqa_k(const float * __restrict__ q, const __nv_bfloat16 * __restrict__ k,
                                          const __nv_bfloat16 * __restrict__ v, float * __restrict__ part,
                                          int heads, int kvheads, int dim, int n, int pos, const int * d_pos, int chunk, int splits,
-                                         int tok_off = 0) {
+                                         int tok_off) {
     const int kh = int(blockIdx.x), t0 = int(blockIdx.y) * BN, split = int(blockIdx.z);
     const int gqa = heads / kvheads, nt = min(BN, n - t0);
     const int tid = int(threadIdx.x), lane = tid & 31, warp = tid >> 5;
@@ -619,8 +619,6 @@ bool fn_attention_prep_multi_dpos(const float * qg, const float * k, const float
 void fn_attention_split_gqa8(const float * q, const __nv_bfloat16 * k, const __nv_bfloat16 * v, float * part,
                              int heads, int kvheads, int n, int pos, const int * d_pos, int chunk, int splits, cudaStream_t s,
                              int tok_off) {
-    if (((uintptr_t(q) | uintptr_t(k) | uintptr_t(v)) & 15) != 0)
-        throw std::invalid_argument("fn_attention_split_gqa8: q, k, v must be 16-byte aligned");
     const int gx = kvheads * ((heads / kvheads) >> 3);
     const AttnSeqs empty{};
     if (d_pos)
@@ -631,7 +629,7 @@ void fn_attention_split_gqa8(const float * q, const __nv_bfloat16 * k, const __n
 
 bool fn_attention_split_gqa8_multi(const float * q, const AttnSeqs & seqs, float * part, int heads, int kvheads,
                                    int dim, int n, int chunk, int splits, cudaStream_t s) {
-    if (dim != 256 || ((heads / kvheads) % 8) != 0 || (uintptr_t(q) & 15) != 0) return false;
+    if (dim != 256 || ((heads / kvheads) % 8) != 0) return false;
     for (int i = 0; i < seqs.count; ++i)
         if (((uintptr_t(seqs.k[i]) | uintptr_t(seqs.v[i])) & 15) != 0) return false;
     const int gx = kvheads * ((heads / kvheads) >> 3);
@@ -722,7 +720,7 @@ void fn_dense_attention_tree(const float * q, const __nv_bfloat16 * k, const __n
     const int chunk = 128, splits = (max_pos + n + chunk - 1) / chunk, gqa = heads / kvheads;
     const size_t per_query = size_t(heads) * size_t(splits) * size_t(dim + 2);
     const int block = int(std::max<size_t>(1u, fn_dense_attention_workspace(heads, dim, n, max_pos) / per_query));
-    const bool gqa8_ok = dim == 256 && (gqa % 8) == 0 && ((uintptr_t(q) | uintptr_t(k) | uintptr_t(v)) & 15) == 0;
+    const bool gqa8_ok = dim == 256 && (gqa % 8) == 0 && ((uintptr_t(k) | uintptr_t(v)) & 15) == 0;
     for (int b = 0; b < n; b += block) {
         const int nb = std::min(block, n - b);
         const float * qb = q + int64_t(b) * heads * dim;
