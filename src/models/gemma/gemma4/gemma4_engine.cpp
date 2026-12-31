@@ -146,7 +146,7 @@ struct Gemma4Engine final : OneTokenEngine, MongrelKvInjector {
     uint32_t swa_skip_lo_ = 0;
     uint32_t swa_skip_hi_ = 0;
     std::vector<uint8_t> swa_skip_layer_;
-    bool graphs_disabled_by_mk_ = false;
+    DevBuf d_swa_min_pos_;  // persistent [n_layer] int32 device table preserving CUDA decode graphs
 #if TQLLM_ENABLE_MONGRELKV
     StripedCopy mk_upload_;
 #endif
@@ -546,6 +546,8 @@ struct Gemma4Engine final : OneTokenEngine, MongrelKvInjector {
         logits_ = DevBuf(static_cast<size_t>(hp_.vocab_size) * sizeof(float));
         amax_ = DevBuf(sizeof(uint32_t));
         dpos_ = DevBuf(sizeof(int));
+        d_swa_min_pos_ = DevBuf(static_cast<size_t>(hp_.n_layer) * sizeof(int));
+        ck(cudaMemsetAsync(d_swa_min_pos_.p, 0, static_cast<size_t>(hp_.n_layer) * sizeof(int), stream_));
         tokens_ = DevBuf(R * sizeof(uint32_t));
         inputs_.reserve(R, "gemma4: token staging");
         part_ = DevBuf(gk::attention_swa_split_floats(static_cast<int>(hp_.n_head), static_cast<int>(max_hd_),
@@ -761,19 +763,11 @@ struct Gemma4Engine final : OneTokenEngine, MongrelKvInjector {
 
             const uint32_t donor = L.kv_source;
             const int swa_win = L.is_swa ? static_cast<int>(hp_.n_swa) : 0;
-#if TQLLM_ENABLE_MONGRELKV
-            // Sparse MongrelKV empty-SWA compaction: clamp k_min_pos to swa_skip_hi_ by donor
-            // (`L.kv_source`) so both chunked prefill (`rows > 1`) and decode (`rows == 1`)
-            // attend strictly to `[max(swa_start, swa_skip_hi_), q_pos]` with zero stale KV reads.
-            const int k_min_pos = gemma4_effective_swa_min_pos(
-                L.is_swa, donor, swa_skip_layer_, swa_skip_lo_, swa_skip_hi_, pos);
-#else
             (void) pos;
-            constexpr int k_min_pos = 0;
-#endif
+            const int * d_k_min = (L.is_swa && d_swa_min_pos_.p) ? (d_swa_min_pos_.as<int>() + donor) : nullptr;
             gk::attention_swa(q, kc_[donor].as<bf16>(), vc_[donor].as<bf16>(), at, n, NH, NKV, HD, dp,
                               static_cast<int>(kv_cap_[donor]), swa_win, hp_.f_attention_scale,
-                              (n == 1) ? part_.as<float>() : nullptr, kMaxAttnSplits, seq_hint, stream_, k_min_pos);
+                              (n == 1) ? part_.as<float>() : nullptr, kMaxAttnSplits, seq_hint, stream_, 0, d_k_min);
 
             linear(L.wo, H, QD, at, pr, n);
             gk::post_norm_residual_add(x, pr, L.attn_post_norm.as<float>(), n, H, eps, 1.0f, stream_);
@@ -1075,6 +1069,10 @@ struct Gemma4Engine final : OneTokenEngine, MongrelKvInjector {
                 ck(cudaMemcpyAsync(v_dst, sl.v_bf16_raw(), v_bytes, cudaMemcpyHostToDevice, stream_));
             }
         }
+        const std::vector<int32_t> h_swa_min =
+            gemma4_build_swa_min_pos_table(hp_.n_layer, plan.skipped_swa_layers, plan.swa_skip_lo, plan.swa_skip_hi);
+        ck(cudaMemcpyAsync(d_swa_min_pos_.p, h_swa_min.data(),
+                           h_swa_min.size() * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
         ck(cudaStreamSynchronize(stream_));
 
         cached_.clear();
@@ -1088,11 +1086,6 @@ struct Gemma4Engine final : OneTokenEngine, MongrelKvInjector {
             }
         }
         mk_guard_.arm(plan.new_position, page.pinned_sha256);
-        graph_runner_.clear();
-        if (!graph_runner_.disabled()) {
-            graph_runner_.set_disabled(true);
-            graphs_disabled_by_mk_ = true;
-        }
         return {};
 #endif
     }
@@ -1187,21 +1180,17 @@ struct Gemma4Engine final : OneTokenEngine, MongrelKvInjector {
     void clear_mongrel_kv(int) noexcept override {
         (void) cudaStreamSynchronize(stream_);
         (void) cudaGetLastError();
+        if (d_swa_min_pos_.p) {
+            (void) cudaMemsetAsync(d_swa_min_pos_.p, 0, static_cast<size_t>(hp_.n_layer) * sizeof(int), stream_);
+            (void) cudaStreamSynchronize(stream_);
+            (void) cudaGetLastError();
+        }
         mk_guard_.disarm();
         swa_skip_lo_ = 0;
         swa_skip_hi_ = 0;
         swa_skip_layer_.clear();
         cached_.clear();
         first_ok_ = false;
-        try {
-            graph_runner_.clear();
-            if (graphs_disabled_by_mk_) {
-                graph_runner_.set_disabled(false);
-                graphs_disabled_by_mk_ = false;
-            }
-        } catch (...) {
-            graphs_disabled_by_mk_ = false;
-        }
     }
 
     uint32_t prefix_reuse(int, const std::vector<uint32_t> & p) const override {
@@ -1260,7 +1249,6 @@ struct Gemma4Engine final : OneTokenEngine, MongrelKvInjector {
     }
     bool set_step_graphs(bool on) override {
         ck(cudaStreamSynchronize(stream_));
-        graphs_disabled_by_mk_ = false;
         graph_runner_.set_disabled(!on);
         return true;
     }
