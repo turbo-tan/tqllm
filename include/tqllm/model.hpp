@@ -5,6 +5,7 @@
 #include "tqllm/weight_view.hpp"
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -151,6 +152,16 @@ public:
     void synchronize();
     // --split layer, ranks > 0: make rank 0's engine calls until it stops (no HTTP server on these ranks)
     void follow();
+    struct RankDevice {
+        int rank = 0;
+        std::string host;
+        std::string bus;   // PCI bus ID (e.g. "0000:0B:00.0")
+        std::string name;  // device name reported by the rank
+        std::optional<uint32_t> layer_start, layer_end;
+        uint64_t total_bytes = 0;
+    };
+    // multi-GPU ranks participating in this model (empty for single-GPU loads)
+    std::vector<RankDevice> rank_devices() const;
     uint32_t layers() const;
     uint32_t hidden_size() const;
     uint32_t vocab_size() const;

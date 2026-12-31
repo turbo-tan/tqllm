@@ -34,6 +34,10 @@ void Ds41Cuda::synchronize() {
     pos_ev_pending = false;
 }
 
+std::vector<Model::RankDevice> Ds41Cuda::rank_devices() const {
+    return tp ? tp->ranks() : std::vector<Model::RankDevice>{};
+}
+
 void Ds41Cuda::synchronize_blocking(const char *what) {
     ds41_check(cudaGetLastError(), "launching CUDA kernels");
     if (peer_wait_ev) {

@@ -419,6 +419,7 @@ struct NemoChonkCuda final : Engine, MemoryLoans, ChunkedPrefill {
     const float * logits() const override { return scores; }
     const float * verify_logits() const override { return tp ? nullptr : scores; }
     void synchronize() override;
+    std::vector<Model::RankDevice> rank_devices() const override;
     uint32_t layers() const override { return uint32_t(cfg.n_layer); }
     uint32_t hidden() const override { return uint32_t(cfg.hidden); }
     uint32_t vocab() const override { return uint32_t(cfg.vocab); }

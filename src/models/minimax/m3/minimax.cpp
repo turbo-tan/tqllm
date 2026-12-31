@@ -305,6 +305,9 @@ public:
     }
     const std::vector<uint32_t> & spec_tokens(int) const override { return gen_.out; }
     void synchronize() override { ck(cudaStreamSynchronize(stream_)); }
+    std::vector<Model::RankDevice> rank_devices() const override {
+        return tp_ ? tp_->ranks() : std::vector<Model::RankDevice>{};
+    }
     uint32_t layers() const override { return uint32_t(L_.size()); }
     uint32_t hidden() const override { return uint32_t(H_); }
     uint32_t vocab() const override { return uint32_t(vocab_); }

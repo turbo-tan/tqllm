@@ -40,6 +40,14 @@ static void up(float * d, const std::vector<float> & v) {
 static int rank_main(int rank, int port) {
     using tqllm::TpComm;
     TpComm tp(rank, 2, "127.0.0.1", port);
+    check(tp.ranks().size() == 2, "two rank infos gathered");
+    if (tp.ranks().size() == 2) {
+        check(tp.ranks()[0].rank == 0 && tp.ranks()[1].rank == 1, "rank indices");
+        check(!tp.ranks()[0].host.empty() && !tp.ranks()[1].host.empty(), "rank hosts");
+        check(!tp.ranks()[0].bus.empty() && !tp.ranks()[1].bus.empty(), "rank PCI bus IDs");
+        check(!tp.ranks()[0].name.empty() && !tp.ranks()[1].name.empty(), "rank device names");
+        check(tp.ranks()[0].total_bytes > 0 && tp.ranks()[1].total_bytes > 0, "rank total VRAM");
+    }
     cudaStream_t s;
     cudaStreamCreate(&s);
     const int other = 1 - rank;
