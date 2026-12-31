@@ -3,7 +3,7 @@
                                          answers; the first run downloads the model and drafter. --foreground: stay attached
     Apple Silicon: the packaged Metal server. Linux + NVIDIA: the packaged CUDA tqserve (pip), else the Docker image (or
     --native PATH/tqserve); the driver is checked first (580+). The model is picked
-    by the card's memory (Qwen3.8-27B TQ3_4S-v2 on 20 GB+, TQ_S below), or Qwen3.8 Flash-Next with --flash-next.
+    by the card's memory (Muse-Glimmer-1.5-30B TQX_M on 20 GB+, TQ_XS below), or Qwen3.8 Flash-Next with --flash-next.
     In a terminal, when the server has to start and no --model is given, tqllm lists the models already downloaded
     (with the drafter found beside each) and the default; the pick is remembered as the next default.
 tqllm pull [--qsa | --flash-next]       download them only
@@ -63,6 +63,11 @@ MIN_DRIVER = 580  # CUDA 13
 TQ34S_REPO, TQ34S = "YTan2000/Qwen3.8-27B-TQ3_4S", "Qwen3.8-27B-TQ3_4S-v2.gguf"  # 24 GB cards
 TQ_S = "Qwen3.8-27B-TQ_S.gguf"  # 16 GB cards
 TQ_DRAFTER, TQ_VOCAB = "drafters/Qwen3.8-27B-DFlash2-TQ3.gguf", "mtp-vocab/atx_65536.txt"
+# Linux / NVIDIA default: Muse-Glimmer-1.5-30B (more agent tasks solved, in less time, than Qwen3.8-27B or Qwen4-35B-A3B)
+MUSE_REPO, MUSE_X_REPO = "YTan2000/Muse-Glimmer-1.5-30B-TQ", "YTan2000/Muse-Glimmer-1.5-30B-TQX"
+MUSE_M = "Muse-Glimmer-1.5-30B-TQX_M.gguf"  # 20 GB and more
+MUSE_XS = "Muse-Glimmer-1.5-30B-TQ_XS.gguf"  # 16 GB cards
+MUSE_DRAFTER = "Muse-Glimmer-1.5-30B-assistant-Q4_0.gguf"
 LARGE_CARD_GB = 20
 FN_REPO = "YTan2000/Qwen3.8-Flash-Next-tqLLM"
 FN_FILES = ["mixed/Qwen3.8-Flash-Next-tqLLM-00001-of-00002.gguf", "mixed/Qwen3.8-Flash-Next-tqLLM-00002-of-00002.gguf",
@@ -307,16 +312,15 @@ def linux_plan(vram, flash_next=False, skip=()):
     if flash_next:
         files = [(FN_REPO, f) for f in FN_FILES]
         return files, ["--model", "flashnext-tqllm.tqfn", "--tokenizer", "flashnext-tokenizer.gguf"]
-    model = (TQ34S_REPO, TQ34S) if vram >= LARGE_CARD_GB or not vram else (TQ_REPO, TQ_S)
-    files = [model, (TQ_REPO, TQ_DRAFTER), (TQ_REPO, TQ_VOCAB)]
+    model = (MUSE_X_REPO, MUSE_M) if vram >= LARGE_CARD_GB or not vram else (MUSE_REPO, MUSE_XS)
+    files = [model, (MUSE_REPO, MUSE_DRAFTER)]
     own = chosen(skip)
     if own:
         flag = {"model": "--model", "drafter": "-md", "draft_vocab": "--draft-vocab"}
         return [f for _, f in own], [a for k, f in own for a in (flag[k], f[1])]
-    files = [f for k, f in zip(("model", "drafter", "draft_vocab"), files) if k not in skip]
+    files = [f for k, f in zip(("model", "drafter"), files) if k not in skip]
     args = [] if "model" in skip else ["--model", model[1]]
-    args += [] if "drafter" in skip else ["-md", TQ_DRAFTER]
-    args += [] if "draft_vocab" in skip else ["--draft-vocab", TQ_VOCAB]
+    args += [] if "drafter" in skip else ["-md", MUSE_DRAFTER]
     return files, args
 
 
