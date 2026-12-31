@@ -3,6 +3,7 @@
 // wave32 warp-sync wrappers (including divergent half-wave and sparse-mask reduce_or) + native sudot4, and hipBLAS SGEMM.
 #include "dev_alloc.cuh"
 #include "device_caps.hpp"
+#include "device_free_cuda.hpp"
 #include "ds41_fp4_hip.cuh"
 #include "hip_caps_rules.hpp"
 #include "hip_device.cuh"
@@ -1555,6 +1556,38 @@ int main() {
             return 1;
         }
         test_device_caps();
+        {
+            const std::string id1 = tqllm::gpu_identity();
+            const std::string id2 = tqllm::gpu_identity();
+            char bus_id[64] = {};
+            const bool has_pci = (hipDeviceGetPCIBusId(bus_id, sizeof(bus_id), chosen) == hipSuccess && bus_id[0]);
+            if (!has_pci) (void) hipGetLastError();
+            std::string pci(bus_id);
+            for (char & c : pci) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            const std::string marker = "|pci=" + pci;
+            const size_t pos = id1.find(marker);
+            bool width_ok = true;
+            if (has_pci && pos != std::string::npos) {
+                const std::string tail = id1.substr(pos + marker.size());
+                if (!tail.empty()) {
+                    int w = 0;
+                    width_ok = (tail[0] == 'x' && std::sscanf(tail.c_str() + 1, "%d", &w) == 1 && w > 0 && w <= 32);
+                }
+            }
+            check(!id1.empty() && id1 == id2 && (!has_pci || (pos != std::string::npos && width_ok)),
+                  "gpu_identity includes exact PCI bus ID and valid optional link width");
+            const char uuid[16] = {};
+            int probes = 0;
+            const std::string exact = tqllm::detail::format_gpu_identity(
+                "TestGPU", uuid, "0000:0E:00.1", 0, 14, 0, false,
+                [&](const std::string & p) { ++probes; return p == "0000:0e:00.1" ? 8 : 0; });
+            const std::string fb = tqllm::detail::format_gpu_identity(
+                "TestGPU", uuid, nullptr, 0, 4, 0, false,
+                [&](const std::string &) { ++probes; return 16; });
+            check(probes == 1 && exact.find("|pci=0000:0e:00.1x8") != std::string::npos &&
+                      fb.size() >= 15 && fb.compare(fb.size() - 15, 15, "|pci=0000:04:00") == 0,
+                  "format_gpu_identity exact BDF + fallback omits function and skips link-width probe");
+        }
         test_builtin_refusal();
         test_kv_memory_and_store(stream.s);
         test_wave32_and_sudot4(stream.s);
