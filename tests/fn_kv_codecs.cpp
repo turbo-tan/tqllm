@@ -205,6 +205,15 @@ int main() {
     CHECK(builtin_count >= 5 && auto_eligible_count == 3,
           "expected >= 5 built-in formats and exactly 3 Qwen4 auto_eligible (got %zu, %zu)",
           builtin_count, auto_eligible_count);
+    auto check_rank = [&](const char * nm, KvLossKind kind, int rank) {
+        const KvFormatInfo d = kv_format(nm)->info();
+        const KvQualityRow * q = d.quality_for(KvModelFamily::Qwen4);
+        CHECK(d.loss == kind && q && q->auto_eligible && q->loss_rank == rank,
+              "%s: expected loss=%d auto_eligible=1 loss_rank=%d", nm, int(kind), rank);
+    };
+    check_rank("bf16", KvLossKind::Lossless, 0);
+    check_rank("qsa-q8", KvLossKind::Measured, 1);
+    check_rank("qsa-q8q4", KvLossKind::Measured, 2);
 
     // Live registry auto-selection: measured smaller toy format wins without editing loader; unmeasured is skipped.
     {

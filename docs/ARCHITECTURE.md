@@ -224,7 +224,7 @@ Qwen4-35B-A3B carries QSA indexers: past 2,048 keys (CUDA; `--qsa-from N` raises
 blocks plus the recent keys (`src/formats/kv/`: block scores and radix top-k in `qsa_select.cu`, a component without
 model code: a model gives it a shape and its indexer weights; selected attention in `kv_qsa.cu`, the grouped prefill path
 in `kv_qsa_grp.cu`). The K/V format is BF16 or the quantized `qsa-q8` / `qsa-q8q4`, which the loader picks
-by itself for long contexts (`pick_auto_kv`); the MTP block keeps BF16 K/V. Old K/V pages move to host memory after a
+by itself for long contexts (`fn_select_auto_kv`, backed by `kv_formats()` descriptors); the MTP block keeps BF16 K/V. Old K/V pages move to host memory after a
 long prompt (`kv_host_keep`: sized from post-bank free memory when every expert fits, else 16384 positions on small
 cards, 32768 / 65536 otherwise). On Metal the QSA kernels are
 `src/backends/metal/attention_qsa.hpp` (decode / verify) and `attention_qsa_pf.hpp` (prefill).
