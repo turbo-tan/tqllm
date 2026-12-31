@@ -134,14 +134,30 @@ inline int ds41_prefill_attn_chunk(const Ds41WorkShape &s, int w) {
     return std::min(w, std::min(kDs41PlanAttnChunk, std::max(floor_chunk, aligned)));
 }
 
-// Derive Split-K decode attention splits from GPU SM count and head blocks so small GPUs do not
-// over-split and large 82-170 SM GPUs saturate SMs on TC (16 heads/CTA) and FP32 (8 heads/CTA) paths.
+inline constexpr int kDs41MaxTcAttnSplits = 8;
+static_assert(kDs41MaxTcAttnSplits >= 4 && kDs41MaxTcAttnSplits <= 32);
+
+// True when DS4.1 decode/verify attention is eligible for the Dual-FP16 TC Split-K kernel
+// (matches the geometry/ring preconditions of ds41_sparse_attn_mqa_tc_split on CUDA and HIP).
+inline bool ds41_tc_attn_eligible(bool compact_ckv, int head_dim, int n_heads,
+                                  int sliding_window, int ring_rows, bool has_tc_device) noexcept {
+    return compact_ckv && has_tc_device && head_dim == 512 && n_heads >= 16 &&
+           sliding_window > 0 && ring_rows >= sliding_window &&
+           ring_rows <= std::numeric_limits<int>::max() / 2;
+}
+
+// Derive Split-K decode attention splits from GPU SM count and head blocks.
+// Cap the Dual-FP16 TC path (16 heads/CTA) at kDs41MaxTcAttnSplits: beyond 8 splits, extra Q
+// reloads and partial-buffer write/read traffic outweigh the KV read on both T=1 decode and
+// T=2..8 verify (which reuse `attn_splits` for 0-ULP decode/verify parity) while inflating
+// `attn_split_buf`.
 inline int ds41_attn_splits(int n_heads, int sm_count, bool tc_path) {
     const int h_per_cta = tc_path ? 16 : 8;
+    const int max_splits = tc_path ? kDs41MaxTcAttnSplits : 32;
     const int head_blocks = std::max(1, (std::max(1, n_heads) + h_per_cta - 1) / h_per_cta);
     const int target_ctas = sm_count > 0 ? std::max(64, sm_count * 2) : 128;
     const int splits = (target_ctas + head_blocks - 1) / head_blocks;
-    return std::clamp(splits, 4, 32);
+    return std::clamp(splits, 4, max_splits);
 }
 
 // Per-token Split-K splits for multi-token verify (T = 2..kDs41VerifyMax) fitting inside `max_total_slots`.
@@ -150,8 +166,8 @@ inline int ds41_verify_attn_splits(int n_heads, int sm_count, int n_tokens, int 
     const int head_blocks = std::max(1, (std::max(1, n_heads) + 15) / 16);
     const int target_ctas = sm_count > 0 ? std::max(64, sm_count * 2) : 128;
     const int want = (target_ctas + head_blocks * n_tokens - 1) / (head_blocks * n_tokens);
-    const int cap = std::min(32, max_total_slots / n_tokens);
-    return cap >= 2 ? std::clamp(want, 2, cap) : 0;
+    const int cap = std::min(kDs41MaxTcAttnSplits, max_total_slots / n_tokens);
+    return std::clamp(want, 2, cap);
 }
 
 // Shared Split-K factor for small-row FP32 GEMV (`mv_f32_splitk`): returns 0 when unsplit `mv_f32`

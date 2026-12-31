@@ -513,13 +513,17 @@ void test_adaptive_heat_policy() {
     check(ds41_prefill_attn_chunk(full, 512) == 256, "w=512 keeps 256-token floor to avoid tiny GEMMs");
     check(ds41_prefill_attn_chunk(full, 128) == 128, "w=128 clamps attn_chunk to w");
 
-    // 7b. Dynamic Split-K decode attention splits scale with SM count and kernel heads/CTA.
-    check(ds41_attn_splits(64, 82, true) == 32 && ds41_attn_splits(64, 82, false) == 21,
-          "RTX 3090 (82 SMs) selects 32 TC splits and 21 FP32 splits for 64 heads");
-    check(ds41_attn_splits(64, 24, true) == 16 && ds41_attn_splits(64, 24, false) == 8,
-          "small 24-SM GPU avoids over-splitting decode attention");
-    check(ds41_attn_splits(64, 170, true) == 32 && ds41_attn_splits(128, 32, false) == 4,
-          "Split-K decode attention clamps cleanly to [4, 32]");
+    // 7b. Dynamic Split-K decode attention splits scale with SM count and cap Dual-FP16 TC splits at 8.
+    check(ds41_tc_attn_eligible(true, 512, 64, 128, 1024, true) && !ds41_tc_attn_eligible(true, 256, 64, 128, 1024, true) &&
+          !ds41_tc_attn_eligible(true, 512, 8, 128, 1024, true) && !ds41_tc_attn_eligible(true, 512, 64, 128, 64, true) &&
+          !ds41_tc_attn_eligible(false, 512, 64, 128, 1024, true) && !ds41_tc_attn_eligible(true, 512, 64, 128, 1024, false),
+          "ds41_tc_attn_eligible matches TC Split-K geometry and ring preconditions");
+    check(ds41_attn_splits(64, 82, true) == 8 && ds41_attn_splits(64, 82, false) == 21 &&
+          ds41_attn_splits(192, 24, true) == 6 && ds41_attn_splits(64, 24, false) == 8 &&
+          ds41_attn_splits(64, 170, true) == 8 && ds41_attn_splits(64, 170, false) == 32 &&
+          ds41_attn_splits(512, 24, true) == 4 && ds41_attn_splits(512, 24, false) == 4 &&
+          ds41_attn_splits(64, 0, true) == 8 && ds41_attn_splits(64, 0, false) == 16 && ds41_attn_splits(0, 82, true) == 8,
+          "Split-K decode attention scales with SMs and clamps to [4, 8] (TC) / [4, 32] (FP32)");
 
     // 8. Large warm bank interleaves small resident sub-lots with cold scan lots (colder residents first).
     std::vector<std::vector<int>> ibuck(160);
@@ -947,12 +951,12 @@ void test_adaptive_heat_policy() {
           ds41_suffix_draft_budget(16, 1, 6, 6, 5) == 6 &&
           ds41_suffix_draft_budget(24, 1, 6, 3, 0) == 3,
           "adaptive SuffixCopy draft budget enforces unanimous consensus and backs off on weak streaks");
-    check(ds41_verify_attn_splits(64, 82, 1, 32) == 0 &&
-          ds41_verify_attn_splits(64, 82, 2, 32) == 16 &&
-          ds41_verify_attn_splits(64, 82, 5, 32) == 6 &&
-          ds41_verify_attn_splits(64, 82, 8, 32) == 4 &&
+    check(ds41_verify_attn_splits(64, 82, 1, 32) == 0 && ds41_verify_attn_splits(64, 82, 2, 32) == 8 &&
+          ds41_verify_attn_splits(64, 82, 5, 32) == 6 && ds41_verify_attn_splits(64, 82, 8, 32) == 4 &&
+          ds41_verify_attn_splits(64, 82, 4, 64) == 8 && ds41_verify_attn_splits(64, 82, 8, 64) == 6 &&
+          ds41_verify_attn_splits(64, 0, 4, 64) == 8 && ds41_verify_attn_splits(64, 82, 9, 64) == 0 &&
           ds41_verify_attn_splits(64, 82, 5, 8) == 0,
-          "verify Split-K splits saturate SMs while fitting inside attn_split_cap");
+          "verify Split-K splits cap at 8 while fitting inside attn_split_cap");
     {
         const auto dm = ds41_build_oa_group_dmap(8, 5);
         check(dm.size() == 8u * size_t(kDs41VerifyDedupStride) &&

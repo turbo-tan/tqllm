@@ -141,7 +141,10 @@ Ds41Cuda::Ds41Cuda(const GgufFile &g, Ds41Config config, uint32_t ctx, LayerRang
       incoming(ds41_cut(cfg, lo)), outgoing(ds41_cut(cfg, hi)),
       index_group(std::min(chunk, kDs41IndexGroup)),
       sm_count(std::max(1, device_caps().sm_count)),
-      attn_splits(ds41_attn_splits(cfg.n_heads, sm_count, compact_ckv && (has_mma_m16n8() || (has_bf16() && cfg.head_dim == 512 && cfg.n_heads >= 16)))) {
+      attn_splits(ds41_attn_splits(
+          cfg.n_heads, sm_count,
+          ds41_tc_attn_eligible(compact_ckv, cfg.head_dim, cfg.n_heads, cfg.sliding_window, ring_rows,
+                                has_mma_m16n8() || has_bf16()))) {
     eos_id = uint32_t(g.num("tokenizer.ggml.eos_token_id", 1));
     if (eos_id >= vocab()) throw std::invalid_argument("deepseek41: invalid EOS token");
     default_suffix_draft = ds41_parse_suffix_draft_env(std::getenv("TQLLM_DS41_SUFFIX_DRAFT"));
