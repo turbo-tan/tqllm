@@ -3,8 +3,11 @@
 // rejection, system-prompt binding, and per-slot cache_salt isolation.
 // Strictly ASCII; delegates all wire/crypto/confinement logic to src/core/mongrelkv.{hpp,cpp}.
 
-#include "fitq_json.hpp"
+#include <third_party/nlohmann/json.hpp>
 #include "mongrelkv.hpp"
+#if TQLLM_ENABLE_MONGRELKV
+#include "mongrelkv_cache.hpp"
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -271,10 +274,11 @@ public:
         const std::string & tenant_id,
         const std::string & requested_handle,
         std::vector<uint8_t> wire_bytes,
-        Entry & out_entry) {
+        Entry & out_entry,
+        tqllm::MongrelKvHostCache * host_cache = nullptr) {
 #if !TQLLM_ENABLE_MONGRELKV
         (void) cfg; (void) supported_format; (void) tenant_id;
-        (void) requested_handle; (void) wire_bytes; (void) out_entry;
+        (void) requested_handle; (void) wire_bytes; (void) out_entry; (void) host_cache;
         return "mongrel_kv_disabled: built without MongrelKV support (rebuild with -DTQLLM_MONGRELKV=ON)";
 #else
         if (!cfg.allow_inline_pages) {
@@ -302,7 +306,7 @@ public:
         vreq.shared_inline_page_bytes = shared_wire;
         vreq.tenant_id = tenant_id;
         tqllm::MongrelKvVerifiedPage verified;
-        if (const auto err = tqllm::load_and_verify_mongrel_kv(cfg, vreq, verified); !err.ok()) {
+        if (const auto err = tqllm::load_and_verify_mongrel_kv(cfg, vreq, verified, host_cache); !err.ok()) {
             return err.code + ": " + err.message;
         }
         const std::string fmt =
@@ -360,19 +364,32 @@ public:
         return true;
     }
 
-    bool remove(const std::string & tenant_id, const std::string & handle) {
+    bool remove(
+        const std::string & tenant_id,
+        const std::string & handle,
+        tqllm::MongrelKvHostCache * host_cache = nullptr) {
         std::lock_guard<std::mutex> lk(mu_);
         const auto it = entries_.find(std::make_pair(tenant_id, handle));
         if (it == entries_.end()) return false;
         total_bytes_ -= it->second.wire_bytes.size();
         entries_.erase(it);
+#if TQLLM_ENABLE_MONGRELKV
+        if (host_cache) host_cache->invalidate();
+#else
+        (void) host_cache;
+#endif
         return true;
     }
 
-    void clear() {
+    void clear(tqllm::MongrelKvHostCache * host_cache = nullptr) {
         std::lock_guard<std::mutex> lk(mu_);
         entries_.clear();
         total_bytes_ = 0u;
+#if TQLLM_ENABLE_MONGRELKV
+        if (host_cache) host_cache->invalidate();
+#else
+        (void) host_cache;
+#endif
     }
 
 private:
@@ -429,7 +446,8 @@ inline bool mongrelkv_finalize_request(
     bool chat_endpoint,
     bool mk_explicit_thinking,
     ReqT & req,
-    const std::string & header_tenant_id = {}) {
+    const std::string & header_tenant_id = {},
+    tqllm::MongrelKvHostCache * host_cache = nullptr) {
     const auto * top_handle = root.get("mongrel_kv_page_handle");
     const bool has_top_handle = top_handle && top_handle->kind != tqllm::Json::Null;
     const auto * mk = root.get("mongrel_kv");
@@ -448,7 +466,7 @@ inline bool mongrelkv_finalize_request(
     }
 
 #if !TQLLM_ENABLE_MONGRELKV
-    (void) server_system; (void) chat_endpoint; (void) mk_explicit_thinking; (void) header_tenant_id;
+    (void) server_system; (void) chat_endpoint; (void) mk_explicit_thinking; (void) header_tenant_id; (void) host_cache;
     return true;
 #else
     // Standard cache_salt handling (active only when MongrelKV is enabled): escape "mongrelkv:" spoofs.
@@ -682,7 +700,7 @@ inline bool mongrelkv_finalize_request(
     }
 
     tqllm::MongrelKvVerifiedPage verified;
-    const auto verr = tqllm::load_and_verify_mongrel_kv(mk_cfg, mk_req, verified);
+    const auto verr = tqllm::load_and_verify_mongrel_kv(mk_cfg, mk_req, verified, host_cache);
     if (!verr.ok()) {
         req.error = verr.code + ": " + verr.message;
         return false;
@@ -705,10 +723,12 @@ inline bool mongrelkv_valid_export_filename(const std::string & name) {
 }
 
 // Atomically write an exported MongrelKV page directly inside an allowlisted directory (no symlinks).
+// Closes and verifies the written file BEFORE clearing the owning host cache.
 inline std::string mongrelkv_write_confined_page(
     const std::string & allowed_dir,
     const std::string & filename,
-    const std::vector<uint8_t> & bytes) {
+    const std::vector<uint8_t> & bytes,
+    tqllm::MongrelKvHostCache * host_cache = nullptr) {
     if (!mongrelkv_valid_export_filename(filename)) {
         return "mongrel_kv_invalid: output_path must be a simple filename (alphanumeric, '_', '-', '.')";
     }
@@ -740,14 +760,21 @@ inline std::string mongrelkv_write_confined_page(
         }
         written += static_cast<size_t>(n);
     }
+    struct stat st_out{};
     const int fsync_rc = ::fsync(fd);
-    ::close(fd);
-    if (fsync_rc != 0 || ::renameat(dirfd, tmp_name.c_str(), dirfd, filename.c_str()) != 0) {
+    const int fstat_rc = (fsync_rc == 0) ? ::fstat(fd, &st_out) : -1;
+    const int close_rc = ::close(fd);
+    const bool size_ok = (fstat_rc == 0) && S_ISREG(st_out.st_mode) &&
+                         st_out.st_size >= 0 && static_cast<uint64_t>(st_out.st_size) == bytes.size();
+    if (fsync_rc != 0 || close_rc != 0 || !size_ok ||
+        ::renameat(dirfd, tmp_name.c_str(), dirfd, filename.c_str()) != 0) {
         ::unlinkat(dirfd, tmp_name.c_str(), 0);
         ::close(dirfd);
         return "mongrel_kv_io_error: atomic publish failed while exporting page";
     }
+    (void) ::fsync(dirfd);
     ::close(dirfd);
+    if (host_cache) host_cache->invalidate();
     return {};
 #else
     const std::filesystem::path root(allowed_dir);
@@ -759,10 +786,19 @@ inline std::string mongrelkv_write_confined_page(
     if (std::filesystem::is_symlink(dst, ec)) {
         return "mongrel_kv_security_error: refusing to overwrite symlink";
     }
-    std::ofstream out(dst, std::ios::binary | std::ios::trunc);
-    if (!out) return "mongrel_kv_io_error: cannot open export output file";
-    out.write(reinterpret_cast<const char *>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
-    if (!out.good()) return "mongrel_kv_io_error: write failed while exporting page";
+    {
+        std::ofstream out(dst, std::ios::binary | std::ios::trunc);
+        if (!out) return "mongrel_kv_io_error: cannot open export output file";
+        out.write(reinterpret_cast<const char *>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+        out.flush();
+        out.close();
+        if (!out) return "mongrel_kv_io_error: write/close failed while exporting page";
+    }
+    const auto written_size = std::filesystem::file_size(dst, ec);
+    if (ec || written_size != bytes.size()) {
+        return "mongrel_kv_io_error: written export file size verification failed";
+    }
+    if (host_cache) host_cache->invalidate();
     return {};
 #endif
 }
