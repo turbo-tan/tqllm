@@ -98,6 +98,50 @@ void test_padded_slot() {
     check(!x3_body_parse(slot.data(), slot_b, R, C, v), "a width without a kernel is refused");
 }
 
+// The decode against one written bit by bit from the format: the kernels share their extraction, so they cannot check each other.
+void test_bitwise_reference(int K) {
+    constexpr int N = 128;
+    const int words = 16 * K, bits = 256 * K;
+    std::vector<uint16_t> buf(size_t(64) * size_t(words) + 2 * N, f32_to_fp16(1.0f));
+    for (size_t i = 0; i < size_t(64) * size_t(words); ++i) buf[i] = uint16_t(lcg() >> 16);
+    X3BodyView v;
+    check(x3_body_parse(buf.data(), buf.size() * 2u, N, N, v) && v.kh == 2 * K, "parse one block");
+    std::vector<float> W(size_t(N) * N);
+    x3_dequant_f32(v, W.data());
+    for (int axis = 0; axis < 2; ++axis)  // H128 is its own inverse
+        for (int l = 0; l < N; ++l)
+            for (int step = 1; step < N; step *= 2)
+                for (int i = 0; i < N; ++i)
+                    if (!(i & step)) {
+                        float & a = axis ? W[size_t(i) * N + size_t(l)] : W[size_t(l) * N + size_t(i)];
+                        float & b = axis ? W[size_t(i + step) * N + size_t(l)] : W[size_t(l) * N + size_t(i + step)];
+                        const float x = a, y = b;
+                        a = (x + y) * 0.70710678f;
+                        b = (x - y) * 0.70710678f;
+                    }
+    float worst = 0.0f;
+    for (int kb = 0; kb < 8; ++kb)
+        for (int nb = 0; nb < 8; ++nb) {
+            const uint16_t * tile = buf.data() + size_t(kb * 8 + nb) * size_t(words);
+            std::vector<float> want, got;
+            for (int t = 0; t < 256; ++t) {
+                uint32_t w = 0;
+                for (int b = 0; b < 16; ++b) {
+                    const int at = ((t + 1) * K - 16 + b + bits) % bits;
+                    const uint32_t ring = uint32_t(tile[at / 32 * 2]) | uint32_t(tile[at / 32 * 2 + 1]) << 16;
+                    w = w << 1 | (ring >> (31 - at % 32) & 1u);
+                }
+                w *= 0x83DCD12Du;
+                want.push_back((1024.0f + float((w & 255) + (w >> 8 & 255) + (w >> 16 & 255) + (w >> 24))) * 0.0067673f - 10.3828f);
+                got.push_back(W[size_t(nb * 16 + t % 16) * N + size_t(kb * 16 + t / 16)]);
+            }
+            std::sort(want.begin(), want.end());
+            std::sort(got.begin(), got.end());
+            for (size_t t = 0; t < 256; ++t) worst = std::max(worst, std::fabs(got[t] - want[t]));
+        }
+    check(worst < 0.02f, "decode == the bit-by-bit reference, K " + std::to_string(K) + ", worst " + std::to_string(worst));
+}
+
 void test_kh_vs_scalar(int kh, int m) {
     constexpr int R = 256, C = 256;
     const auto buf = make_random_x3_body(R, C, kh);
@@ -808,6 +852,7 @@ void test_pmoe_mix_coalesce() {
 int main() try {
     test_body_parse();
     test_padded_slot();
+    for (int K : {1, 2, 3, 4, 5, 6, 8}) test_bitwise_reference(K);
     for (int kh : {2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 16}) {
         for (int m : {1, 2, 3, 4, 5, 6, 7}) test_kh_vs_scalar(kh, m);
         test_dequant_f32(kh);

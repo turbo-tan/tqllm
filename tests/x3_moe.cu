@@ -971,7 +971,7 @@ int main(int argc, char ** argv) try {
             }
         }
         ck(cudaStreamSynchronize(s));
-        std::printf("x3_moe all codecs KH={3,4,5,6,7,8,10,12} wide==narrow bitwise + 18-round ring wrap: %d diffs (rel=%.2e)\n",
+        std::printf("x3_moe all codecs KH={3,4,5,6,7,8,10,12,16} wide==narrow bitwise + 18-round ring wrap: %d diffs (rel=%.2e)\n",
                     ring_diff, ring_max_rel);
         if (wf->has_matvec_ld()) {
             check(ring_diff == 0, "all-8 wide codecs bitwise equal to narrow pmoe across pinned ring wrap");
@@ -1128,6 +1128,10 @@ int main(int argc, char ** argv) try {
         cudaFree(dxb); cudaFree(dgb); cudaFree(dib);
     }
 
+    {   // The widths a caller names find their codec, 8 bits included: a miss reads every slot's header back from the card.
+        x3::XwBank b; b.codec_of[16] = 3; b.codec_of[4] = 1;
+        check(b.codec_at(16) == 3 && b.codec_at(4) == 1 && b.codec_at(17) == x3::XwBank::XW_NO_CODEC && b.codec_at(255) == x3::XwBank::XW_NO_CODEC, "codec of a named width");
+    }
     {   // Pure rule checks for narrow16 -> wide64 tail promotion (window.hpp).
         check(!x3::xw_pmoe_promote_narrow_tails(0, 0, 8, 36, 82), "tail_promote: zero tails");
         check(!x3::xw_pmoe_promote_narrow_tails(1, 0, 0, 36, 82), "tail_promote: zero w64_lim");
@@ -1725,11 +1729,11 @@ int main(int argc, char ** argv) try {
     {   // Padded slots (x3_record.hpp): a strided bank whose slots hold different widths, 1.0 bpw included. Every launch
         // equals the descriptor bank of the same experts bit for bit, whatever slot an expert sits in; every K1.0 output
         // is also checked against a host GEMV of its dequantised weights.
-        constexpr int KH[E] = {2, 5, 3, 4, 2, 5};
+        constexpr int KH[E] = {2, 5, 3, 4, 16, 5};
         const int slot_of[E] = {4, 0, 5, 2, 1, 3};
         for (const auto & dims : {std::array<int, 2>{512, 1024}, std::array<int, 2>{1024, 512}, std::array<int, 2>{384, 3072}}) {
             const int rows = dims[0], cols = dims[1];
-            const size_t slot_b = x3_padded_slot_bytes(rows, cols, 40);
+            const size_t slot_b = x3_padded_slot_bytes(rows, cols, 128);
             std::vector<char> recs, slots(size_t(E) * slot_b, char(0x5a));  // the unused tails stay 0x5a
             std::vector<uint8_t> layouts(E);
             for (int e = 0; e < E; ++e) {
