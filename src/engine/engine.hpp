@@ -278,6 +278,7 @@ struct Engine {
     virtual LoraAdapters * lora() { return nullptr; }         // nullptr: no runtime LoRA
     virtual const WeightViews * weight_views() const { return nullptr; }
     virtual void synchronize() = 0;
+    virtual std::vector<Model::RankDevice> rank_devices() const { return {}; }
     virtual uint32_t layers() const = 0;
     virtual uint32_t hidden() const = 0;
     virtual uint32_t vocab() const = 0;

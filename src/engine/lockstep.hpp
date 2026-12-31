@@ -339,6 +339,7 @@ public:
     const float * verify_logits() const override { return e_->verify_logits(); }
     void set_full_logits(bool b) override { call(lockstep::Writer(lockstep::Op::full_logits).put(uint8_t(b))); e_->set_full_logits(b); }
     void synchronize() override { e_->synchronize(); }
+    std::vector<Model::RankDevice> rank_devices() const override { return e_->rank_devices(); }
     uint32_t layers() const override { return e_->layers(); }
     uint32_t hidden() const override { return e_->hidden(); }
     uint32_t vocab() const override { return e_->vocab(); }

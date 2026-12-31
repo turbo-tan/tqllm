@@ -56,6 +56,23 @@ void run_pair_test(const std::vector<int> & devices, const char * label) {
     auto comms = TpComm::make_inproc(devices);
     check(comms.size() == 2 && comms[0]->rank() == 0 && comms[1]->rank() == 1, "two endpoints");
     check(comms[0]->world() == 2 && comms[0]->local_ranks() == 2, "local_ranks matches world");
+    for (int r = 0; r < 2; ++r) {
+        const auto & ranks = comms[size_t(r)]->ranks();
+        check(ranks.size() == 2, "inproc two rank infos");
+        if (ranks.size() == 2) {
+            check(ranks[0].rank == 0 && ranks[1].rank == 1, "inproc rank indices");
+            check(!ranks[0].host.empty() && ranks[0].host == ranks[1].host, "inproc rank hosts");
+            check(!ranks[0].bus.empty() && !ranks[1].bus.empty(), "inproc rank PCI bus IDs");
+            check(!ranks[0].name.empty() && !ranks[1].name.empty(), "inproc rank device names");
+            check(ranks[0].total_bytes > 0 && ranks[1].total_bytes > 0, "inproc rank total VRAM");
+            if (devices[0] != devices[1]) check(ranks[0].bus != ranks[1].bus, "distinct GPUs report distinct PCI bus IDs");
+        }
+        comms[size_t(r)]->set_layer_range(0, 0, 14);
+        comms[size_t(r)]->set_layer_range(1, 14, 40);
+        check(comms[size_t(r)]->ranks()[0].layer_start == 0 && comms[size_t(r)]->ranks()[0].layer_end == 14 &&
+              comms[size_t(r)]->ranks()[1].layer_start == 14 && comms[size_t(r)]->ranks()[1].layer_end == 40,
+              "inproc layer ranges stored on TpComm ranks");
+    }
 
     std::atomic<int> peer_failures{0};
     auto worker = [&](int rank) {

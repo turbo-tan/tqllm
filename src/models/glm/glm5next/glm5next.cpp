@@ -221,6 +221,9 @@ public:
     }
     const float * logits() const override { return logits_.as<float>() + size_t(last_rows_ - 1) * vocab_; }
     void synchronize() override { ck(cudaStreamSynchronize(stream_)); }
+    std::vector<Model::RankDevice> rank_devices() const override {
+        return tp_ ? tp_->ranks() : std::vector<Model::RankDevice>{};
+    }
     uint32_t layers() const override { return uint32_t(L_.size()); }
     uint32_t hidden() const override { return uint32_t(H_); }
     uint32_t vocab() const override { return uint32_t(vocab_); }

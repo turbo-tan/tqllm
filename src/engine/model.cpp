@@ -259,6 +259,7 @@ std::vector<uint32_t> Model::generate_spec(const std::vector<uint32_t> & prompt,
     return impl_->e->generate_spec(prompt, count, draft, stats);
 }
 uint32_t Model::layers() const { return impl_->e->layers(); }
+std::vector<Model::RankDevice> Model::rank_devices() const { return impl_->e->rank_devices(); }
 uint32_t Model::hidden_size() const { return impl_->e->hidden(); }
 uint32_t Model::vocab_size() const { return impl_->e->vocab(); }
 

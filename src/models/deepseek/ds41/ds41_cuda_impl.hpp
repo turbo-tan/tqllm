@@ -403,6 +403,7 @@ struct Ds41Cuda final : Engine, MemoryLoans, ChunkedPrefill {
     const float *logits() const override { return scores; }
     const float *verify_logits() const override { return tp ? nullptr : scores; }  // [n][vocab] of the last verify
     void synchronize() override;
+    std::vector<Model::RankDevice> rank_devices() const override;
     void synchronize_blocking(const char *what);
     uint32_t layers() const override { return cfg.n_layer; }
     uint32_t hidden() const override { return cfg.hidden; }

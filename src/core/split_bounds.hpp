@@ -68,6 +68,7 @@ inline std::vector<LayerRange> agree_split(TpComm & tp, const std::vector<uint64
         tp.ctl_recv(bounds.data(), bounds.size() * sizeof(uint32_t));
     }
     const auto ranges = split_ranges(layers, world, bounds);
+    for (int r = 0; r < world; ++r) tp.set_layer_range(r, ranges[size_t(r)].lo, ranges[size_t(r)].hi);
     if (tp.rank() == 0) {
         for (int r = 0; r < world; ++r) {
             uint64_t c = 0;

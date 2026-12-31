@@ -31,7 +31,6 @@
 #include "kv_store.hpp"
 #include "load_guard.hpp"
 #include "device_free.hpp"
-#include "layer_split.hpp"
 #include "vision_plan.hpp"
 #include "mmproj_compat.hpp"
 
@@ -999,55 +998,56 @@ int main(int argc, char ** argv) {
         std::unique_ptr<tqserve::Monitor> monitor;
         std::unique_ptr<tqserve::MonitorServer> monitor_server;
         {
-            char hostname[256]{}; ::gethostname(hostname, sizeof(hostname) - 1);
+            tqnet::startup();
+            char hostname[256]{};
+            if (::gethostname(hostname, sizeof(hostname) - 1) != 0) hostname[0] = '\0';
             std::string pci, dev_name;
+            uint64_t dev_total_bytes = 0;
 #if TQLLM_WITH_CUDA || TQLLM_WITH_DEVICE_TELEMETRY
-            auto probe_dev = [](int dev, std::string & bus, std::string & dname) {
+            int device = 0;
+            if (cudaGetDevice(&device) == cudaSuccess) {
                 auto bounded = [](const char * s, size_t cap) { return std::string(s, size_t(std::find(s, s + cap, '\0') - s)); };
                 char buf[32]{};
-                if (cudaDeviceGetPCIBusId(buf, sizeof(buf), dev) == cudaSuccess) bus = bounded(buf, sizeof(buf));
+                if (cudaDeviceGetPCIBusId(buf, sizeof(buf), device) == cudaSuccess) pci = bounded(buf, sizeof(buf));
                 else (void) cudaGetLastError();
                 cudaDeviceProp prop{};
-                if (cudaGetDeviceProperties(&prop, dev) == cudaSuccess) dname = bounded(prop.name, sizeof(prop.name));
-                else (void) cudaGetLastError();
-            };
-            int device = 0;
-            if (cudaGetDevice(&device) == cudaSuccess) probe_dev(device, pci, dev_name);
-            else (void) cudaGetLastError();
+                if (cudaGetDeviceProperties(&prop, device) == cudaSuccess) {
+                    dev_name = bounded(prop.name, sizeof(prop.name));
+                    dev_total_bytes = uint64_t(prop.totalGlobalMem);
+                } else (void) cudaGetLastError();
+            } else (void) cudaGetLastError();
 #endif
             monitor = std::make_unique<tqserve::Monitor>(tqserve::Monitor::Info{name, TQLLM_COMMIT, hostname, pci, slot_context, np});
             std::vector<std::string> peer_labels;
             for (const auto & peer : peers) peer_labels.push_back(peer.host + ":" + std::to_string(peer.port));
             std::vector<tqserve::Monitor::ClusterDevice> devices;
-            if (engine.split_layers) {
-                int world = engine.tp_world;
-                bool inproc = false;
-#if TQLLM_WITH_CUDA || TQLLM_WITH_DEVICE_TELEMETRY
-                if (!engine.tp_explicit && world < 2) {
-                    int visible = 0;
-                    if (cudaGetDeviceCount(&visible) == cudaSuccess && visible >= 2) {
-                        world = tqllm::inproc_split_world(visible, engine.split_at.size());
-                        inproc = true;
-                    } else (void) cudaGetLastError();
-                }
-#endif
-                for (int rank = 0; rank < world; ++rank) {
-                    tqserve::Monitor::ClusterDevice entry{};
-                    entry.rank = rank;
-                    if (rank == engine.tp_rank) { entry.bus = pci; entry.name = dev_name; }
-#if TQLLM_WITH_CUDA || TQLLM_WITH_DEVICE_TELEMETRY
-                    if (inproc) probe_dev(rank, entry.bus, entry.name);
-#endif
-                    if (rank == 0) entry.layer_start = 0;
-                    else if (size_t(rank - 1) < engine.split_at.size()) entry.layer_start = engine.split_at[size_t(rank - 1)];
-                    if (size_t(rank) < engine.split_at.size()) entry.layer_end = engine.split_at[size_t(rank)];
+            if (const auto rank_devs = model.rank_devices(); !rank_devs.empty()) {
+                devices.reserve(rank_devs.size());
+                for (const auto & rd : rank_devs) {
+                    tqserve::Monitor::ClusterDevice entry;
+                    entry.rank = rd.rank; entry.bus = rd.bus; entry.host = rd.host; entry.name = rd.name;
+                    entry.layer_start = rd.layer_start; entry.layer_end = rd.layer_end;
+                    if (rd.total_bytes > 0) entry.total_bytes = double(rd.total_bytes);
+                    if (entry.rank == engine.tp_rank) {
+                        if (entry.bus.empty()) entry.bus = pci;
+                        if (entry.name.empty()) entry.name = dev_name;
+                        if (entry.host.empty()) entry.host = hostname;
+                        if (!entry.total_bytes && dev_total_bytes > 0) entry.total_bytes = double(dev_total_bytes);
+                    }
                     devices.push_back(std::move(entry));
                 }
             } else if (!pci.empty()) {
-                devices.push_back({engine.tp_rank, pci});
+                devices.push_back({engine.tp_rank, pci, std::nullopt, std::nullopt, dev_name, std::nullopt,
+                                   dev_total_bytes > 0 ? std::optional<double>(double(dev_total_bytes)) : std::nullopt, hostname});
             }
+            std::vector<tqserve::MonitorHost::DeviceTarget> local_targets;
+            if (!pci.empty()) local_targets.push_back({pci, dev_name});
+            for (const auto & d : devices)
+                if (!d.bus.empty() && tqserve::is_local_host(hostname, d.host)) local_targets.push_back({d.bus, d.name});
             monitor->cluster(std::move(peer_labels), std::move(devices));
-            monitor_server = std::make_unique<tqserve::MonitorServer>(*monitor, host, uint16_t(monitor_port), api_key, pci, uint16_t(port), monitor_port && monitor_port != port, dev_name);
+            monitor_server = std::make_unique<tqserve::MonitorServer>(
+                *monitor, host, uint16_t(monitor_port), api_key, std::move(local_targets),
+                uint16_t(port), monitor_port && monitor_port != port, dev_name, pci);
             std::cerr << "tqserve: tqChat  http://" << host << ':' << port << "/\n";
             std::cerr << "tqserve: monitor http://" << host << ':' << (monitor_port ? monitor_port : port) << "/monitor (read-only)\n";
         }
