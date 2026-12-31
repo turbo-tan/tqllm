@@ -2,6 +2,7 @@
 #include "core/attention_gen.cuh"
 #include "core/attn_volta.cuh"
 #include "core/fp8_gemm.cuh"
+#include "core/graph_lifetime_hooks.hpp"
 #include "device_caps.hpp"
 #include "engine/registry.hpp"
 #include "experts/moe_kernels.cuh"
@@ -1035,7 +1036,7 @@ void test_gdn() {
             tqllm_cuda::fn_gdn(d_qkv.p, d_a.p, d_b.p, d_na.p, d_bi.p, d_st.p, cap_s.p, cap_o.p,
                                KH, VH, D, 4, 1e-6f, nullptr, false, true);
             if (cudaStreamEndCapture(cudaStreamPerThread, &g) != cudaSuccess) return;
-            if (cudaGraphInstantiate(&exec, g, 0) != cudaSuccess) {
+            if (tqllm::graph_exec_instantiate(&exec, g, 0) != cudaSuccess) {
                 (void) cudaGraphDestroy(g);
                 return;
             }
@@ -1062,8 +1063,41 @@ void test_gdn() {
             const uint32_t raw_p = 0x7F7F7F7Fu;
             std::memcpy(&pbits, &raw_p, sizeof(pbits));
             for (float v : hp) check(v == pbits, "captured GDN workspace was freed and reused");
-            (void) cudaGraphExecDestroy(exec);
+            const size_t bytes_before_destroy = tqllm_cuda::fn_gdn_workspace_bytes();
+            (void) tqllm::graph_exec_destroy(exec);
+            check(tqllm_cuda::fn_gdn_workspace_bytes() + (size_t(3) << 19) * sizeof(float) == bytes_before_destroy,
+                  "destroying the graph exec releases the captured GDN workspace");
         }
+    }
+
+    // Captured GDN buffers are released with their graph exec across repeating connection threads (no pin growth).
+    {
+        const size_t decode_bytes = (size_t(3) << 19) * sizeof(float);
+        tqllm_cuda::fn_gdn_release_workspaces();
+        const size_t before = tqllm_cuda::fn_gdn_workspace_bytes();
+        int cur = 0;
+        ck(cudaGetDevice(&cur), "gdn capture-cycle getDevice");
+        const int dev = cur;
+        for (int iter = 0; iter < 8; ++iter) {
+            std::thread t([&] {
+                if (cudaSetDevice(dev) != cudaSuccess) return;
+                tqllm_cuda::fn_gdn(d_qkv.p, d_a.p, d_b.p, d_na.p, d_bi.p, d_st.p, d_nx.p, d_out.p,
+                                   KH, VH, D, 4, 1e-6f, nullptr, false, true);
+                if (cudaStreamSynchronize(cudaStreamPerThread) != cudaSuccess) return;
+                cudaGraph_t g = nullptr;
+                cudaGraphExec_t e = nullptr;
+                if (cudaStreamBeginCapture(cudaStreamPerThread, cudaStreamCaptureModeThreadLocal) != cudaSuccess) return;
+                tqllm_cuda::fn_gdn(d_qkv.p, d_a.p, d_b.p, d_na.p, d_bi.p, d_st.p, d_nx.p, d_out.p,
+                                   KH, VH, D, 4, 1e-6f, nullptr, false, true);
+                if (cudaStreamEndCapture(cudaStreamPerThread, &g) != cudaSuccess) return;
+                if (tqllm::graph_exec_instantiate(&e, g, 0) == cudaSuccess) (void) tqllm::graph_exec_destroy(e);
+                if (g) (void) cudaGraphDestroy(g);
+                if (cudaStreamSynchronize(cudaStreamPerThread) != cudaSuccess) return;
+            });
+            t.join();
+        }
+        check(tqllm_cuda::fn_gdn_workspace_bytes() <= before + decode_bytes,
+              "repeated connection threads must not accumulate pinned GDN workspaces");
     }
 
     tqllm_cuda::fn_gdn_release_workspaces();

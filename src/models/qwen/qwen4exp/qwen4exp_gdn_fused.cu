@@ -1,4 +1,5 @@
 #include "core/device_caps.hpp"
+#include "core/graph_lifetime_hooks.hpp"
 #include "common.cuh"
 #include "decode_rules.hpp"
 #include "device_caps.hpp"
@@ -671,6 +672,9 @@ struct GdnBuf {
     bool captured = false;
 };
 
+thread_local std::vector<float *> g_gdn_capture_pending;
+thread_local bool g_gdn_capture_open = false;
+
 const std::thread::id g_gdn_main_thread = std::this_thread::get_id();
 uint64_t gdn_thread_id() noexcept;
 
@@ -706,12 +710,20 @@ struct GdnWsPool {
     struct Slot {
         GdnBuf decode_work, work, wbuf;
     };
+    struct CapturedBuf {
+        float * p = nullptr;
+        size_t cap = 0;
+        int dev = 0;
+        int refs = 0;             // live cudaGraphExec_t objects referencing p
+        GdnBuf * owner = nullptr; // slot buffer still owning p (null once detached/pinned)
+    };
     std::mutex mu;
     std::map<Key, Slot> slots;
 #if !defined(__CUDACC__)
     std::map<int, std::vector<float *>> reserved_decode;  // pre-allocated kGdnDecodeFloats per device for side-stream capture
 #endif
-    std::vector<std::pair<float *, size_t>> pinned;
+    std::map<float *, CapturedBuf> captured_bufs;
+    std::map<cudaGraphExec_t, std::vector<float *>> exec_bufs;
 
     static cudaStream_t canonical_stream(cudaStream_t s) noexcept {
 #if defined(CUDA_API_PER_THREAD_DEFAULT_STREAM) || !defined(__CUDACC__)
@@ -753,6 +765,134 @@ struct GdnWsPool {
         if (cudaFree(p) != cudaSuccess) (void) cudaGetLastError();
     }
 
+    void pin_buffer(int dev, float * p, size_t cap) noexcept {
+        if (!p) return;
+        try {
+            std::lock_guard<std::mutex> lk(mu);
+            auto it = captured_bufs.find(p);
+            if (it == captured_bufs.end()) {
+                captured_bufs.emplace(p, CapturedBuf{p, cap, dev, 0, nullptr});
+            } else {
+                it->second.owner = nullptr;
+                it->second.cap = std::max(it->second.cap, cap);
+                it->second.dev = dev;
+            }
+        } catch (...) {
+        }
+    }
+
+    void track_capture_locked(GdnBuf & b, int dev) {
+        if (!b.p) return;
+        auto it = captured_bufs.find(b.p);
+        if (it == captured_bufs.end()) {
+            it = captured_bufs.emplace(b.p, CapturedBuf{b.p, b.cap, dev, 0, &b}).first;
+        } else {
+            it->second.owner = &b;
+            it->second.cap = std::max(it->second.cap, b.cap);
+            it->second.dev = dev;
+        }
+        if (!g_gdn_capture_open) {
+            g_gdn_capture_pending.clear();
+            g_gdn_capture_open = true;
+        }
+        if (std::find(g_gdn_capture_pending.begin(), g_gdn_capture_pending.end(), b.p) ==
+            g_gdn_capture_pending.end())
+            g_gdn_capture_pending.push_back(b.p);
+    }
+
+    void detach_slot_buf_locked(GdnBuf & b, int dev) {
+        if (!b.p) return;
+        auto it = captured_bufs.find(b.p);
+        if (it != captured_bufs.end()) {
+            it->second.owner = nullptr;
+            it->second.cap = std::max(it->second.cap, b.cap);
+            it->second.dev = dev;
+        } else {
+            captured_bufs.emplace(b.p, CapturedBuf{b.p, b.cap, dev, 0, nullptr});
+        }
+        b = {};
+    }
+
+    void free_detached(const std::vector<CapturedBuf> & bufs) noexcept {
+        if (bufs.empty()) return;
+        int cur_dev = -1;
+        const bool have_dev = (cudaGetDevice(&cur_dev) == cudaSuccess);
+        if (!have_dev) (void) cudaGetLastError();
+        std::vector<int> devs;
+        for (const auto & b : bufs)
+            if (std::find(devs.begin(), devs.end(), b.dev) == devs.end()) devs.push_back(b.dev);
+        for (int dev : devs) {
+            if (cudaSetDevice(dev) != cudaSuccess) {
+                (void) cudaGetLastError();
+                for (const auto & b : bufs)
+                    if (b.dev == dev) pin_buffer(dev, b.p, b.cap);
+                continue;
+            }
+            bool ok = false;
+            {
+                GdnScopedRelaxedCapture relaxed;
+                ok = (cudaDeviceSynchronize() == cudaSuccess);
+                if (!ok) (void) cudaGetLastError();
+            }
+            for (const auto & b : bufs) {
+                if (b.dev != dev) continue;
+                if (ok) free_buf(b.p);
+                else pin_buffer(dev, b.p, b.cap);
+            }
+        }
+        if (have_dev) (void) cudaSetDevice(cur_dev);
+    }
+
+    void attach_pending(cudaGraphExec_t exec) noexcept {
+        if (!exec) return;
+        try {
+            std::lock_guard<std::mutex> lk(mu);
+            auto & list = exec_bufs[exec];
+            for (float * p : g_gdn_capture_pending) {
+                auto it = captured_bufs.find(p);
+                if (it == captured_bufs.end()) continue;
+                if (std::find(list.begin(), list.end(), p) == list.end()) {
+                    list.push_back(p);
+                    ++it->second.refs;
+                }
+            }
+        } catch (...) {
+        }
+        g_gdn_capture_pending.clear();
+        g_gdn_capture_open = false;
+    }
+
+    void detach_exec(cudaGraphExec_t exec) noexcept {
+        if (!exec) return;
+        std::vector<CapturedBuf> to_free;
+        try {
+            std::lock_guard<std::mutex> lk(mu);
+            auto it = exec_bufs.find(exec);
+            if (it == exec_bufs.end()) return;
+            for (float * p : it->second) {
+                auto bi = captured_bufs.find(p);
+                if (bi == captured_bufs.end()) continue;
+                if (--bi->second.refs > 0) continue;
+                if (bi->second.owner) {
+                    const bool pending =
+                        std::find(g_gdn_capture_pending.begin(), g_gdn_capture_pending.end(), p) !=
+                        g_gdn_capture_pending.end();
+                    if (!pending) {
+                        bi->second.owner->captured = false;
+                        captured_bufs.erase(bi);
+                    }
+                } else {
+                    to_free.push_back(bi->second);
+                    captured_bufs.erase(bi);
+                }
+            }
+            exec_bufs.erase(it);
+        } catch (...) {
+            return;
+        }
+        free_detached(to_free);
+    }
+
     void ensure_decode_reserve(int dev, cudaStream_t s) {
 #if defined(__CUDACC__)
         (void) dev;
@@ -786,7 +926,10 @@ struct GdnWsPool {
                 std::lock_guard<std::mutex> lk(mu);
                 Slot & slot = slots[key];
                 if (slot.decode_work.p && need <= slot.decode_work.cap) {
-                    if (capturing) slot.decode_work.captured = true;
+                    if (capturing) {
+                        slot.decode_work.captured = true;
+                        track_capture_locked(slot.decode_work, dev);
+                    }
                     return slot.decode_work.p;
                 }
 #if !defined(__CUDACC__)
@@ -797,6 +940,7 @@ struct GdnWsPool {
                         slot.decode_work.cap = kGdnDecodeFloats;
                         slot.decode_work.captured = capturing;
                         res.pop_back();
+                        if (capturing) track_capture_locked(slot.decode_work, dev);
                         return slot.decode_work.p;
                     }
                     if (capturing) return nullptr;
@@ -811,9 +955,13 @@ struct GdnWsPool {
                 Slot & slot = slots[key];
                 if (!slot.decode_work.p) {
                     slot.decode_work = {fresh, kGdnDecodeFloats, capturing};
+                    if (capturing) track_capture_locked(slot.decode_work, dev);
                     return fresh;
                 }
-                if (capturing) slot.decode_work.captured = true;
+                if (capturing) {
+                    slot.decode_work.captured = true;
+                    track_capture_locked(slot.decode_work, dev);
+                }
                 ret = slot.decode_work.p;
             }
             free_buf(fresh);
@@ -827,7 +975,10 @@ struct GdnWsPool {
             Slot & slot = slots[key];
             GdnBuf & b = is_wbuf ? slot.wbuf : slot.work;
             if (b.p && need <= b.cap) {
-                if (capturing) b.captured = true;
+                if (capturing) {
+                    b.captured = true;
+                    track_capture_locked(b, dev);
+                }
                 return b.p;
             }
 #if !defined(__CUDACC__)
@@ -835,12 +986,12 @@ struct GdnWsPool {
 #endif
             if (b.p) {
                 if (capturing || b.captured) {
-                    pinned.push_back({b.p, b.cap});
+                    detach_slot_buf_locked(b, dev);
                 } else {
                     old_p = b.p;
                     old_cap = b.cap;
+                    b = {};
                 }
-                b = {};
             }
         }
         if (old_p) {
@@ -853,8 +1004,7 @@ struct GdnWsPool {
             if (synced) {
                 free_buf(old_p);
             } else {
-                std::lock_guard<std::mutex> lk(mu);
-                pinned.push_back({old_p, old_cap});
+                pin_buffer(dev, old_p, old_cap);
             }
         }
         float * fresh = nullptr;
@@ -865,11 +1015,15 @@ struct GdnWsPool {
             Slot & slot = slots[key];
             GdnBuf & b = is_wbuf ? slot.wbuf : slot.work;
             if (b.cap < need) {
-                if (b.p) pinned.push_back({b.p, b.cap});
+                if (b.p) detach_slot_buf_locked(b, dev);
                 b = {fresh, need, capturing};
+                if (capturing) track_capture_locked(b, dev);
                 return fresh;
             }
-            if (capturing) b.captured = true;
+            if (capturing) {
+                b.captured = true;
+                track_capture_locked(b, dev);
+            }
             ret = b.p;
         }
         free_buf(fresh);
@@ -883,7 +1037,8 @@ struct GdnWsPool {
 #if !defined(__CUDACC__)
         for (const auto & kv : reserved_decode) floats += kv.second.size() * kGdnDecodeFloats;
 #endif
-        for (const auto & kv : pinned) floats += kv.second;
+        for (const auto & kv : captured_bufs)
+            if (!kv.second.owner) floats += kv.second.cap;
         return floats * sizeof(float);
     }
 
@@ -903,7 +1058,8 @@ struct GdnWsPool {
             if (!need_sync) {
                 for (GdnBuf * b : {&it->second.work, &it->second.wbuf}) {
                     if (!b->p) continue;
-                    pinned.push_back({b->p, b->cap});
+                    if (b->captured) detach_slot_buf_locked(*b, dev);
+                    else pin_buffer(dev, b->p, b->cap);
                     *b = {};
                 }
                 if (!it->second.decode_work.p && !it->second.work.p && !it->second.wbuf.p) slots.erase(it);
@@ -925,7 +1081,7 @@ struct GdnWsPool {
             if (it != slots.end()) {
                 for (GdnBuf * b : {&it->second.work, &it->second.wbuf}) {
                     if (!b->p) continue;
-                    if (b->captured) pinned.push_back({b->p, b->cap});
+                    if (b->captured) detach_slot_buf_locked(*b, dev);
                     else to_free[n_free++] = b->p;
                     *b = {};
                 }
@@ -964,8 +1120,22 @@ struct GdnWsPool {
                 p.stream = it->first.stream;
                 for (GdnBuf * b : {&it->second.decode_work, &it->second.work, &it->second.wbuf}) {
                     if (!b->p) continue;
+                    auto bi = captured_bufs.find(b->p);
+                    if (bi != captured_bufs.end()) {
+                        bi->second.owner = nullptr;
+                        bi->second.dev = p.dev;
+                        bi->second.cap = std::max(bi->second.cap, b->cap);
+                        if (bi->second.refs == 0) {
+                            p.ptrs[p.count] = b->p;
+                            p.caps[p.count] = b->cap;
+                            ++p.count;
+                            captured_bufs.erase(bi);
+                        }
+                        *b = {};
+                        continue;
+                    }
                     if (b->captured) {
-                        pinned.push_back({b->p, b->cap});
+                        captured_bufs.emplace(b->p, CapturedBuf{b->p, b->cap, p.dev, 0, nullptr});
                     } else {
                         p.ptrs[p.count] = b->p;
                         p.caps[p.count] = b->cap;
@@ -995,11 +1165,7 @@ struct GdnWsPool {
                 if (ok) {
                     free_buf(p.ptrs[i]);
                 } else {
-                    try {
-                        std::lock_guard<std::mutex> lk(mu);
-                        pinned.push_back({p.ptrs[i], p.caps[i]});
-                    } catch (...) {
-                    }
+                    pin_buffer(p.dev, p.ptrs[i], p.caps[i]);
                 }
             }
         }
@@ -1007,9 +1173,29 @@ struct GdnWsPool {
     }
 };
 
+GdnWsPool & gdn_ws_pool();
+
+void gdn_graph_exec_attached(cudaGraphExec_t exec) noexcept {
+    try {
+        gdn_ws_pool().attach_pending(exec);
+    } catch (...) {
+    }
+}
+
+void gdn_graph_exec_destroyed(cudaGraphExec_t exec) noexcept {
+    try {
+        gdn_ws_pool().detach_exec(exec);
+    } catch (...) {
+    }
+}
+
 GdnWsPool & gdn_ws_pool() {
     // Intentionally leaked: freeing GPU allocations in a static destructor can run after the runtime is gone.
-    static GdnWsPool * pool = new GdnWsPool;
+    static GdnWsPool * pool = [] {
+        GdnWsPool * p = new GdnWsPool;
+        tqllm::register_graph_exec_hooks(&gdn_graph_exec_attached, &gdn_graph_exec_destroyed);
+        return p;
+    }();
     return *pool;
 }
 

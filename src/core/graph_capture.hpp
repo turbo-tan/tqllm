@@ -1,5 +1,6 @@
 #pragma once
 #include <cuda_runtime.h>
+#include "graph_lifetime_hooks.hpp"
 
 #include <cstddef>
 #include <memory>
@@ -16,7 +17,7 @@ struct GraphCaptureError : std::runtime_error {
 
 struct GraphExecFree {
     void operator()(cudaGraphExec_t e) const noexcept {
-        if (e) (void) cudaGraphExecDestroy(e);
+        if (e) (void) tqllm::graph_exec_destroy(e);
     }
 };
 using GraphExec = std::unique_ptr<std::remove_pointer_t<cudaGraphExec_t>, GraphExecFree>;
@@ -62,7 +63,7 @@ cudaGraphExec_t instantiate_graph(cudaGraph_t g, Create create, Destroy destroy)
 }
 inline cudaGraphExec_t instantiate_graph(cudaGraph_t g) {
     return instantiate_graph(g, [](cudaGraphExec_t * out, cudaGraph_t graph) {
-        return cudaGraphInstantiate(out, graph, 0);
+        return tqllm::graph_exec_instantiate(out, graph, 0);
     }, [](cudaGraph_t graph) { return cudaGraphDestroy(graph); });
 }
 
