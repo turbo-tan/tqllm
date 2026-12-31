@@ -5,6 +5,8 @@ x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest rele
 
 ## Unreleased
 
+- `relbench.py --url` now records `gpu_name` as `"unknown"` instead of reporting the client's first GPU.
+  The `--gpu` label is preserved (#795).
 - The Flash-Next prefill log now labels the GB of experts to stream as a plan estimate (#786).
 
 ## 3.9.0 (2026-12-29)
