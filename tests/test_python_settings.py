@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "python"))
-from tqllm import settings  # noqa: E402
+from tqllm import cli, settings  # noqa: E402
 
 
 class Settings(unittest.TestCase):
@@ -96,7 +96,7 @@ class Settings(unittest.TestCase):
                 text = text.replace(line, line[2:], 1)
         self.write(text)
         out = settings.read()
-        self.assertEqual(out["model"], "YTan2000/Qwen3.8-27B-TQ3_4S/Qwen3.8-27B-TQ3_4S.gguf")
+        self.assertEqual(out["model"], f"{cli.TQ34S_REPO}/{cli.TQ34S}")
         self.assertEqual(out["drafter"], "/home/me/models/my-drafter.gguf")
         self.assertEqual(out["draft_vocab"], "/home/me/models/atx_65536.txt")
         self.assertEqual(out["context"], 65536)
