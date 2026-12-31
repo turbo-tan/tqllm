@@ -921,6 +921,14 @@ struct Ds41Cuda final : Engine, MemoryLoans, ChunkedPrefill {
     static void *a8_ws_or_null(void *ws, size_t cap, size_t need, cudaStream_t stream) {
         return tqllm::a8_ws_or_null(ws, cap, need, stream, "deepseek41");
     }
+    const WeightFormat *oa_grouped_a8_fmt(const Ds41Layer &w, int n = 1) const {
+        if (cfg.o_groups <= 1 || int(w.oa.groups.size()) != cfg.o_groups || n <= 0) return nullptr;
+        const WeightFormat *fmt = w.oa.groups[0].fmt;
+        return (fmt && fmt->has_a8() && n <= fmt->max_matvec_cols() &&
+                fmt->grouped_slices_a8_supported(w.oa.groups.data(), cfg.o_groups))
+                   ? fmt
+                   : nullptr;
+    }
     bool a8_exp_ws_fits(int n) const {
         const auto need = tqllm::a8_expert_ws_need(a8_exp_fmt, a8_exp_fmt, cfg.hidden, cfg.ff_exp,
                                                    {nullptr, nullptr, nullptr, n, cfg.n_experts_used}, /*paired=*/true);
@@ -1074,6 +1082,7 @@ struct Ds41Cuda final : Engine, MemoryLoans, ChunkedPrefill {
     }
     void stage_moe_route_d2h(const __half *xh, int n, bool copy_cpu_x);
     bool run_graphed_layer_pre(const Ds41Layer &w, int layer, int pos, int n);
+    bool can_graph_oa(const Ds41Layer &w, int n, const int *group_map) const;
     bool can_graph_decode_layer(const Ds41Layer &w, int layer, int pos) const;
     bool can_graph_verify_layer(const Ds41Layer &w, int layer, int pos, int n) const;
     void forward_decode_layer_graphed(const Ds41Layer &w, int layer, int pos);

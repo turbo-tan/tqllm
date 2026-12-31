@@ -216,5 +216,39 @@ int main() {
         std::fputs("FITQ 2.0 v2_expert_flat_extra_bytes did not reject oversized assignment count\n", stderr);
         return 1;
     }
+    // FITQ 2.0 grouped_slices_project_a8 workspace rules: monotonicity over 1..64, clamp past 8, invalid bounds -> 0.
+    if (v2_grouped_slices_workspace_bytes(128, 128, 1, 1) != 0u ||
+        v2_grouped_slices_workspace_bytes(128, 128, kV2MaxGroupedSlices + 1, 1) != 0u ||
+        v2_grouped_slices_workspace_bytes(120, 128, 2, 1) != 0u ||
+        v2_grouped_slices_workspace_bytes(128, 120, 2, 1) != 0u ||
+        v2_grouped_slices_workspace_bytes(128, 128, 2, 0) != 0u ||
+        v2_grouped_slices_workspace_bytes(128, 128, 2, 1, 32u << 8) != 0u) {
+        std::fputs("FITQ 2.0 v2_grouped_slices_workspace_bytes failed invalid-argument checks\n", stderr);
+        return 1;
+    }
+    for (int groups : {2, 8, kV2MaxGroupedSlices}) {
+        for (int rows : {128, 1024}) {
+            for (int cols : {512, 2048, 4096}) {
+                for (bool plain8 : {false, true}) {
+                    for (uint32_t layout : {7u, 7u | (7u << 8)}) {
+                        size_t prev = 0;
+                        for (int n : {1, 2, 4, 6, 8, 9, 64, std::numeric_limits<int>::max()}) {
+                            const size_t ws = v2_grouped_slices_workspace_bytes(rows, cols, groups, n, layout, plain8);
+                            if (ws == 0u || ws < prev) {
+                                std::fprintf(stderr, "FITQ 2.0 grouped workspace non-monotonic g=%d r=%d c=%d n=%d\n",
+                                             groups, rows, cols, n);
+                                return 1;
+                            }
+                            if (n > 8 && ws != v2_grouped_slices_workspace_bytes(rows, cols, groups, 8, layout, plain8)) {
+                                std::fputs("FITQ 2.0 grouped workspace did not clamp past n=8\n", stderr);
+                                return 1;
+                            }
+                            prev = ws;
+                        }
+                    }
+                }
+            }
+        }
+    }
     return 0;
 }

@@ -755,7 +755,7 @@ void test_decode_fused_norot_and_splitk() {
                 DevBuf<char> dy_fused(off + out_b + guard_b), dy_ref(out_b);
                 ck(cudaMemset(dy_fused.p, 0xA5, off + out_b + guard_b));
                 fmt->project_a8(m, nullptr, dy_fused.p + off, mode, n, nullptr, nullptr, &sh);
-                mma(m, sh, n, 8, 1, dacc.p, nullptr, mode, nullptr);
+                mma(m, sh, n, 8, 1, dacc.p, nullptr, mode, nullptr, nullptr);
                 v2_epilogue(m, dacc.p, dy_ref.p, mode, n, 1, nullptr);
                 ck(cudaDeviceSynchronize());
                 std::vector<char> hall(off + out_b + guard_b), hr(out_b);

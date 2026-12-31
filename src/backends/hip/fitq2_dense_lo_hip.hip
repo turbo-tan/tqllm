@@ -3,10 +3,10 @@
 
 namespace tqllm::fitq {
 
-#define TQLLM_HIP_FITQ2_DENSE(fn, code)                                                        \
-    void fn(const Mat & m, A8Act act, int tokens, int tile, int splits, float * accum,         \
-            void * out, A8OutMode mode, cudaStream_t s) {                                      \
-        hip_detail::launch_v2_dense_hip<code>(m, act, tokens, tile, splits, accum, out, mode, s); \
+#define TQLLM_HIP_FITQ2_DENSE(fn, code)                                                              \
+    void fn(const Mat & m, A8Act act, int tokens, int tile, int splits, float * accum,               \
+            void * out, A8OutMode mode, cudaStream_t s, const V2DenseSlices * slices) {              \
+        hip_detail::launch_v2_dense_hip<code>(m, act, tokens, tile, splits, accum, out, mode, s, slices); \
     }
 
 TQLLM_HIP_FITQ2_DENSE(v2_mma_fq0p5,  kFitqCodeFq0p5)
