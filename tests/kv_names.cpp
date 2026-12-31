@@ -24,11 +24,8 @@ int main() {
     CHECK(canonical_kv_pair("q8", "", "") == "q8/q8", "Default --kv q8 -> q8/q8");
     CHECK(canonical_kv_pair("", "q8_0", "q8_0") == "q8/q8", "-ctk/-ctv q8_0 -> q8/q8");
     CHECK(canonical_kv_pair("", "f16", "f16") == "bf16", "-ctk/-ctv f16 -> bf16");
+    CHECK(canonical_kv_pair("f16", "", "") == "f16", "--kv f16 stays f16");
     CHECK(canonical_kv_pair("", "", "q4_0") == "tq3/q4", "empty cache_k defaults to tq3");
-
-    CHECK(canonical_kv_name(KvNameEngine::Default, "q8") == "q8/q8", "Default q8");
-    CHECK(canonical_kv_name(KvNameEngine::Default, "f16") == "bf16", "Default f16");
-    CHECK(canonical_kv_name(KvNameEngine::Default, "toy-small") == "toy-small", "Default keeps unknown");
 
     CHECK(canonical_kv_name(KvNameEngine::FlashNext, "") == "bf16", "FlashNext empty");
     CHECK(canonical_kv_name(KvNameEngine::FlashNext, "f16") == "bf16", "FlashNext f16");

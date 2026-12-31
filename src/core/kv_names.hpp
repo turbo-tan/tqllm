@@ -9,10 +9,9 @@
 namespace tqllm {
 
 enum class KvNameEngine : uint8_t {
-    Default = 0,
-    FlashNext = 1,
-    Muse = 2,
-    MetalQwen4 = 3,
+    FlashNext = 0,
+    Muse = 1,
+    MetalQwen4 = 2,
 };
 
 inline std::string canonical_kv_side(std::string_view tok) {
@@ -41,11 +40,6 @@ inline std::string canonical_kv_name(KvNameEngine engine, std::string_view raw) 
     if (raw.empty()) return "bf16";
 
     switch (engine) {
-        case KvNameEngine::Default:
-            if (raw == "q8") return "q8/q8";
-            if (raw == "f16") return "bf16";
-            return std::string(raw);
-
         case KvNameEngine::FlashNext: {
             const size_t slash = raw.find('/');
             std::string norm;
