@@ -8,9 +8,9 @@ KEYS = ("model", "drafter", "draft_vocab", "context")
 TEMPLATE = """# tqLLM settings. Remove the # in front of a line to use it.
 # Options on the command line come first, then this file, then the choice for your computer.
 # The model to start, owner/repo/folder/file.gguf on Hugging Face or the full path of a file on this computer.
-# model: YTan2000/Qwen3.8-27B-TQ3_4S/Qwen3.8-27B-TQ3_4S-v2.gguf
+# model: YTan2000/Muse-Glimmer-1.5-30B-TQX/Muse-Glimmer-1.5-30B-TQX_M.gguf
 # The drafter that goes with it, owner/repo/folder/file.gguf or the full path of a file here; needs model.
-# drafter: /home/me/models/my-drafter.gguf
+# drafter: YTan2000/Muse-Glimmer-1.5-30B-TQ/Muse-Glimmer-1.5-30B-assistant-Q4_0.gguf
 # The drafter's vocabulary, owner/repo/folder/file.txt or the full path of a file here; needs model.
 # draft_vocab: /home/me/models/atx_65536.txt
 # The context to serve, a whole number of tokens, 1024 or more.

@@ -323,18 +323,19 @@ class Cli(unittest.TestCase):
         self.assertEqual(cli.choose_model([], False, ask=lambda p: "2", out=out, tty=True, default=cli.TQ_S), [])
 
     # Linux / NVIDIA (11-06): the model by the card's memory, Flash-Next on request, Docker or a native server
-    def test_linux_24gb_gets_tq3_4s_drafter_and_vocab(self):
+    def test_linux_24gb_gets_muse_and_its_drafter(self):
         c = cli.linux_command([], vram=24, download=self.fake)
-        self.assertEqual(self.asked, [(cli.TQ34S_REPO, cli.TQ34S), (cli.TQ_REPO, cli.TQ_DRAFTER), (cli.TQ_REPO, cli.TQ_VOCAB)])
+        self.assertEqual(self.asked, [(cli.MUSE_X_REPO, cli.MUSE_M), (cli.MUSE_REPO, cli.MUSE_DRAFTER)])
         self.assertEqual(c[:2], ["docker", "run"])
         self.assertIn(cli.IMAGE, c)
-        self.assertEqual(c[c.index("--model") + 1], "/models/" + cli.TQ34S)
-        self.assertEqual(c[c.index("-md") + 1], "/models/" + cli.TQ_DRAFTER)
+        self.assertEqual(c[c.index("--model") + 1], "/models/" + cli.MUSE_M)
+        self.assertEqual(c[c.index("-md") + 1], "/models/" + cli.MUSE_DRAFTER)
+        self.assertNotIn("--draft-vocab", c)
         self.assertEqual(c[c.index("--context") + 1], "65536")
 
-    def test_linux_16gb_gets_tq_s(self):
+    def test_linux_16gb_gets_the_small_muse(self):
         cli.linux_command([], vram=16, download=self.fake)
-        self.assertEqual(self.asked[0], (cli.TQ_REPO, cli.TQ_S))
+        self.assertEqual(self.asked, [(cli.MUSE_REPO, cli.MUSE_XS), (cli.MUSE_REPO, cli.MUSE_DRAFTER)])
 
     def test_linux_flash_next_downloads_its_files_and_serves_the_manifest(self):
         c = cli.linux_command(["--flash-next"], vram=24, download=self.fake)

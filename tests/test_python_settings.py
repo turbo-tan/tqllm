@@ -93,8 +93,8 @@ class Settings(unittest.TestCase):
                 text = text.replace(line, line[2:], 1)
         self.write(text)
         out = settings.read()
-        self.assertEqual(out["model"], f"{cli.TQ34S_REPO}/{cli.TQ34S}")
-        self.assertEqual(out["drafter"], "/home/me/models/my-drafter.gguf")
+        self.assertEqual(out["model"], f"{cli.MUSE_X_REPO}/{cli.MUSE_M}")
+        self.assertEqual(out["drafter"], f"{cli.MUSE_REPO}/{cli.MUSE_DRAFTER}")
         self.assertEqual(out["draft_vocab"], "/home/me/models/atx_65536.txt")
         self.assertEqual(out["context"], 65536)
 
