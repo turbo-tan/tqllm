@@ -709,11 +709,23 @@ void test_expert_matvec_and_dedup(const FmtSpec & sp, Rng & rng) {
             return std::make_pair(std::move(dmap), ng);
         };
         auto [dmap_gu, n_groups] = build_dmap(ids, 0);
-        // Append skip records (nc = 0, nc = -3, e = -1, e = E) + malformed negative in_row/out_row records.
+        // Append skip records (nc = 0, nc = -3, e = -1, e = E) + malformed negative in_row/out_row records across both chunks (nc = 6).
         for (auto [se, snc] : std::vector<std::pair<int, int>>{{0, 0}, {0, -3}, {-1, 2}, {E, 1}}) {
             std::vector<int> rec(size_t(tqllm_cuda::kDedupStride), 0);
             rec[0] = se;
             rec[1] = snc;
+            dmap_gu.insert(dmap_gu.end(), rec.begin(), rec.end());
+            ++n_groups;
+        }
+        {
+            std::vector<int> rec(size_t(tqllm_cuda::kDedupStride), -1);
+            rec[0] = 0;
+            rec[1] = 6;
+            // Every lane has either in_row < 0 or out_row < 0 across chunks [0..3] and [4..5]; must not write to canary slots 19/20.
+            rec[2 + 0] = -1; rec[2 + tqllm_cuda::kDedupCols + 0] = 19;
+            rec[2 + 1] = 0;  rec[2 + tqllm_cuda::kDedupCols + 1] = -1;
+            rec[2 + 4] = -1; rec[2 + tqllm_cuda::kDedupCols + 4] = 20;
+            rec[2 + 5] = 1;  rec[2 + tqllm_cuda::kDedupCols + 5] = -1;
             dmap_gu.insert(dmap_gu.end(), rec.begin(), rec.end());
             ++n_groups;
         }
