@@ -83,7 +83,13 @@ int main() {
     static const char * (*mxfp8_off)(const char *) = [](const char * n) -> const char * { return std::strcmp(n, "TQFN_PREFILL_MXFP8") ? nullptr : "0"; };
     static const char * (*fn_kv_q8)(const char *) = [](const char * n) -> const char * { return std::strcmp(n, "TQFN_KV") ? nullptr : "qsa-q8"; };
     static const char * (*fn_kv_bf16)(const char *) = [](const char * n) -> const char * { return std::strcmp(n, "TQFN_KV") ? nullptr : "bf16"; };
+    static const char * (*fn_kv_bf16_pair)(const char *) = [](const char * n) -> const char * { return std::strcmp(n, "TQFN_KV") ? nullptr : "bf16/bf16"; };
+    static const char * (*fn_kv_f16_bf16)(const char *) = [](const char * n) -> const char * { return std::strcmp(n, "TQFN_KV") ? nullptr : "f16/bf16"; };
     expect(tqllm::exact_conflicts(parse({}), false, false, no_env).empty(), "exact alone: no conflict");
+    expect(tqllm::exact_conflicts(parse({"--kv", "bf16/bf16"}), true, false, no_env).empty() &&
+           tqllm::exact_conflicts(parse({"--kv", "f16/bf16"}), true, false, no_env).empty() &&
+           tqllm::exact_conflicts(parse({"--kv", "f16"}), true, false, no_env).empty(),
+           "exact + canonical BF16 aliases: no conflict");
     expect(tqllm::exact_conflicts(parse({"--exact", "off", "--prefill-int8", "on"}), false, false, no_env).empty(), "--exact off: never a conflict");
     expect(tqllm::exact_conflicts(parse({"--prefill-int8", "on"}), false, false, no_env).size() == 1, "exact + --prefill-int8 on");
     expect(tqllm::exact_conflicts(parse({"-ctk", "q8"}), false, false, no_env).size() == 1, "exact + lossy KV");
@@ -129,6 +135,8 @@ int main() {
     }
     expect(tqllm::exact_conflicts(parse({}), true, false, fn_kv_q8).size() == 1 &&
            tqllm::exact_conflicts(parse({}), true, false, fn_kv_bf16).empty() &&
+           tqllm::exact_conflicts(parse({}), true, false, fn_kv_bf16_pair).empty() &&
+           tqllm::exact_conflicts(parse({}), true, false, fn_kv_f16_bf16).empty() &&
            tqllm::exact_conflicts(parse({}), false, false, fn_kv_q8).empty(),
            "TQFN_KV lossy only for Flash-Next");
     expect(tqllm::exact_conflicts(parse({"--prompt-cache", "on"}), true, false, no_env, 4).empty() &&

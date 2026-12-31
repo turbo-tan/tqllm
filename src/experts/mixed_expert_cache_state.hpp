@@ -596,16 +596,19 @@ struct MixedExpertCache::State {
         std::fill(bank.inflight.begin(), bank.inflight.end(), 0);
         return true;
     }
-    // Guarantee any in-flight async promotion / drip or miss-stream D2H copy on `layer` has landed in host RAM
-    // before the CPU reads it.
-    void sync_layer_ready_host(int layer) {
-        const auto it = banks.find(layer);
-        if (it == banks.end()) return;
-        auto & bank = *it->second;
+    // Guarantee (allow_wait=true) or poll (allow_wait=false) that any in-flight async promotion / drip or
+    // miss-stream D2H copy on `bank` has landed in host RAM before the CPU reads it. In deterministic mode (`det`),
+    // always synchronizes instead of branching on wall-clock DMA timing.
+    bool sync_layer_ready_host(Bank & bank, bool allow_wait) {
+        const bool wait = allow_wait || det;
         if (bank.ready) {
             const cudaError_t q = cudaEventQuery(bank.ready);
-            if (q == cudaErrorNotReady) checked(cudaEventSynchronize(bank.ready));
-            else checked(q);
+            if (q == cudaErrorNotReady) {
+                if (!wait) return false;
+                checked(cudaEventSynchronize(bank.ready));
+            } else {
+                checked(q);
+            }
             if (bank.pending) {
                 bank.pending = false;
                 std::fill(bank.inflight.begin(), bank.inflight.end(), 0);
@@ -614,13 +617,29 @@ struct MixedExpertCache::State {
         if (bank.miss_d2h_pending) {
             if (miss_done) {
                 const cudaError_t q = cudaEventQuery(miss_done);
-                if (q == cudaErrorNotReady) checked(cudaEventSynchronize(miss_done));
-                else checked(q);
+                if (q == cudaErrorNotReady) {
+                    if (!wait) return false;
+                    checked(cudaEventSynchronize(miss_done));
+                } else {
+                    checked(q);
+                }
             } else {
-                checked(cudaStreamSynchronize(miss_stream ? miss_stream : stream));
+                const cudaStream_t s = miss_stream ? miss_stream : stream;
+                if (wait) {
+                    checked(cudaStreamSynchronize(s));
+                } else {
+                    const cudaError_t q = cudaStreamQuery(s);
+                    if (q == cudaErrorNotReady) return false;
+                    checked(q);
+                }
             }
             bank.miss_d2h_pending = false;
         }
+        return true;
+    }
+    void sync_layer_ready_host(int layer) {
+        const auto it = banks.find(layer);
+        if (it != banks.end()) (void) sync_layer_ready_host(*it->second, /*allow_wait=*/true);
     }
     // TQueue consumer (PCIe GPUs, split mode): every host-to-device expert copy goes on own_miss. Guesses queue, at most
     // kLinkDepth fly, and they land in park spaces (pf_staging, kPfBatch spaces of space_bytes), never in a cache slot;
@@ -637,20 +656,30 @@ struct MixedExpertCache::State {
             queue.complete(); spare_events.push_back(flights.front().done); flights.pop_front();
         }
     }
-    void validate_prepacked(const Bank & bank, const char * packed_src) const {
-        if (!packed_src) return;
+    // Returns false only when `allow_wait` is false and a host-tier D2H copy-back on `bank` has not yet landed.
+    bool validate_prepacked(Bank & bank, int id, const char * packed_src, bool allow_wait = true) {
+        if (!packed_src) return true;
         const int f = ff_of(bank.layer);
+        const bool compact = compact_host_block(bank) && id >= 0 && id < experts;
+        bool synced_tier = false;
         size_t poff = 0;
         for (int p = 0; p < 3; ++p) {
             if (!bank.stride[p]) continue;
+            const size_t bytes = compact ? bank.held_bytes(p, id) : bank.stride[p];
             const int cols = p == 2 ? f : hidden, rows = p == 2 ? hidden : f;
             size_t slot = 0;
             // Named padded slots: a copy-back may still be writing the host block, and the kernels check the slot itself.
             if (bank.matrices[p].fmt && !layouts_of(bank.layer, p) &&
-                bank.matrices[p].fmt->expert_slot_layout(bank.types[p], rows, cols, bank.stride[p], slot))
-                bank.matrices[p].fmt->validate_expert_slot(packed_src + poff, bank.stride[p], rows, cols);
-            poff += bank.stride[p] + bank.aux_stride[p];
+                bank.matrices[p].fmt->expert_slot_layout(bank.types[p], rows, cols, bytes, slot)) {
+                if (tier && !synced_tier) {
+                    if (!sync_layer_ready_host(bank, allow_wait)) return false;
+                    synced_tier = true;
+                }
+                bank.matrices[p].fmt->validate_expert_slot(packed_src + poff, bytes, rows, cols);
+            }
+            poff += bytes + bank.aux_stride[p];
         }
+        return true;
     }
     // starts queued guesses while the link has room
     void pump() {
@@ -658,11 +687,14 @@ struct MixedExpertCache::State {
         reap();
         while (const auto st = queue.start()) {
             const auto it = banks.find(st->key.layer);
-            const size_t total = it == banks.end() ? 0 : expert_bytes(*it->second);
-            const char * src = total && total <= space_bytes ? prepacked(st->key.layer, st->key.expert) : nullptr;
+            const size_t slot_b = it == banks.end() ? 0 : expert_bytes(*it->second);
+            const size_t total = it == banks.end() ? 0 : host_block_bytes(*it->second, st->key.expert);
+            const char * src = slot_b && slot_b <= space_bytes && total ? prepacked(st->key.layer, st->key.expert) : nullptr;
             if (src) {
-                try { validate_prepacked(*it->second, src); }
+                bool ready = false;
+                try { ready = validate_prepacked(*it->second, st->key.expert, src, /*allow_wait=*/false); }
                 catch (...) { queue.abandon(st->key); throw; }
+                if (!ready) src = nullptr;
             }
             const int space = src ? park->park(st->key, st->priority) : -1;
             if (space < 0) { queue.abandon(st->key); ++counters.pf_refused; trace.note(TQTrace::Refused, st->key, -1, nullptr, src, total); continue; }
@@ -757,6 +789,10 @@ struct MixedExpertCache::State {
         return true;
     }
     static size_t expert_bytes(const Bank & b) { size_t t = 0; for (int p = 0; p < 3; ++p) t += b.stride[p] + b.aux_stride[p]; return t; }
+    size_t host_block_bytes(const Bank & b, int id) const noexcept {
+        if (compact_host_block(b)) return (id >= 0 && id < experts) ? SizedSlots::total(b.sized->of(id)) : 0u;
+        return expert_bytes(b);
+    }
     void wait_misses_impl() {
         if (miss_pending) {
             checked(cudaStreamWaitEvent(stream, miss_done, 0));
@@ -769,55 +805,7 @@ struct MixedExpertCache::State {
         if (!tier || bank.temporary) return;
         for (int id : bank.ids) if (id >= 0) tier->restore_if_held(layer, id);
     }
-    void demote_bank(int layer, const Bank & bank, bool oom_drop = false) {
-        if (bank.temporary || !tier_copies_back()) return;
-        // The bank is about to be freed. Drain compute and prior copies before reading it, and finish the
-        // demotions before its device storage is released.
-        checked(cudaDeviceSynchronize());
-        tier->complete(tier->mark() + 1);
-        const bool col_down = layer_down_col_major(bank);
-        if (col_down && !ensure_down_trans_buf(bank.stride[2] + bank.aux_stride[2], /*allow_fail=*/oom_drop)) {
-            restore_bank_host_tier(layer, bank);
-            return;
-        }
-        std::vector<int> demoted;
-        demoted.reserve(bank.cap);
-        try {
-            for (int j = 0; j < bank.cap; ++j) {
-                const int id = bank.ids[j];
-                if (id < 0 || bank.scan_transient[size_t(j)]) continue;
-                char * home = tier->demote(layer, id, tier_fence, demote_freq_hint(layer, id));
-                if (!home) continue;
-                demoted.push_back(id);
-                for (int p = 0; p < 3; ++p) {
-                    const auto & mat = bank.matrices[p];
-                    const size_t data = bank.stride[p], aux = bank.aux_stride[p];
-                    if (!data) continue;
-                    const char * src_w = static_cast<const char *>(mat.p) + bank.at(p, j);
-                    const char * src_a = aux ? (static_cast<const char *>(mat.aux) + size_t(j) * aux) : nullptr;
-                    if (p == 2 && col_down) {
-                        d2h_col_down_batch(layer, {{src_w, src_a, home, home + data, data, aux}}, stream);
-                        home += data + aux;
-                        continue;
-                    }
-                    checked(cudaMemcpyAsync(home, src_w, bank.held_bytes(p, id), cudaMemcpyDeviceToHost, stream));
-                    home += data;
-                    if (aux) {
-                        checked(cudaMemcpyAsync(home, src_a, aux, cudaMemcpyDeviceToHost, stream));
-                        home += aux;
-                    }
-                }
-            }
-            checked(cudaStreamSynchronize(stream));
-            tier->complete(tier->mark() + 1);
-        } catch (...) {
-            cudaStreamSynchronize(stream);
-            for (int id : demoted) tier->discard(layer, id);
-            tier->unpin_all();
-            throw;
-        }
-        tier->unpin_all();
-    }
+    void demote_bank(int layer, const Bank & bank, bool oom_drop = false);
     void free(std::vector<Allocation> & memory, bool already_synced = false) {
         if (!already_synced) cudaDeviceSynchronize();  // a miss or prefetch copy may still write the bank, not only the compute stream
         for (const auto & a : memory) { cudaFree(a.p); live -= a.bytes; }
@@ -1226,5 +1214,43 @@ inline size_t for_each_bank_plane(const Bank & bank, int slot, int id, F && fn, 
 template <class Bank>
 inline size_t bank_down_plane_offset(const Bank & bank) noexcept {
     return bank.stride[0] + bank.aux_stride[0] + bank.stride[1] + bank.aux_stride[1];
+}
+inline void MixedExpertCache::State::demote_bank(int layer, const Bank & bank, bool oom_drop) {
+    if (bank.temporary || !tier_copies_back()) return;
+    // The bank is about to be freed. Drain compute and prior copies before reading it, and finish the
+    // demotions before its device storage is released.
+    checked(cudaDeviceSynchronize());
+    tier->complete(tier->mark() + 1);
+    const bool col_down = layer_down_col_major(bank);
+    if (col_down && !ensure_down_trans_buf(bank.stride[2] + bank.aux_stride[2], /*allow_fail=*/oom_drop)) {
+        restore_bank_host_tier(layer, bank);
+        return;
+    }
+    const size_t down_po = col_down ? bank_down_plane_offset(bank) : 0u;
+    std::vector<int> demoted;
+    demoted.reserve(bank.cap);
+    try {
+        for (int j = 0; j < bank.cap; ++j) {
+            const int id = bank.ids[j];
+            if (id < 0 || bank.scan_transient[size_t(j)]) continue;
+            char * home = tier->demote(layer, id, tier_fence, demote_freq_hint(layer, id));
+            if (!home) continue;
+            demoted.push_back(id);
+            for_each_bank_plane(bank, j, id, [&](char * dev, size_t po, size_t bytes) {
+                checked(cudaMemcpyAsync(home + po, dev, bytes, cudaMemcpyDeviceToHost, stream));
+            }, col_down);
+            if (col_down) {
+                d2h_col_down_batch(layer, {make_bank_down_d2h_job(bank, j, home, down_po)}, stream);
+            }
+        }
+        checked(cudaStreamSynchronize(stream));
+        tier->complete(tier->mark() + 1);
+    } catch (...) {
+        cudaStreamSynchronize(stream);
+        for (int id : demoted) tier->discard(layer, id);
+        tier->unpin_all();
+        throw;
+    }
+    tier->unpin_all();
 }
 }  // namespace tqllm
