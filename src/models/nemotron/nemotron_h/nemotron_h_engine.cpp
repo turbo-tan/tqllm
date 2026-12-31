@@ -9,9 +9,13 @@
 #include "common_kernels.cuh"
 #include "dequant.hpp"
 #include "dev_alloc.cuh"
+#include "device_free_cuda.hpp"
 #include "one_token_engine.hpp"
 #include "graph_runner.hpp"
 #include "host_staging.hpp"
+#if TQLLM_ENABLE_MONGRELKV
+#include "mongrelkv_cache.hpp"
+#endif
 #include "moe_common.cuh"
 #include "moe_kernels.cuh"
 #include "quant_kernels.cuh"
@@ -27,6 +31,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <list>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -121,6 +126,20 @@ struct NemotronHEngine final : OneTokenEngine, MongrelKvInjector {
     std::vector<Buf> ssm_state_;   // FP32 [ssm_n_head, ssm_head_dim, ssm_d_state]
     std::vector<Buf> kc_, vc_;     // BF16 [context_, kv_dim]
     MongrelKvSpecGuard mk_guard_;
+#if TQLLM_ENABLE_MONGRELKV
+    StripedCopy mk_upload_;
+    struct MkGpuCacheEntry {
+        MongrelKvGpuCacheKey key;
+        uint32_t n_pos = 0;
+        std::vector<Buf> conv_state;
+        std::vector<Buf> ssm_state;
+        std::vector<Buf> kc;
+        std::vector<Buf> vc;
+        size_t total_bytes = 0;
+    };
+    std::list<MkGpuCacheEntry> mk_gpu_cache_;
+    size_t mk_gpu_cache_bytes_ = 0;
+#endif
 
     // Activation & matmul scratch buffers
     Buf x_, norm_, norm_h_, norm_q8_, norm_ds_, act_q8_, act_ds_, proj_, logits_, vlog_, head_bf16_, amax_, dpos_, tokens_;
@@ -203,6 +222,11 @@ struct NemotronHEngine final : OneTokenEngine, MongrelKvInjector {
         }
         inputs_.reset();
         step_input_.reset();
+#if TQLLM_ENABLE_MONGRELKV
+        mk_gpu_cache_.clear();
+        mk_gpu_cache_bytes_ = 0;
+        mk_upload_.reset();
+#endif
         if (blas) {
             cublasDestroy(blas);
             blas = nullptr;
@@ -1182,45 +1206,215 @@ struct NemotronHEngine final : OneTokenEngine, MongrelKvInjector {
         if (page.format != MongrelKvFormat::Chsp) {
             return "mongrel_kv_unsupported_architecture: Nemotron-H supports CHSP hybrid state pages only";
         }
+
+        const uint64_t geom_hash = (static_cast<uint64_t>(hp.n_layer_trunk) << 40u) ^
+                                   (static_cast<uint64_t>(hp.n_mamba_layers) << 28u) ^
+                                   (static_cast<uint64_t>(hp.n_attn_layers) << 16u) ^
+                                   (static_cast<uint64_t>(hp.n_embd) ^ (static_cast<uint64_t>(hp.ssm_d_state) << 8u));
+        const uint64_t cur_gen = mongrelkv_cache_generation();
+        for (auto it = mk_gpu_cache_.begin(); it != mk_gpu_cache_.end(); ) {
+            if (it->key.cache_generation != cur_gen) {
+                mk_gpu_cache_bytes_ -= it->total_bytes;
+                it = mk_gpu_cache_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        const MongrelKvGpuCacheKey cache_key =
+            MongrelKvGpuCacheKey::from_verified(page, context_, geom_hash, cur_gen);
+
+        auto rollback_device_state = [&](const std::vector<std::pair<size_t, size_t>> & touched_attn) noexcept {
+            (void) cudaStreamSynchronize(stream);
+            (void) cudaGetLastError();
+            for (auto & b : conv_state_) {
+                if (b.p && b.bytes) (void) cudaMemsetAsync(b.p, 0, b.bytes, stream);
+            }
+            for (auto & b : ssm_state_) {
+                if (b.p && b.bytes) (void) cudaMemsetAsync(b.p, 0, b.bytes, stream);
+            }
+            for (size_t a = 0; a < touched_attn.size() && a < kc_.size(); ++a) {
+                if (kc_[a].p && touched_attn[a].first > 0u) {
+                    (void) cudaMemsetAsync(kc_[a].p, 0, touched_attn[a].first, stream);
+                }
+                if (vc_[a].p && touched_attn[a].second > 0u) {
+                    (void) cudaMemsetAsync(vc_[a].p, 0, touched_attn[a].second, stream);
+                }
+            }
+            (void) cudaStreamSynchronize(stream);
+            (void) cudaGetLastError();
+            mk_guard_.disarm();
+        };
+
+        // Fast path: bounded GPU hydrated source cache hit (D2D only, zero CPU CHSP decode / conv transpose / H2D).
+        for (auto it = mk_gpu_cache_.begin(); it != mk_gpu_cache_.end(); ++it) {
+            if (!(it->key == cache_key)) continue;
+            if (auto verr = page.verify_pinned_integrity(); !verr.ok()) {
+                return verr.code + ": " + verr.message;
+            }
+            mk_gpu_cache_.splice(mk_gpu_cache_.begin(), mk_gpu_cache_, it);
+            const auto & hit = mk_gpu_cache_.front();
+            std::vector<std::pair<size_t, size_t>> touched_attn;
+            touched_attn.reserve(hit.kc.size());
+            try {
+                for (size_t m = 0; m < hit.conv_state.size(); ++m) {
+                    if (hit.conv_state[m].p && hit.conv_state[m].bytes > 0u) {
+                        ck(cudaMemcpyAsync(conv_state_[m].p, hit.conv_state[m].p,
+                                           hit.conv_state[m].bytes, cudaMemcpyDeviceToDevice, stream));
+                    }
+                    if (hit.ssm_state[m].p && hit.ssm_state[m].bytes > 0u) {
+                        ck(cudaMemcpyAsync(ssm_state_[m].p, hit.ssm_state[m].p,
+                                           hit.ssm_state[m].bytes, cudaMemcpyDeviceToDevice, stream));
+                    }
+                }
+                for (size_t a = 0; a < hit.kc.size(); ++a) {
+                    touched_attn.emplace_back(hit.kc[a].bytes, hit.vc[a].bytes);
+                    ck(cudaMemcpyAsync(kc_[a].p, hit.kc[a].p, hit.kc[a].bytes, cudaMemcpyDeviceToDevice, stream));
+                    ck(cudaMemcpyAsync(vc_[a].p, hit.vc[a].p, hit.vc[a].bytes, cudaMemcpyDeviceToDevice, stream));
+                }
+                ck(cudaStreamSynchronize(stream));
+            } catch (const std::exception & e) {
+                rollback_device_state(touched_attn);
+                return std::string("mongrel_kv_io_error: Nemotron-H GPU cache hydrate failed: ") + e.what();
+            } catch (...) {
+                rollback_device_state(touched_attn);
+                return "mongrel_kv_io_error: Nemotron-H GPU cache hydrate failed";
+            }
+            mk_guard_.arm(hit.n_pos, page.pinned_sha256);
+            return {};
+        }
+
         const ChspTargetContract contract = nemotron_h_build_chsp_contract(hp, context_);
         // Phase 1: full host decode, pure-NoPE & geometry validation (zero GPU mutation on error).
         ChspHydrationPlan plan;
         const auto err = plan_chsp_hydration(page, contract, plan, MongrelKvStageMode::Bf16Direct);
         if (!err.ok()) return err.code + ": " + err.message;
+        if (plan.mamba_layers.size() != conv_state_.size() || plan.mamba_layers.size() != ssm_state_.size() ||
+            plan.attn_layers.size() != kc_.size() || plan.attn_layers.size() != vc_.size()) {
+            return "mongrel_kv_invalid: Nemotron-H CHSP layer count mismatches allocated state slots";
+        }
 
-        // Phase 2: transpose CHSP conv_state from tap-major [d_conv - 1, d_conv_ch] to
-        // channel-major [d_conv_ch, d_conv - 1] matching mamba2_conv1d_step_k, then upload
-        // atomically alongside Mamba-2 SSM states and pure-NoPE GQA KV rows.
+        // Transpose CHSP conv_state from tap-major [d_conv - 1, d_conv_ch] to channel-major [d_conv_ch, d_conv - 1]
+        // and verify every buffer fits allocated device slabs BEFORE touching GPU state.
         const uint32_t conv_hist = hp.ssm_d_conv > 0 ? (hp.ssm_d_conv - 1u) : 0u;
         const uint32_t conv_ch = hp.ssm_conv_channels();
         std::vector<std::vector<float>> transposed_convs(plan.mamba_layers.size());
+        size_t total_upload_bytes = 0u;
         for (size_t m = 0; m < plan.mamba_layers.size(); ++m) {
             const auto & ml = plan.mamba_layers[m];
             if (!ml.conv_state.empty()) {
                 const auto terr = transpose_chsp_conv_to_channel_major(
                     ml.conv_state, conv_hist, conv_ch, transposed_convs[m]);
                 if (!terr.ok()) return terr.code + ": " + terr.message;
+                const size_t cb = transposed_convs[m].size() * sizeof(float);
+                if (cb > conv_state_[m].bytes) {
+                    return "mongrel_kv_invalid: Nemotron-H CHSP conv_state exceeds device buffer";
+                }
+                total_upload_bytes += cb;
             }
-        }
-        for (size_t m = 0; m < plan.mamba_layers.size(); ++m) {
-            const auto & ml = plan.mamba_layers[m];
-            if (!transposed_convs[m].empty()) {
-                ck(cudaMemcpyAsync(conv_state_[m].p, transposed_convs[m].data(),
-                                   transposed_convs[m].size() * sizeof(float), cudaMemcpyHostToDevice, stream));
+            const size_t sb = ml.ssm_state.size() * sizeof(float);
+            if (sb > ssm_state_[m].bytes) {
+                return "mongrel_kv_invalid: Nemotron-H CHSP ssm_state exceeds device buffer";
             }
-            if (!ml.ssm_state.empty()) {
-                ck(cudaMemcpyAsync(ssm_state_[m].p, ml.ssm_state.data(),
-                                   ml.ssm_state.size() * sizeof(float), cudaMemcpyHostToDevice, stream));
-            }
+            total_upload_bytes += sb;
         }
         for (size_t a = 0; a < plan.attn_layers.size(); ++a) {
             const auto & al = plan.attn_layers[a];
-            ck(cudaMemcpyAsync(kc_[a].p, al.k_bf16_raw(), al.k_bf16_bytes(), cudaMemcpyHostToDevice, stream));
-            ck(cudaMemcpyAsync(vc_[a].p, al.v_bf16_raw(), al.v_bf16_bytes(), cudaMemcpyHostToDevice, stream));
+            if (al.k_bf16_bytes() > kc_[a].bytes || al.v_bf16_bytes() > vc_[a].bytes) {
+                return "mongrel_kv_invalid: Nemotron-H CHSP KV slab exceeds device buffer";
+            }
+            total_upload_bytes += al.k_bf16_bytes() + al.v_bf16_bytes();
         }
-        ck(cudaStreamSynchronize(stream));
+
+        // Phase 2: atomic pinned-ring H2D upload with full F2 rollback scrubbing on device failure.
+        // Decode CUDA graphs bind fixed device addresses (conv_state_, ssm_state_, kc_, vc_, dpos_, tokens_)
+        // and stay valid across MongrelKV injections without clearing graph_runner_.
+        if (!mk_upload_ && total_upload_bytes >= kMongrelKvStripedUploadMinBytes) {
+            (void) mk_upload_.try_init(kMongrelKvStripedUploadSlotBytes);
+        }
+        std::vector<std::pair<size_t, size_t>> touched_attn;
+        touched_attn.reserve(plan.attn_layers.size());
+        auto upload_buf = [&](void * dst, const void * src, size_t bytes, const char * what) {
+            if (bytes == 0u) return;
+            if (mk_upload_) {
+                mk_upload_.upload(dst, src, bytes, stream, what);
+            } else {
+                ck(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, stream));
+            }
+        };
+        try {
+            for (size_t m = 0; m < plan.mamba_layers.size(); ++m) {
+                const auto & ml = plan.mamba_layers[m];
+                if (!transposed_convs[m].empty()) {
+                    upload_buf(conv_state_[m].p, transposed_convs[m].data(),
+                               transposed_convs[m].size() * sizeof(float), "nemotron_h mongrelkv conv upload");
+                }
+                if (!ml.ssm_state.empty()) {
+                    upload_buf(ssm_state_[m].p, ml.ssm_state.data(),
+                               ml.ssm_state.size() * sizeof(float), "nemotron_h mongrelkv ssm upload");
+                }
+            }
+            for (size_t a = 0; a < plan.attn_layers.size(); ++a) {
+                const auto & al = plan.attn_layers[a];
+                touched_attn.emplace_back(al.k_bf16_bytes(), al.v_bf16_bytes());
+                upload_buf(kc_[a].p, al.k_bf16_raw(), al.k_bf16_bytes(), "nemotron_h mongrelkv K upload");
+                upload_buf(vc_[a].p, al.v_bf16_raw(), al.v_bf16_bytes(), "nemotron_h mongrelkv V upload");
+            }
+            ck(cudaStreamSynchronize(stream));
+        } catch (const std::exception & e) {
+            rollback_device_state(touched_attn);
+            return std::string("mongrel_kv_io_error: Nemotron-H device upload failed: ") + e.what();
+        } catch (...) {
+            rollback_device_state(touched_attn);
+            return "mongrel_kv_io_error: Nemotron-H device upload failed";
+        }
+
+        // Best-effort populate bounded GPU hydrated source cache via D2D copy when VRAM headroom permits.
+        if (total_upload_bytes > 0u && total_upload_bytes <= kMongrelKvGpuCacheMaxBytes &&
+            tqllm::driver_free_bytes() > total_upload_bytes + kMongrelKvGpuCacheMinFreeBytes) {
+            try {
+                while (!mk_gpu_cache_.empty() &&
+                       (mk_gpu_cache_.size() >= kMongrelKvGpuCacheMaxEntries ||
+                        mk_gpu_cache_bytes_ + total_upload_bytes > kMongrelKvGpuCacheMaxBytes)) {
+                    mk_gpu_cache_bytes_ -= mk_gpu_cache_.back().total_bytes;
+                    mk_gpu_cache_.pop_back();
+                }
+                MkGpuCacheEntry ce;
+                ce.key = cache_key;
+                ce.n_pos = plan.n_pos;
+                ce.total_bytes = total_upload_bytes;
+                ce.conv_state.reserve(plan.mamba_layers.size());
+                ce.ssm_state.reserve(plan.mamba_layers.size());
+                for (size_t m = 0; m < plan.mamba_layers.size(); ++m) {
+                    const size_t cb = transposed_convs[m].size() * sizeof(float);
+                    const size_t sb = plan.mamba_layers[m].ssm_state.size() * sizeof(float);
+                    Buf cbuf(cb);
+                    Buf sbuf(sb);
+                    if (cb > 0u) ck(cudaMemcpyAsync(cbuf.p, conv_state_[m].p, cb, cudaMemcpyDeviceToDevice, stream));
+                    if (sb > 0u) ck(cudaMemcpyAsync(sbuf.p, ssm_state_[m].p, sb, cudaMemcpyDeviceToDevice, stream));
+                    ce.conv_state.push_back(std::move(cbuf));
+                    ce.ssm_state.push_back(std::move(sbuf));
+                }
+                ce.kc.reserve(plan.attn_layers.size());
+                ce.vc.reserve(plan.attn_layers.size());
+                for (size_t a = 0; a < plan.attn_layers.size(); ++a) {
+                    const size_t kb = plan.attn_layers[a].k_bf16_bytes();
+                    const size_t vb = plan.attn_layers[a].v_bf16_bytes();
+                    Buf kbuf(kb);
+                    Buf vbuf(vb);
+                    if (kb > 0u) ck(cudaMemcpyAsync(kbuf.p, kc_[a].p, kb, cudaMemcpyDeviceToDevice, stream));
+                    if (vb > 0u) ck(cudaMemcpyAsync(vbuf.p, vc_[a].p, vb, cudaMemcpyDeviceToDevice, stream));
+                    ce.kc.push_back(std::move(kbuf));
+                    ce.vc.push_back(std::move(vbuf));
+                }
+                ck(cudaStreamSynchronize(stream));
+                mk_gpu_cache_.push_front(std::move(ce));
+                mk_gpu_cache_bytes_ += mk_gpu_cache_.front().total_bytes;
+            } catch (...) {
+                (void) cudaGetLastError();
+            }
+        }
+
         mk_guard_.arm(plan.n_pos, page.pinned_sha256);
-        graph_runner_.clear();
         return {};
 #endif
     }
@@ -1231,7 +1425,6 @@ struct NemotronHEngine final : OneTokenEngine, MongrelKvInjector {
         mk_guard_.disarm();
         try {
             reset_mamba_states();
-            graph_runner_.clear();
         } catch (...) {
             (void) cudaGetLastError();
         }

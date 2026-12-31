@@ -116,6 +116,8 @@ struct MongrelKvConfig {
     std::string expected_prefix_token_sha256;
 
     bool allow_sparse_swa_compaction = true;
+    // Opt-in immutable disk path cache (disabled by default to preserve per-request TOCTOU reads).
+    bool immutable_path_cache = false;
 
     ~MongrelKvConfig() {
         if (!hmac_key.empty()) {
@@ -215,6 +217,8 @@ struct MongrelKvVerifiedPage {
     std::string isolation_salt;  // normative "mongrelkv:<64-hex>"
     std::string effective_system_prompt_sha256;
     std::string effective_base_fingerprint;
+    // True only when backed by an immutable const shared_page_bytes already verified in-process.
+    bool immutable_verified = false;
 
     const uint8_t * page_data() const noexcept {
         return !page_bytes.empty() ? page_bytes.data()

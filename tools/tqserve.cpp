@@ -609,7 +609,8 @@ int main(int argc, char ** argv) {
             else if (arg == "--enable-mongrel-kv-dir" || arg == "--allow-mongrel-kv-inline" ||
                      arg == "--allow-mongrel-kv-export" || arg == "--mongrel-kv-max-page-bytes" ||
                      arg == "--mongrel-kv-hmac-key-file" || arg == "--mongrel-kv-base-fingerprint" ||
-                     arg == "--mongrel-kv-system-prompt-sha256" || arg == "--mongrel-kv-require-manifest") {
+                     arg == "--mongrel-kv-system-prompt-sha256" || arg == "--mongrel-kv-require-manifest" ||
+                     arg == "--mongrel-kv-immutable-path-cache") {
 #if !TQLLM_ENABLE_MONGRELKV
                 throw std::invalid_argument(arg + ": built without MongrelKV support (rebuild with -DTQLLM_MONGRELKV=ON)");
 #else
@@ -617,6 +618,7 @@ int main(int argc, char ** argv) {
                 if (arg == "--enable-mongrel-kv-dir") mk.allowed_page_dirs.push_back(value());
                 else if (arg == "--allow-mongrel-kv-inline") mk.allow_inline_pages = true;
                 else if (arg == "--allow-mongrel-kv-export") mk.allow_export = true;
+                else if (arg == "--mongrel-kv-immutable-path-cache") mk.immutable_path_cache = true;
                 else if (arg == "--mongrel-kv-max-page-bytes") mk.max_page_bytes = std::stoull(value());
                 else if (arg == "--mongrel-kv-hmac-key-file") {
                     if (!mk.hmac_key.empty()) throw std::invalid_argument("--mongrel-kv-hmac-key-file specified more than once");

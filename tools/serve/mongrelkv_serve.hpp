@@ -5,6 +5,9 @@
 
 #include "fitq_json.hpp"
 #include "mongrelkv.hpp"
+#if TQLLM_ENABLE_MONGRELKV
+#include "mongrelkv_cache.hpp"
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -366,6 +369,9 @@ public:
         if (it == entries_.end()) return false;
         total_bytes_ -= it->second.wire_bytes.size();
         entries_.erase(it);
+#if TQLLM_ENABLE_MONGRELKV
+        tqllm::mongrelkv_invalidate_caches();
+#endif
         return true;
     }
 
@@ -373,6 +379,9 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         entries_.clear();
         total_bytes_ = 0u;
+#if TQLLM_ENABLE_MONGRELKV
+        tqllm::mongrelkv_invalidate_caches();
+#endif
     }
 
 private:
@@ -748,6 +757,7 @@ inline std::string mongrelkv_write_confined_page(
         return "mongrel_kv_io_error: atomic publish failed while exporting page";
     }
     ::close(dirfd);
+    tqllm::mongrelkv_invalidate_caches();
     return {};
 #else
     const std::filesystem::path root(allowed_dir);
@@ -763,6 +773,7 @@ inline std::string mongrelkv_write_confined_page(
     if (!out) return "mongrel_kv_io_error: cannot open export output file";
     out.write(reinterpret_cast<const char *>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
     if (!out.good()) return "mongrel_kv_io_error: write failed while exporting page";
+    tqllm::mongrelkv_invalidate_caches();
     return {};
 #endif
 }

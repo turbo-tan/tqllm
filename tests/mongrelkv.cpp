@@ -1760,6 +1760,7 @@ int main() {
     test_pr_review_regressions();
     test_fast_load_parity_and_rejection();
     g_failures += test_mongrelkv_generic_global_gemma4();
+    test_mongrelkv_perf_hardening();
 
     const fs::path cdir = find_conformance_dir();
     if (!cdir.empty() && fs::exists(cdir / "vectors.json")) {
