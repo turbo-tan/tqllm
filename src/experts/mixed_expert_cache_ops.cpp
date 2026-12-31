@@ -45,7 +45,7 @@ void MixedExpertCache::prefetch_impl(int layer, const std::vector<int> & ids, cu
     for (int wid : wanted) {
         const int id = wid < -1 ? -2 - wid : wid;
         if (id < 0 || id >= s.experts) continue;
-        if (const char * src = s.prepacked(layer, id)) s.validate_prepacked(*bank, src);
+        if (const char * src = s.prepacked(layer, id)) s.validate_prepacked(*bank, id, src);
     }
     std::set<int> keep(ids.begin(), ids.end());
     if (after_release) checked(cudaStreamWaitEvent(copy, bank->released, 0));  // last reader: the bank's previous use
@@ -85,12 +85,13 @@ void MixedExpertCache::prefetch_impl(int layer, const std::vector<int> & ids, cu
         }
         const char * src = s.prepacked(layer, id);
         if (!src) continue;
+        const size_t copy_b = s.host_block_bytes(*bank, id);
         if (bank->ids[target] >= 0) ++s.counters.evictions;
-        s.note_evict(layer, *bank, target); s.note_fetch(layer, id, total);
+        s.note_evict(layer, *bank, target); s.note_fetch(layer, id, copy_b);
         if (staged == kCap) flush();
         char * stage = s.pf_staging + size_t(staged) * total;
-        checked(cudaMemcpyAsync(stage, src, total, cudaMemcpyHostToDevice, copy));  // the expert's packed block in one DMA
-        s.counters.pf_copy_bytes += total;
+        checked(cudaMemcpyAsync(stage, src, copy_b, cudaMemcpyHostToDevice, copy));  // the expert's packed block in one DMA
+        s.counters.pf_copy_bytes += copy_b;
         const size_t off = for_each_bank_plane(*bank, target, id, [&](char * dev, size_t po, size_t bytes) {
             items.push_back({stage + po, dev, bytes});
         });
@@ -173,7 +174,7 @@ int MixedExpertCache::drip_refill(size_t budget, bool ram_only) {
                     slot = bank->smallest_empty(q[qi], [&](int j) { return std::any_of(planned.begin(), planned.end(), [&](const Planned & p) { return p.slot == j; }); });
                     if (slot < 0) { ++qi; continue; }  // a guess never moves or evicts another expert
                 }
-                s.validate_prepacked(*bank, src);
+                s.validate_prepacked(*bank, q[qi], src);
                 planned.push_back({slot, q[qi], src}); plan_used += exp_bytes; ++qi;
             }
         }
@@ -1410,7 +1411,8 @@ int MixedExpertCache::promote_async_batch(const std::vector<AsyncPromoteItem> & 
         State::Bank & bank = *bit->second;
         if (!s.reap_ready(bank)) continue;
         if (std::find(bank.ids.begin(), bank.ids.end(), item.expert_id) != bank.ids.end()) continue;
-        if (s.tier->peek(item.layer, item.expert_id) < 0) continue;
+        const char * peeked = s.tier->peek_ptr(item.layer, item.expert_id);
+        if (!peeked) continue;
 
         auto git = std::find_if(groups.begin(), groups.end(),
                                 [&](const LayerGroup & g) { return g.layer == item.layer; });
@@ -1425,9 +1427,9 @@ int MixedExpertCache::promote_async_batch(const std::vector<AsyncPromoteItem> & 
             if (selected_bytes + exp_b > max_bytes) continue;
         }
 
+        if (!s.validate_prepacked(bank, item.expert_id, peeked, /*allow_wait=*/false)) continue;
         const char * packed_src = s.tier->find_pinned(item.layer, item.expert_id);
         if (!packed_src) continue;
-        s.validate_prepacked(bank, packed_src);
         if (git == groups.end()) {
             groups.push_back(LayerGroup{});
             git = groups.end() - 1;
