@@ -161,15 +161,20 @@ void map_exl3(const HfFolder & h, GgufFile & f, const std::string & P, const std
 }
 }  // namespace
 
+std::string hf_qwen4_exp_prefix(const HfFolder & h) {
+    for (const char * p : {"language_model.model.", "model.language_model."})
+        for (const char * table : {"embed_tokens.weight", "embed_tokens.trellis"})  // plain or EXL3
+            if (h.has(std::string(p) + table)) return p;
+    return "model.";
+}
+
 void hf_map_qwen4_exp(const HfFolder & h, GgufFile & f) {
     const Json & c = h.config();
     const int L = h.count("num_hidden_layers");
     const uint64_t kh = h.count("linear_num_key_heads", 1), vh = h.count("linear_num_value_heads");
     const uint64_t hd = h.count("linear_value_head_dim", 1), kd = h.count("linear_key_head_dim", 1);
     const bool qwen4_moe = h.architecture() == "Qwen4MoeForConditionalGeneration";
-    const std::string P = h.has("language_model.model.embed_tokens.weight") ? "language_model.model."
-                        : h.has("model.language_model.embed_tokens.weight") ? "model.language_model."
-                                                                            : "model.";
+    const std::string P = hf_qwen4_exp_prefix(h);
     const std::string LM = h.has("language_model.lm_head.weight") ? "language_model.lm_head"
                          : h.has("lm_head.weight") || h.has("lm_head.trellis") ? "lm_head"
                                                                   : "model.lm_head";

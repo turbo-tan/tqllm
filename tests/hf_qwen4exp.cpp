@@ -175,6 +175,7 @@ void exl3_parts(const fs::path & dir) {
     for (auto & x : sign) x = (rng() & 1) ? 0x3c00u : 0xbc00u;
     ts["e.trellis"] = {"I16", {3, 258}, bytes_of(rot)};
     ts["e.signs"] = {"F16", {2, 256}, bytes_of(sign)};
+    ts["model.language_model.embed_tokens.trellis"] = ts["e.trellis"];
     fs::create_directories(dir);
     write_safetensors(dir / "model.safetensors", ts);
     write_safetensors(dir / "ngram.safetensors", ng);
@@ -186,6 +187,7 @@ void exl3_parts(const fs::path & dir) {
         std::ofstream(dir / "named" / "config.json") << "{\"architectures\":[\"Qwen4MoeForConditionalGeneration\"],\"quantization_config\":{\"quant_method\":\"" << method << "\"}}";
         return hf_folder_exl3((dir / "named").string());
     };
+    check(hf_qwen4_exp_prefix(h) == "model.language_model.", "the name prefix of a folder whose token table is EXL3");
     check(named("exl3") && !named("mlx"), "only the exl3 quantisation names an exl3 folder");
 
     for (uint32_t w : widths) {

@@ -159,6 +159,8 @@ GgufTensor hf_tensor_values(const SafeTensor & tensor, const std::string & name,
 std::string hf_folder_arch(const std::string & path);
 // True when `path` is a folder whose config names the exl3 quantisation.
 bool hf_folder_exl3(const std::string & path);
+// Where a Qwen4-MoE folder keeps its text tensors ("model.language_model." and the like).
+std::string hf_qwen4_exp_prefix(const HfFolder & h);
 // True when `path` is a checkpoint folder of an architecture hf_arch.cpp maps.
 inline bool hf_folder(const std::string & path) { return !hf_folder_arch(path).empty(); }
 
