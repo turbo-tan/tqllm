@@ -178,8 +178,8 @@ set_source_files_properties(
   ${TQ_HIP_SRC}/fitq2_dense_lo_hip.hip
   ${TQ_HIP_SRC}/fitq2_dense_hi_hip.hip
   ${TQ_HIP_SRC}/fitq2_experts_hip.hip
-  ${TQ_HIP_SRC}/qwen4exp_hip.hip
-  ${TQ_HIP_SRC}/qwen4exp_embd_hip.hip
+  ${TQ_HIP_SRC}/models/qwen4exp/qwen4exp_hip.hip
+  ${TQ_HIP_SRC}/models/qwen4exp/qwen4exp_embd_hip.hip
   ${TQ_HIP_SRC}/dflash_hip.hip
   PROPERTIES COMPILE_OPTIONS "-ffp-contract=off"
 )
@@ -265,14 +265,14 @@ set(TQLLM_HIP_SOURCES
   ${TQ_HIP_SRC}/moe_hip.hip
   ${TQ_HIP_SRC}/attention_gen_hip.hip
   ${TQ_HIP_SRC}/dflash_hip.hip
-  ${TQ_HIP_SRC}/qwen4exp_hip.hip
-  ${TQ_HIP_SRC}/qwen4exp_embd_hip.hip
-  ${TQ_HIP_SRC}/qwen4exp_attn_hip.hip
-  ${TQ_HIP_SRC}/qwen4exp_gemv_hip.hip
-  ${TQ_HIP_SRC}/qwen4exp_gdn_hip.hip
-  ${TQ_HIP_SRC}/nemochonk_attn_hip.hip
-  ${TQ_HIP_SRC}/ds41_idx_hip.hip
-  ${TQ_HIP_SRC}/ds41_attn_mqa_hip.hip
+  ${TQ_HIP_SRC}/models/qwen4exp/qwen4exp_hip.hip
+  ${TQ_HIP_SRC}/models/qwen4exp/qwen4exp_embd_hip.hip
+  ${TQ_HIP_SRC}/models/qwen4exp/qwen4exp_attn_hip.hip
+  ${TQ_HIP_SRC}/models/qwen4exp/qwen4exp_gemv_hip.hip
+  ${TQ_HIP_SRC}/models/qwen4exp/qwen4exp_gdn_hip.hip
+  ${TQ_HIP_SRC}/models/nemochonk/nemochonk_attn_hip.hip
+  ${TQ_HIP_SRC}/models/ds41/ds41_idx_hip.hip
+  ${TQ_HIP_SRC}/models/ds41/ds41_attn_mqa_hip.hip
   ${TQ_HIP_SRC}/vision_hip.hip
   ${TQ_HIP_SRC}/cuda_stubs_hip.cpp
   ${TQ_HIP_SRC}/builtin_hip.cpp
@@ -367,7 +367,7 @@ if(BUILD_TESTING)
 
   add_executable(test-hip-device tests/hip_device.hip)
   target_include_directories(test-hip-device BEFORE PRIVATE ${TQ_HIP_SHIM})
-  target_include_directories(test-hip-device PRIVATE ${TQ_HIP_SRC})
+  target_include_directories(test-hip-device PRIVATE ${TQ_HIP_SRC} ${TQ_HIP_SRC}/models/ds41)
   target_link_libraries(test-hip-device PRIVATE tqllm)
   add_test(NAME hip-device COMMAND test-hip-device)
 

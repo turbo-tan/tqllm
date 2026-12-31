@@ -173,7 +173,7 @@ cudaError_t UdqGpuRepackBuffer::wait_host_slot(int) { return cudaSuccess; }
 cudaError_t UdqGpuRepackBuffer::submit_slot(int, size_t, cudaStream_t, UdqSplitJob) { return cudaErrorNotSupported; }
 cudaError_t UdqGpuRepackBuffer::join_last(size_t, cudaStream_t) { return cudaSuccess; }
 
-// ---- sm_80+ CUDA-only cp.async pack4 DeepSeek-V4.1 MQA accelerator (FP4 uses ds41_attn_mqa_hip.hip) ----
+// ---- sm_80+ CUDA-only cp.async pack4 DeepSeek-V4.1 MQA accelerator (FP4 uses models/ds41/ds41_attn_mqa_hip.hip) ----
 bool ds41_sparse_attn_mqa_pack4(const float *, const float *, const void *, const void *,
                                 const int *, const int *, float *, int, int, int, int, int, int,
                                 float, bool, int, cudaStream_t, bool, bool) {
