@@ -1,6 +1,8 @@
 #pragma once
 // Multi-GPU / multi-box ranks: either one process per GPU over NCCL/TCP or multiple local GPUs in one process.
+#include "tqllm/model.hpp"
 #include <cuda_runtime.h>
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <vector>
@@ -29,6 +31,7 @@ public:
     void group_begin();
     bool alive() const noexcept;  // false once the communicator is no longer usable
     void shutdown() noexcept;  // control link loss wakes both ranks and aborts their device communication
+    void mark_clean_stop() noexcept;  // allow collective ncclCommDestroy on normal teardown; default is abort
     void group_end();
     // host control channel: rank 0's ctl_send goes to every other rank (layer split: each engine call,
     // src/engine/lockstep.hpp), another rank's to rank 0; ctl_recv is the reverse (rank 0 receives this way only with two ranks)
@@ -38,10 +41,14 @@ public:
     void ctl_all_gather(const void * mine, void * all, size_t bytes);
     int local_ranks() const;  // ranks on this machine (they share its RAM)
     int local_downstream() const;  // ranks > rank() on this machine
+    const std::vector<Model::RankDevice> & ranks() const { return ranks_; }
+    void set_layer_range(int rank, uint32_t lo, uint32_t hi);
+    static Model::RankDevice probe_local_rank(int rank, int dev);
     struct Transport;
 private:
-    TpComm(int rank, int world, std::unique_ptr<Transport> tr);
+    TpComm(int rank, int world, std::unique_ptr<Transport> tr, std::vector<Model::RankDevice> ranks);
     std::unique_ptr<Transport> tr_;
     int rank_ = 0, world_ = 1;
+    std::vector<Model::RankDevice> ranks_;
 };
 }  // namespace tqllm

@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <vector>
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX  // windows.h min / max macros break std::min
@@ -12,6 +13,7 @@
 #include <ws2tcpip.h>
 #else
 #include <arpa/inet.h>
+#include <cerrno>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
@@ -111,6 +113,50 @@ inline bool connect(fd_t fd, const std::string & ip, int port) {
     return ::connect(native(fd), reinterpret_cast<sockaddr *>(&a), sizeof a) == 0;
 }
 inline bool valid_ip(const std::string & ip) { in_addr x{}; return inet_pton(AF_INET, ip.c_str(), &x) == 1; }
+// wait up to ms for fd to become readable: 1 = readable, 0 = timeout/EINTR, -1 = error or hangup
+inline int wait_readable(fd_t fd, int ms) {
+#ifdef _WIN32
+    WSAPOLLFD p{};
+    p.fd = SOCKET(fd);
+    p.events = POLLIN;
+    const int r = WSAPoll(&p, 1, ms);
+#else
+    pollfd p{int(fd), POLLIN, 0};
+    const int r = ::poll(&p, 1, ms);
+    if (r < 0 && errno == EINTR) return 0;
+#endif
+    if (r == 0) return 0;
+    if (r < 0) return -1;
+    if (p.revents & (POLLERR | POLLNVAL)) return -1;
+    if (p.revents & POLLIN) return 1;  // check POLLIN before POLLHUP so a final byte is still read
+    return -1;
+}
+// wait up to ms across n fds; states[i]: 1 = readable, 0 = idle, -1 = error or hangup. Returns poll result (0 on EINTR).
+inline int poll_readable(const fd_t * fds, size_t n, int ms, int * states) {
+    if (n == 0) return 0;
+    for (size_t i = 0; i < n; ++i) states[i] = 0;
+#ifdef _WIN32
+    std::vector<WSAPOLLFD> p(n);
+    for (size_t i = 0; i < n; ++i) {
+        p[i].fd = SOCKET(fds[i]);
+        p[i].events = POLLIN;
+        p[i].revents = 0;
+    }
+    const int r = WSAPoll(p.data(), ULONG(n), ms);
+#else
+    std::vector<pollfd> p(n);
+    for (size_t i = 0; i < n; ++i) p[i] = {int(fds[i]), POLLIN, 0};
+    const int r = ::poll(p.data(), n, ms);
+    if (r < 0 && errno == EINTR) return 0;
+#endif
+    if (r <= 0) return r;
+    for (size_t i = 0; i < n; ++i) {
+        if (p[i].revents & (POLLERR | POLLNVAL)) states[i] = -1;
+        else if (p[i].revents & POLLIN) states[i] = 1;  // check POLLIN before POLLHUP so a final byte is still read
+        else if (p[i].revents & POLLHUP) states[i] = -1;
+    }
+    return r;
+}
 // true once the peer hung up or the link failed (waits up to ms)
 inline bool hung_up(const fd_t * fds, size_t n, int ms) {
 #ifdef _WIN32

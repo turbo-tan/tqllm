@@ -681,7 +681,7 @@ struct Ds41VerifyDedupCounts {
     int miss_groups = 0;
     int hit_asgs = 0;
     int miss_asgs = 0;
-    size_t gu_ints = 0;  // == dn_ints == size_t(hit_groups + miss_groups) * kDs41VerifyDedupStride
+    size_t gu_ints = 0;  // size_t(hit_groups + miss_groups) * kDs41VerifyDedupStride; == dn_ints when !identity_out
 };
 
 struct Ds41VerifyDedupPlan {
@@ -694,12 +694,16 @@ struct Ds41VerifyDedupPlan {
 };
 
 // Zero-allocation hit-first dedup map builder writing straight into caller-owned `dst_gu` / `dst_dn`
-// (when `dst_dn == nullptr`, writes `dn_map` contiguously at `dst_gu + gu_ints` for a single H2D upload).
-// Caller must provide capacity >= n * K * kDs41VerifyDedupStride ints per map (2x when `dst_dn == nullptr`).
+// (when `dst_dn == nullptr` and `!identity_out`, writes `dn_map` contiguously at `dst_gu + gu_ints` for a single H2D upload).
+// When `identity_out` is true (A8 expert dedup), writes only `dst_gu` with original assignment index `a` in output slots
+// and treats `missed == nullptr` as all-hits.
+// Caller must provide capacity >= n * K * kDs41VerifyDedupStride ints per map (2x when `!identity_out && !dst_dn`).
 inline Ds41VerifyDedupCounts ds41_fill_verify_dedup_maps(const int *slots, const uint8_t *missed,
-                                                         int n, int K, int *dst_gu, int *dst_dn = nullptr) {
+                                                         int n, int K, int *dst_gu, int *dst_dn = nullptr,
+                                                         bool identity_out = false) {
     Ds41VerifyDedupCounts out{};
-    if (n <= 0 || K <= 0 || n > std::numeric_limits<int>::max() / K || !slots || !missed || !dst_gu) return out;
+    if (n <= 0 || K <= 0 || n > std::numeric_limits<int>::max() / K || !slots || (!identity_out && !missed) || !dst_gu)
+        return out;
     const int total = n * K;
     // Stack-backed intrusive bucket list avoids per-bucket heap allocations on verify (total <= 128).
     constexpr int kStackMax = 128;
@@ -724,7 +728,7 @@ inline Ds41VerifyDedupCounts ds41_fill_verify_dedup_maps(const int *slots, const
     for (int a = 0; a < total; ++a) {
         const int sl = slots[size_t(a)];
         if (sl < 0) continue;  // assignment skipped by GPU launch (e.g. executed on CPU host-tier lane)
-        const uint8_t ms = missed[size_t(a)] != 0 ? 1u : 0u;
+        const uint8_t ms = (missed && missed[size_t(a)] != 0) ? 1u : 0u;
         int bi = -1;
         for (int i = 0; i < n_buckets; ++i) {
             if (b_slot[i] == sl && b_miss[i] == ms) {
@@ -752,9 +756,9 @@ inline Ds41VerifyDedupCounts ds41_fill_verify_dedup_maps(const int *slots, const
     out.gu_ints = map_ints;
     if (map_ints == 0) return out;
     int *gu = dst_gu;
-    int *dn = dst_dn ? dst_dn : (dst_gu + map_ints);
+    int *dn = identity_out ? nullptr : (dst_dn ? dst_dn : (dst_gu + map_ints));
     std::fill_n(gu, map_ints, 0);
-    std::fill_n(dn, map_ints, 0);
+    if (dn) std::fill_n(dn, map_ints, 0);
     int compact = 0;
     size_t g_pos = 0;
     auto emit_phase = [&](uint8_t want_miss) {
@@ -768,16 +772,20 @@ inline Ds41VerifyDedupCounts ds41_fill_verify_dedup_maps(const int *slots, const
                 const size_t base = g_pos * size_t(kDs41VerifyDedupStride);
                 gu[base + 0] = b_slot[i];
                 gu[base + 1] = cnt;
-                dn[base + 0] = b_slot[i];
-                dn[base + 1] = cnt;
+                if (dn) {
+                    dn[base + 0] = b_slot[i];
+                    dn[base + 1] = cnt;
+                }
                 for (int c = 0; c < cnt; ++c) {
                     const int a = cur;
                     cur = next_asg[cur];
-                    const int idx = compact++;
+                    const int idx = identity_out ? a : compact++;
                     gu[base + 2 + size_t(c)] = a / K;
                     gu[base + 2 + size_t(kDs41VerifyDedupCols) + size_t(c)] = idx;
-                    dn[base + 2 + size_t(c)] = idx;
-                    dn[base + 2 + size_t(kDs41VerifyDedupCols) + size_t(c)] = a;
+                    if (dn) {
+                        dn[base + 2 + size_t(c)] = idx;
+                        dn[base + 2 + size_t(kDs41VerifyDedupCols) + size_t(c)] = a;
+                    }
                 }
                 rem -= cnt;
                 ++g_pos;
@@ -796,6 +804,23 @@ inline Ds41VerifyDedupCounts ds41_fill_verify_dedup_maps(const int *slots, const
     emit_phase(0u);
     emit_phase(1u);
     return out;
+}
+
+// Hit-first A8 dedup map builder (FITQ / FITQ 2.0): packs [hit_slots (total), miss_slots (total),
+// hit_dedup_groups, miss_dedup_groups] contiguously into `dst` for a single H2D upload.
+// Caller must provide capacity >= total * (2 + kDs41VerifyDedupStride) ints.
+inline Ds41VerifyDedupCounts ds41_fill_a8_verify_dedup_maps(const int *slots, const uint8_t *missed,
+                                                            int n, int K, int *dst) {
+    Ds41VerifyDedupCounts out{};
+    if (n <= 0 || K <= 0 || n > std::numeric_limits<int>::max() / K || !slots || !dst) return out;
+    const int total = n * K;
+    for (int a = 0; a < total; ++a) {
+        const int sl = slots[size_t(a)];
+        const bool is_miss = missed && missed[size_t(a)] != 0;
+        dst[size_t(a)] = (sl >= 0 && !is_miss) ? sl : -1;
+        dst[size_t(total) + size_t(a)] = (sl >= 0 && is_miss) ? sl : -1;
+    }
+    return ds41_fill_verify_dedup_maps(slots, missed, n, K, dst + 2 * size_t(total), nullptr, /*identity_out=*/true);
 }
 
 inline Ds41VerifyDedupPlan ds41_build_verify_dedup_maps(const std::vector<int> &slots,
@@ -1333,6 +1358,107 @@ inline Ds41MissPartition ds41_partition_cpu_gpu_misses(const std::vector<int> &t
                                                        double ddr_gbps = 0.0) {
     return host_tier_partition_cpu_gpu_misses(tok_counts, slot_bytes, cpu_threads, pcie_gbps, gpu_busy_ms,
                                               gpu_overlap_credit_ms, max_gpu_experts, cpu_cost, ddr_gbps);
+}
+
+// Makespan-paced synchronous empty-slot promotion cap for CPU-lane MoE steps:
+// counts unique misses, accounts for non-promotable (disk) misses as extra CPU work that overlaps with PCIe,
+// and partitions promotable misses via ds41_partition_cpu_gpu_misses so cold start never stalls PCIe.
+// When async promotion cannot drain surplus misses (`allow_zero == false`), floors at 1.
+template <class InRamFn>
+inline int ds41_plan_empty_sync_cap(const std::vector<int> &miss_asg_ids, InRamFn &&in_ram,
+                                    bool require_empty_ram, size_t slot_bytes, int cpu_threads,
+                                    double pcie_gbps, double overlap_credit_ms,
+                                    const HostTierCpuTiming *cpu_cost, double ddr_gbps,
+                                    bool allow_zero) {
+    if (slot_bytes == 0 || miss_asg_ids.empty()) return 0;
+    std::vector<int> uniq_m, uniq_cnt;
+    uniq_m.reserve(miss_asg_ids.size());
+    uniq_cnt.reserve(miss_asg_ids.size());
+    for (int id : miss_asg_ids) {
+        const auto it = std::find(uniq_m.begin(), uniq_m.end(), id);
+        if (it == uniq_m.end()) { uniq_m.push_back(id); uniq_cnt.push_back(1); }
+        else ++uniq_cnt[size_t(it - uniq_m.begin())];
+    }
+    std::vector<int> prom_counts;
+    prom_counts.reserve(uniq_m.size());
+    double extra_cpu_ms = 0.0;
+    for (size_t i = 0; i < uniq_m.size(); ++i) {
+        if (!require_empty_ram || in_ram(uniq_m[i])) prom_counts.push_back(uniq_cnt[i]);
+        else extra_cpu_ms += host_tier_estimate_cpu_ms(uniq_cnt[i], slot_bytes, cpu_threads, cpu_cost);
+    }
+    if (prom_counts.empty()) return 0;
+    const auto epart = ds41_partition_cpu_gpu_misses(
+        prom_counts, slot_bytes, cpu_threads, pcie_gbps, 0.0,
+        overlap_credit_ms + extra_cpu_ms, 64, cpu_cost, ddr_gbps);
+    int cap = int(epart.gpu_idx.size());
+    if (cap == 0 && !allow_zero) cap = 1;
+    return cap;
+}
+
+struct Ds41PendingAsyncPromote {
+    int local_layer = -1;
+    int expert_id = -1;
+    float gain = 0.0f;
+    bool defer_heat = false;
+    bool empty_only = false;
+};
+
+// Queue background promotions for peer-wait / step-boundary flush, holding any verify()-queued items
+// (including 1-token verify(1)) until commit_verify() resolves accepted vs rejected tokens.
+inline void ds41_queue_async_promotes(std::vector<Ds41PendingAsyncPromote> & pending, int local_layer,
+                                      const std::vector<int> & ids, float gain,
+                                      bool defer_heat, bool verify_recording, bool empty_only) {
+    const bool hold_for_commit = defer_heat || verify_recording;
+    for (int pid : ids) pending.push_back({local_layer, pid, gain, hold_for_commit, empty_only});
+}
+
+// Partition queued async promotions into ready (to issue now) vs deferred (still awaiting verify commit),
+// ordering zero-eviction empty-slot fills strictly ahead of full-bank replacements regardless of gain.
+inline std::vector<Ds41PendingAsyncPromote> ds41_take_ready_async_promotes(
+    std::vector<Ds41PendingAsyncPromote> & pending) {
+    std::vector<Ds41PendingAsyncPromote> ready, deferred;
+    ready.reserve(pending.size());
+    for (const auto & c : pending) (c.defer_heat ? deferred : ready).push_back(c);
+    pending = std::move(deferred);
+    auto clean_gain = [](float g) { return (std::isfinite(g) && g > 0.0f) ? g : 0.0f; };
+    std::stable_sort(ready.begin(), ready.end(), [&](const Ds41PendingAsyncPromote & a, const Ds41PendingAsyncPromote & b) {
+        if (a.empty_only != b.empty_only) return a.empty_only;
+        return clean_gain(a.gain) > clean_gain(b.gain);
+    });
+    return ready;
+}
+
+// Resolve queued speculative async promotions against the committed verify prefix `k` of `verify_n`:
+// drops rejected experts (including rejected 1-token verify(1)->commit(0)) and clears `defer_heat` on accepted ones.
+inline std::vector<Ds41PendingAsyncPromote> ds41_filter_committed_async_promotes(
+    const std::vector<Ds41PendingAsyncPromote> & pending,
+    const std::vector<std::vector<int>> & layer_routes,
+    int verify_n, int k, int top_k) {
+    std::vector<Ds41PendingAsyncPromote> kept;
+    kept.reserve(pending.size());
+    const size_t committed_asgs = (k > 0 && top_k > 0) ? (size_t(k) * size_t(top_k)) : 0u;
+    for (auto c : pending) {
+        if (!c.defer_heat) {
+            kept.push_back(c);
+            continue;
+        }
+        if (k <= 0) continue;
+        if (verify_n == 1) {
+            // Single-token verify(1) uses the eager decode MoE path (layer_routes not populated): k >= 1 accepts token 0.
+            c.defer_heat = false;
+            kept.push_back(c);
+            continue;
+        }
+        if (c.local_layer < 0 || size_t(c.local_layer) >= layer_routes.size()) continue;
+        const auto & routes = layer_routes[size_t(c.local_layer)];
+        const size_t lim = std::min(routes.size(), committed_asgs);
+        if (std::find(routes.begin(), routes.begin() + ptrdiff_t(lim), c.expert_id) !=
+            routes.begin() + ptrdiff_t(lim)) {
+            c.defer_heat = false;
+            kept.push_back(c);
+        }
+    }
+    return kept;
 }
 
 inline std::vector<int> ds41_select_prefill_cpu_experts(const std::vector<std::vector<int>> &buckets,

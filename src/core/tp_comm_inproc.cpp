@@ -1,4 +1,5 @@
 #include "tp_comm_internal.hpp"
+#include "platform/sock.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -512,10 +513,41 @@ private:
 
 }  // namespace
 
-TpComm::TpComm(int rank, int world, std::unique_ptr<Transport> tr)
-    : tr_(std::move(tr)), rank_(rank), world_(world) {}
+TpComm::TpComm(int rank, int world, std::unique_ptr<Transport> tr, std::vector<Model::RankDevice> ranks)
+    : tr_(std::move(tr)), rank_(rank), world_(world), ranks_(std::move(ranks)) {}
 
 TpComm::~TpComm() = default;
+
+Model::RankDevice TpComm::probe_local_rank(int rank, int dev) {
+    Model::RankDevice info;
+    info.rank = rank;
+    info.host = sock::hostname();
+    if (dev < 0) return info;
+    char pci[32]{};
+    if (cudaDeviceGetPCIBusId(pci, sizeof pci, dev) == cudaSuccess) {
+        info.bus.assign(pci, size_t(std::find(pci, pci + sizeof pci, '\0') - pci));
+    } else {
+        (void) cudaGetLastError();
+    }
+    cudaDeviceProp prop{};
+    if (cudaGetDeviceProperties(&prop, dev) == cudaSuccess) {
+        info.name.assign(prop.name, size_t(std::find(prop.name, prop.name + sizeof prop.name, '\0') - prop.name));
+        info.total_bytes = uint64_t(prop.totalGlobalMem);
+    } else {
+        (void) cudaGetLastError();
+    }
+    return info;
+}
+
+void TpComm::set_layer_range(int rank, uint32_t lo, uint32_t hi) {
+    for (auto & r : ranks_) {
+        if (r.rank == rank) {
+            r.layer_start = lo;
+            r.layer_end = hi;
+            return;
+        }
+    }
+}
 
 std::vector<std::shared_ptr<TpComm>> TpComm::make_inproc(const std::vector<int> & devices) {
     const int world = int(devices.size());
@@ -545,11 +577,15 @@ std::vector<std::shared_ptr<TpComm>> TpComm::make_inproc(const std::vector<int> 
     }
     if (have_saved && saved >= 0) (void) cudaSetDevice(saved);
 
+    std::vector<Model::RankDevice> ranks;
+    ranks.reserve(size_t(world));
+    for (int r = 0; r < world; ++r) ranks.push_back(probe_local_rank(r, devices[size_t(r)]));
+
     auto grp = std::make_shared<InProcGroup>(devices);
     std::vector<std::shared_ptr<TpComm>> comms;
     comms.reserve(size_t(world));
     for (int r = 0; r < world; ++r)
-        comms.emplace_back(new TpComm(r, world, std::make_unique<InProcTransport>(r, grp)));
+        comms.emplace_back(new TpComm(r, world, std::make_unique<InProcTransport>(r, grp), ranks));
     return comms;
 }
 
@@ -562,6 +598,7 @@ void TpComm::group_begin() { tr_->group_begin(); }
 void TpComm::group_end() { tr_->group_end(); }
 bool TpComm::alive() const noexcept { return tr_ && tr_->alive(); }
 void TpComm::shutdown() noexcept { if (tr_) tr_->shutdown(); }
+void TpComm::mark_clean_stop() noexcept { if (tr_) tr_->mark_clean_stop(); }
 void TpComm::ctl_send(const void * buf, size_t bytes) { tr_->ctl_send(buf, bytes); }
 void TpComm::ctl_recv(void * buf, size_t bytes) { tr_->ctl_recv(buf, bytes); }
 void TpComm::ctl_all_gather(const void * mine, void * all, size_t bytes) { tr_->ctl_all_gather(mine, all, bytes); }

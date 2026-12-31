@@ -1060,7 +1060,7 @@ MongrelKvError plan_mkkv_hydration(
         }
         const MkkvTargetLayerContract & tc = *it->second;
         const bool lv_global = (lv.is_global != 0);
-        if (parsed.version == MK_MKKV_VERSION_V1 && !expected_swa.empty() && lv_global != tc.is_global) {
+        if (!expected_swa.empty() && lv_global != tc.is_global) {
             return fail_with(MongrelKvError::make(MongrelKvErrorKind::Validation, "mongrel_kv_invalid",
                                                   "MKKV layer " + std::to_string(lv.layer_id) + " is_global flag disagrees with target model"));
         }
@@ -1202,6 +1202,9 @@ MongrelKvError encode_mkkv_page(
 
     uint8_t * raw = nullptr;
     size_t len = 0;
+    if (scope_id > static_cast<uint8_t>(MK_SCOPE_GENERIC_GLOBAL)) {
+        return map_mk_error(MK_ERR_BAD_HEADER, "MKKV encode failed");
+    }
     const auto scope = static_cast<mk_mkkv_scope_t>(scope_id);
     const mk_status_t st = version2_mixed
                                ? mk_mkkv_encode_v2(scope, n_tokens, n_kv_heads, inputs.data(), inputs.size(),

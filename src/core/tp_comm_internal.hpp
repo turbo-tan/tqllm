@@ -19,6 +19,7 @@ struct TpComm::Transport {
     virtual void group_end() = 0;
     virtual bool alive() const noexcept = 0;
     virtual void shutdown() noexcept = 0;
+    virtual void mark_clean_stop() noexcept {}
     virtual void ctl_send(const void * buf, size_t bytes) = 0;
     virtual void ctl_recv(void * buf, size_t bytes) = 0;
     virtual void ctl_all_gather(const void * mine, void * all, size_t bytes) = 0;

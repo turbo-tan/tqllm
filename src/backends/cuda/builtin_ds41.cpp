@@ -58,9 +58,6 @@ std::unique_ptr<LockstepEngine> split_ds41_rank(const GgufFile & ds, uint32_t c,
     size_t shared_host_avail = 0;
     bool dspark_cpu_experts = false;
     {
-        std::vector<uint64_t> cost; uint64_t fixed = 0;
-        std::function<bool(uint32_t)> clean_cut;
-        int max_last_cut = -1;
         const size_t fr = device_free_bytes();
         ds_cfg = ds41_parse_config(ds);
         ds41_validate_schema(ds, ds_cfg);
@@ -72,7 +69,6 @@ std::unique_ptr<LockstepEngine> split_ds41_rank(const GgufFile & ds, uint32_t c,
             (is_last && !o.draft_model.empty()) ? ds41_dspark_split_info(o.draft_model) : Ds41DsparkSplitInfo{};
         // output.weight and DSpark are allocated only on the last rank (hi == n_layer), not on every rank:
         // only the last rank opens the drafter header and broadcasts its footprint and lowest tap via SplitInit.
-        fixed = base_fixed;
         const uint64_t my_fixed = base_fixed + (is_last ? (head_bytes + uint64_t(my_dspark.vram_bytes)) : 0);
         const uint64_t my_budget = fr > my_fixed ? uint64_t(fr) - my_fixed : 0;
         const uint64_t dspark_non_exp = my_dspark.vram_bytes > my_dspark.routed_expert_bytes
@@ -126,13 +122,12 @@ std::unique_ptr<LockstepEngine> split_ds41_rank(const GgufFile & ds, uint32_t c,
                              my_cpu_flags, my_usable_tier_bytes};
         std::vector<SplitInit> all_init(static_cast<size_t>(comm->world()));
         comm->ctl_all_gather(&mine, all_init.data(), sizeof mine);
-        uint64_t dspark_bytes = all_init.back().dspark_bytes;
+        const uint64_t dspark_bytes = all_init.back().dspark_bytes;
         const uint64_t dspark_routed = all_init.back().dspark_routed_bytes;
         const bool dspark_cpu_ok = (all_init.back().dspark_cpu_flags & 1ull) != 0;
         const bool dspark_gpu_ok = (all_init.back().dspark_cpu_flags & 2ull) != 0;
         const bool last_model_exceeds_ram = (all_init.back().dspark_cpu_flags & 16ull) != 0;
         const int min_tap = int(all_init.back().min_tap);
-        max_last_cut = min_tap;
         uint64_t total_budget = 0;
         uint64_t min_host_avail = my_host_avail;
         uint64_t cluster_tier_bytes = 0;
@@ -165,15 +160,14 @@ std::unique_ptr<LockstepEngine> split_ds41_rank(const GgufFile & ds, uint32_t c,
             target_vram.non_expert_bytes + target_vram.routed_expert_bytes, total_budget, last_host_avail,
             dspark_gpu_ok, target_cpu_lane, last_rank_vram);
         if (dspark_cpu_experts) {
-            dspark_bytes -= dspark_routed;
             total_budget = total_budget - all_init.back().vram_budget + all_init.back().vram_budget_cpu_dspark;
         }
-        cost = ds41_split_costs(ds, ds_cfg, c, total_budget, /*reference_quant=*/true);
-        if (!cost.empty()) cost.back() += head_bytes + dspark_bytes;
-        clean_cut = [&ds_cfg, min_tap](uint32_t cut) {
+        const uint64_t rank_fixed = dspark_cpu_experts ? my_fixed_cpu : my_fixed;
+        const auto cost = ds41_split_costs(ds, ds_cfg, c, total_budget, /*reference_quant=*/true);
+        const auto clean_cut = [&ds_cfg, min_tap](uint32_t cut) {
             return ds41_cut(ds_cfg, int(cut)).clean() && (min_tap < 0 || int(cut) <= min_tap);
         };
-        const auto ranges = agree_split(*comm, cost, fixed, fr, o.split_at, {}, clean_cut, max_last_cut);
+        const auto ranges = agree_split(*comm, cost, rank_fixed, fr, o.split_at, {}, clean_cut, min_tap);
         o.split_at = range_bounds(ranges);
         ds_range = ranges[size_t(comm->rank())];
     }

@@ -1759,6 +1759,7 @@ int main() {
     // Always run self-contained unit & review regression tests (zero external fixture dependency).
     test_pr_review_regressions();
     test_fast_load_parity_and_rejection();
+    g_failures += test_mongrelkv_generic_global_gemma4();
 
     const fs::path cdir = find_conformance_dir();
     if (!cdir.empty() && fs::exists(cdir / "vectors.json")) {

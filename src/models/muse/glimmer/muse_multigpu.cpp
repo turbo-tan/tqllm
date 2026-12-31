@@ -5,6 +5,7 @@
 #include "env_flags.hpp"
 #include "kv_names.hpp"
 #include "muse_engine.hpp"
+#include "tp_comm.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -967,6 +968,21 @@ Dflash2Drafter::HeadFn MuseEngine::dfl_head() {
             head_.fmt->matvec_f32(head_, cur().xh.as<__half>(), logits + size_t(r) * V, nr, s);
         }
     };
+}
+
+std::vector<Model::RankDevice> MuseEngine::rank_devices() const {
+    if (devs_.size() <= 1u) return {};
+    std::vector<Model::RankDevice> out;
+    out.reserve(devs_.size());
+    for (size_t r = 0; r < devs_.size(); ++r) {
+        Model::RankDevice d = TpComm::probe_local_rank(int(r), devs_[r].dev);
+        if (!tp_mode_) {
+            d.layer_start = devs_[r].range.lo;
+            d.layer_end = devs_[r].range.hi;
+        }
+        out.push_back(std::move(d));
+    }
+    return out;
 }
 
 }  // namespace muse_detail

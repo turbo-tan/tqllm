@@ -475,6 +475,7 @@ struct MuseEngine final : Engine, MemoryLoans {
     void read_verify_amax(int n, uint32_t * dst);
     void commit(int) override {}
     void synchronize() override;
+    std::vector<Model::RankDevice> rank_devices() const override;
     uint32_t layers() const override { return hp.n_layer; }
     uint32_t hidden() const override { return hp.n_embd; }
     uint32_t vocab() const override { return hp.vocab_size; }

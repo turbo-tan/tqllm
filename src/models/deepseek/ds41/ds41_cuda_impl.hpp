@@ -403,6 +403,7 @@ struct Ds41Cuda final : Engine, MemoryLoans, ChunkedPrefill {
     const float *logits() const override { return scores; }
     const float *verify_logits() const override { return tp ? nullptr : scores; }  // [n][vocab] of the last verify
     void synchronize() override;
+    std::vector<Model::RankDevice> rank_devices() const override;
     void synchronize_blocking(const char *what);
     uint32_t layers() const override { return cfg.n_layer; }
     uint32_t hidden() const override { return cfg.hidden; }
@@ -455,13 +456,14 @@ struct Ds41Cuda final : Engine, MemoryLoans, ChunkedPrefill {
         std::vector<HostTierCpuAssignment> ram_asgs, miss_asgs;
     } cpu_lane_scratch;
     double drip_bw_bpus = 0.0;        // Fixed calibrated/fallback refill bandwidth (bytes/us)
-    struct PendingAsyncPromote {
-        int local_layer = -1;
-        int expert_id = -1;
-        float gain = 0.0f;
-        bool defer_heat = false;
-    };
+    using PendingAsyncPromote = Ds41PendingAsyncPromote;
     std::vector<PendingAsyncPromote> pending_async_promotes;
+    void drop_unresolved_async_promotes() noexcept {
+        pending_async_promotes.erase(
+            std::remove_if(pending_async_promotes.begin(), pending_async_promotes.end(),
+                           [](const PendingAsyncPromote &c) { return c.defer_heat; }),
+            pending_async_promotes.end());
+    }
     bool force_borrow = false;  // tests (ds41_force_prefill_borrow)
     std::function<void()> first_token_hook;  // set_first_token_hook: streams the first token before the bank refill
     std::exception_ptr deferred_hook_error;  // generate_spec: raised once every rank has run the whole generation
@@ -1058,6 +1060,14 @@ struct Ds41Cuda final : Engine, MemoryLoans, ChunkedPrefill {
                             const float *x_f32, const A8ExpertRoutes &routes, int act_rows,
                             float limit, __nv_bfloat16 *out_b, const A8Act *pre_shared = nullptr,
                             const int *host_counts = nullptr);
+    static bool has_a8_experts(const Mat &g, const Mat &u, const Mat &d) noexcept {
+        return g.fmt && u.fmt && d.fmt && g.fmt == u.fmt && g.fmt->has_expert_a8() && d.fmt->has_expert_a8();
+    }
+    Ds41VerifyDedupCounts upload_a8_verify_dedup(const int *slots, const uint8_t *missed, int n);
+    void project_a8_verify_phase(int local_layer, const Mat &g, const Mat &u, const Mat &d, int n,
+                                 float limit, const A8Act *pre_shared, const Ds41VerifyDedupCounts &dp, bool miss_phase);
+    void run_verify_a8_dedup(int local_layer, const Mat &g, const Mat &u, const Mat &d,
+                             const std::vector<int> &slots, int n, float limit);
     bool can_stage_cpu_x(int local_layer, int n) const noexcept {
         return pinned_cpu_x && cpu_x_ev && cpu_lane_active(local_layer) &&
                n > 0 && n <= std::min(chunk, HostTierCpuExec::kMaxTokens);

@@ -336,22 +336,25 @@ void test_dense_all_16_codes() {
         CHK(std::memcmp(gf.data(), gg.data(), gf.size() * sizeof(float)) == 0);
     }
 
-    // 3b. Exercise exact KW=2 (nb <= 10 * splits) vs KW=4 (nb > 10 * splits) boundary across fused/non-fused,
-    //     uneven split-K (unrotated & rotated), half-integer centre (fq4), partial tails n={1,3,4,5,8},
-    //     poisoned d_y + d_ws, and bitwise column parity including token 7 (2nd KW=2 reduction iteration).
+    // 3b. Exercise exact KW=2 (nb <= 10 * splits) vs KW=4 (nb > 10 * splits) boundary, plain8 ping-pong LDS
+    //     wraparound & nb%4={1,2,3} tails, fused/non-fused, uneven split-K, half-integer centre (fq4),
+    //     all MaxTok transitions n={1..8}, poisoned d_y + d_ws, and bitwise column parity including token 7.
     {
         static constexpr struct {
             uint8_t code; int rows; int cols; bool rot_out; int expect_splits;
         } kDecodeCases[] = {
-            {kFitqCodeFq3p5, 256, 1280, false, 1},  // nb=10, splits=1 -> KW=2 fused
-            {kFitqCodeFq3p5, 256, 1280, true,  1},  // nb=10, splits=1 -> KW=2 non-fused
-            {kFitqCodeFq3p5, 256, 1408, false, 1},  // nb=11, splits=1 -> KW=4 fused (boundary +1)
-            {kFitqCodeFq4,   256, 1408, false, 1},  // nb=11, splits=1 -> KW=4 fused + kHasCentre (act.sum) + BF16
-            {kFitqCodeFq3p5, 256, 1408, true,  1},  // nb=11, splits=1 -> KW=4 non-fused
-            {kFitqCodeFq3p5, 256, 2560, false, 2},  // nb=20, splits=2 (nb/sp=10) -> KW=2 split-K unrotated
-            {kFitqCodeFq3p5, 256, 2432, true,  2},  // nb=19, splits=2 (uneven)   -> KW=2 split-K rotated
-            {kFitqCodeFq3p5, 256, 2688, false, 2},  // nb=21, splits=2 (boundary +1, uneven) -> KW=4 split-K unrotated
-            {kFitqCodeFq4,   256, 2688, true,  2},  // nb=21, splits=2 (kHasCentre, uneven)  -> KW=4 split-K rotated
+            {kFitqCodeFq3p5,  256, 1280, false, 1},  // nb=10, splits=1 -> KW=2 fused
+            {kFitqCodeFq3p5,  256, 1280, true,  1},  // nb=10, splits=1 -> KW=2 non-fused
+            {kFitqCodeFq3p5,  256, 1408, false, 1},  // nb=11, splits=1 -> KW=4 fused (boundary +1)
+            {kFitqCodeFq4,    256, 1408, false, 1},  // nb=11, splits=1 -> KW=4 fused + kHasCentre (act.sum) + BF16
+            {kFitqCodeFq3p5,  256, 1408, true,  1},  // nb=11, splits=1 -> KW=4 non-fused
+            {kFitqCodeFq3p5,  256, 2560, false, 2},  // nb=20, splits=2 (nb/sp=10) -> KW=2 split-K unrotated
+            {kFitqCodeFq3p5,  256, 2432, true,  2},  // nb=19, splits=2 (uneven)   -> KW=2 split-K rotated
+            {kFitqCodeFq3p5,  256, 2688, false, 2},  // nb=21, splits=2 (boundary +1, uneven) -> KW=4 split-K unrotated
+            {kFitqCodeFq4,    256, 2688, true,  2},  // nb=21, splits=2 (kHasCentre, uneven)  -> KW=4 split-K rotated
+            {kFitqCodePlain8, 256, 640,  false, 1},  // nb=5  (nb%4=1 tail), plain8 fused
+            {kFitqCodePlain8, 256, 1280, false, 1},  // nb=10 (nb%4=2, 3 iters ping-pong wrap), plain8 fused + modes
+            {kFitqCodePlain8, 256, 1408, true,  1},  // nb=11 (nb%4=3, 3 iters ping-pong wrap), plain8 rotated
         };
         uint32_t kseed = 9100u;
         for (const auto & tc : kDecodeCases) {
@@ -370,7 +373,7 @@ void test_dense_all_16_codes() {
                                          ref_y.data() + size_t(t) * size_t(tc.rows), tc.rows, tc.cols);
             }
             auto run_f32 = [&](const float * x_ptr, int n) {
-                CHK(v2_split_k(tc.cols, tc.rows, n) == tc.expect_splits);
+                CHK(plan_v2_dense_mma(tc.rows, tc.cols, n, tc.code == kFitqCodePlain8).splits == tc.expect_splits);
                 const size_t y_elems = size_t(n) * size_t(tc.rows);
                 DevBuf<float> d_y{y_elems};
                 ck(cudaMemset(d_y.p, 0xff, y_elems * sizeof(float)));
@@ -386,12 +389,12 @@ void test_dense_all_16_codes() {
             const auto y1_col7 = run_f32(d_x.p + 7u * size_t(tc.cols), 1);
             std::vector<float> prev_y = y1_col0;
             int prev_n = 1;
-            for (int n : {1, 3, 4, 5, 8}) {
+            for (int n : {1, 2, 3, 4, 5, 6, 7, 8}) {
                 const auto got = (n == 1) ? y1_col0 : run_f32(d_x.p, n);
                 std::vector<float> ref_sub(ref_y.begin(), ref_y.begin() + ptrdiff_t(size_t(n) * size_t(tc.rows)));
                 CHK(max_abs_finite(got, ref_sub) < 1e-2);
                 if (n > 1) {
-                    // Every preceding column must match bit-identically across MaxTok transitions (1->3->4->5->8).
+                    // Every preceding column must match bit-identically across all MaxTok transitions (1..8).
                     CHK(std::memcmp(prev_y.data(), got.data(), size_t(prev_n) * size_t(tc.rows) * sizeof(float)) == 0);
                 }
                 if (n == 8) {
@@ -401,6 +404,54 @@ void test_dense_all_16_codes() {
                 }
                 prev_y = got;
                 prev_n = n;
+            }
+            if (tc.code == kFitqCodePlain8 && !tc.rot_out && tc.cols == 1280) {
+                // Fused plain8 multi-token non-F32 output modes (n=6) + direct tile=8 multi-tile (tokens=9, blockIdx.y>0)
+                // + 4B-misaligned weight stream scalar fallback (w_vec16 == false).
+                for (A8OutMode mode : {A8OutMode::BF16, A8OutMode::BF16AsF32, A8OutMode::F16FromBf16}) {
+                    const size_t elem_b = a8_out_elem_bytes(mode);
+                    const size_t n_m = 6u, elems = n_m * size_t(tc.rows);
+                    DevBuf<char> d_ym{elems * elem_b};
+                    const size_t ws_b = fmt->a8_workspace_bytes(m, int(n_m), false);
+                    DevBuf<char> d_ws{ws_b};
+                    fmt->project_a8(m, d_x.p, d_ym.p, mode, int(n_m), nullptr, ws_b ? d_ws.p : nullptr, nullptr);
+                    ck(cudaDeviceSynchronize());
+                    const auto got_b = d_ym.get(elems * elem_b);
+                    for (size_t i = 0; i < elems; ++i) {
+                        const float v = prev_y[i];
+                        if (mode == A8OutMode::BF16) {
+                            const __nv_bfloat16 e = __float2bfloat16_rn(v);
+                            CHK(std::memcmp(got_b.data() + i * 2u, &e, 2u) == 0);
+                        } else if (mode == A8OutMode::BF16AsF32) {
+                            const float e = __bfloat162float(__float2bfloat16_rn(v));
+                            CHK(std::memcmp(got_b.data() + i * 4u, &e, 4u) == 0);
+                        } else {
+                            const __half e = __float2half_rn(__bfloat162float(__float2bfloat16_rn(v)));
+                            CHK(std::memcmp(got_b.data() + i * 2u, &e, 2u) == 0);
+                        }
+                    }
+                }
+                const int n9 = 9;
+                const auto x9 = make_inputs(tc.cols, n9, kseed++);
+                DevBuf<float> d_x9{x9.size()}, d_y9{size_t(n9) * size_t(tc.rows)};
+                d_x9.put(x9);
+                DevBuf<char> d_act9{fmt->a8_act_bytes(tc.cols, n9)};
+                A8Act act9 = fmt->a8_act_view(d_act9.p, tc.cols, n9);
+                fmt->act_a8(m, d_x9.p, n9, tc.cols, act9, nullptr);
+                // Shift weight payload by +4B to exercise w_vec16 == false on multi-tile blockIdx.y > 0.
+                const size_t w_bytes = size_t(tc.rows) * size_t(tc.cols);
+                DevBuf<char> d_wpad{w_bytes + 4u};
+                ck(cudaMemcpy(d_wpad.p + 4, m.p, w_bytes, cudaMemcpyDeviceToDevice));
+                Mat m_unaligned = m;
+                m_unaligned.p = d_wpad.p + 4;
+                v2_mma_plain8(m_unaligned, act9, n9, 8, 1, nullptr, d_y9.p, A8OutMode::F32, nullptr);
+                ck(cudaDeviceSynchronize());
+                const auto y9 = d_y9.get(size_t(n9) * size_t(tc.rows));
+                for (int t = 0; t < n9; ++t) {
+                    const auto ref1 = run_f32(d_x9.p + size_t(t) * size_t(tc.cols), 1);
+                    CHK(std::memcmp(y9.data() + size_t(t) * size_t(tc.rows), ref1.data(),
+                                    size_t(tc.rows) * sizeof(float)) == 0);
+                }
             }
             if (tc.code == kFitqCodeFq4 && !tc.rot_out && tc.expect_splits == 1) {
                 const size_t y_elems = 5u * size_t(tc.rows);
@@ -454,8 +505,8 @@ void test_dense_all_16_codes() {
         const std::vector<float> x(size_t(cols) * 10u, 128.0f);
         DevBuf<float> d_x{x.size()}, d_y{size_t(rows) * 10u};
         d_x.put(x);
-        // Check both decode (n=1) and prefill (n=10) paths
-        for (int n : {1, 10}) {
+        // Check decode (n=1), all multi-token LDS paths (n=2,4,6,8), and prefill (n=10)
+        for (int n : {1, 2, 4, 6, 8, 10}) {
             DevBuf<char> d_ws{fmt->a8_workspace_bytes(m, n, false)};
             fmt->project_a8(m, d_x.p, d_y.p, A8OutMode::F32, n, nullptr, d_ws.p, nullptr);
             ck(cudaDeviceSynchronize());
@@ -488,7 +539,7 @@ void test_dense_all_16_codes() {
                 DevBuf<char> d_act_pad{fmt->a8_act_bytes(cols, n) + 4u};
                 A8Act act_unaligned = fmt->a8_act_view(d_act_pad.p + 4, cols, n);
                 fmt->act_a8(m, d_x_pad.p + 1, n, cols, act_unaligned, nullptr);
-                for (int m_n : {1, 10}) {
+                for (int m_n : {1, 6, 10}) {
                     DevBuf<char> d_ws{fmt->a8_workspace_bytes(m, m_n, true)};
                     fmt->project_a8(m, nullptr, d_y_pad.p + 1, A8OutMode::F32, m_n, nullptr,
                                     d_ws.p, &act_unaligned);
@@ -552,11 +603,17 @@ void test_routed_experts_mixed_codes() {
     OwnedPool pool;
     const Mat m_in = fmt->load_a8_input(raws_g[0], cols, pool.uploader(), nullptr);
 
-    // 1. Decode (splits=1): flat vs dedup (bit-identical!) across all 15 slots + asymmetric slot 1 (fq3p5 vs fq6)
+    // 1. Decode (splits=1): flat vs dedup (bit-identical!) across all 15 slots + asymmetric slot 1 (fq3p5 vs fq6),
+    //    distinct-token 8-way slot 0 + intermediate width 5 (slot 1) + fused BF16 dedup == flat bitwise parity.
     {
-        const int n_tok = 9, total = n_tok * topk;
+        const int n_tok = 14, total = n_tok * topk;
         const auto x = make_inputs(cols, n_tok, 7100u);
-        const std::vector<int> slots = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 0, 1, -1};
+        // Distinct tokens for every slot-0 (8-way: toks 0,2,4,6,8,10,11,12) and slot-1 (5-way: toks 0,1,3,5,7)
+        // occurrence so any column swap is caught bitwise; all 15 active slots + sentinel slot -1 covered.
+        const std::vector<int> slots = {
+            0, 1,  2, 1,  0, 3,  4, 1,  0, 5,  6, 1,  0, 7,
+            8, 1,  0, 9, 10,11,  0,12,  0,13,  0,14,  2,-1,
+        };
         std::vector<int> slot_of(static_cast<size_t>(E));
         for (int e = 0; e < E; ++e) slot_of[size_t(e)] = e;
 
@@ -594,10 +651,13 @@ void test_routed_experts_mixed_codes() {
         d_yg_nosh.put(init_f); d_yu_nosh.put(init_f);
         if (ex_bytes) ck(cudaMemset(d_ex.p, 0xFF, ex_bytes));
         fmt->expert_gateup_a8(mg, mu, rows, d_x.p, r_ded, {d_yg_nosh.p}, {d_yu_nosh.p}, false, nullptr, nullptr, {}, d_ex.p);
-        // Also verify fused splits==1 flat decode with bf16=true and extra_workspace=nullptr matches F32 rounded to BF16
+        // Also verify fused splits==1 flat AND dedup decode with bf16=true match F32 rounded to BF16 bitwise
         DevBuf<__nv_bfloat16> d_yg_bf16{init_b.size()}, d_yu_bf16{init_b.size()};
-        d_yg_bf16.put(init_b); d_yu_bf16.put(init_b);
-        fmt->expert_gateup_a8(mg, mu, rows, nullptr, r_flat, {d_yg_bf16.p}, {d_yu_bf16.p}, true, nullptr, nullptr, shared, nullptr);
+        DevBuf<__nv_bfloat16> d_yg_dbf16{init_b.size()}, d_yu_dbf16{init_b.size()};
+        d_yg_bf16.put(init_b);  d_yu_bf16.put(init_b);
+        d_yg_dbf16.put(init_b); d_yu_dbf16.put(init_b);
+        fmt->expert_gateup_a8(mg, mu, rows, nullptr, r_flat, {d_yg_bf16.p},  {d_yu_bf16.p},  true, nullptr, nullptr, shared, nullptr);
+        fmt->expert_gateup_a8(mg, mu, rows, nullptr, r_ded,  {d_yg_dbf16.p}, {d_yu_dbf16.p}, true, nullptr, nullptr, shared, nullptr);
         ck(cudaDeviceSynchronize());
 
         const auto yg_f = d_yg_flat.get(init_f.size());
@@ -608,10 +668,14 @@ void test_routed_experts_mixed_codes() {
         const auto yu_ns = d_yu_nosh.get(init_f.size());
         const auto yg_b = d_yg_bf16.get(init_b.size());
         const auto yu_b = d_yu_bf16.get(init_b.size());
+        const auto yg_db = d_yg_dbf16.get(init_b.size());
+        const auto yu_db = d_yu_dbf16.get(init_b.size());
         CHK(std::memcmp(yg_f.data(), yg_d.data(), yg_f.size() * sizeof(float)) == 0);
         CHK(std::memcmp(yu_f.data(), yu_d.data(), yu_f.size() * sizeof(float)) == 0);
         CHK(std::memcmp(yg_f.data(), yg_ns.data(), yg_f.size() * sizeof(float)) == 0);
         CHK(std::memcmp(yu_f.data(), yu_ns.data(), yu_f.size() * sizeof(float)) == 0);
+        CHK(std::memcmp(yg_b.data(), yg_db.data(), yg_b.size() * sizeof(__nv_bfloat16)) == 0);
+        CHK(std::memcmp(yu_b.data(), yu_db.data(), yu_b.size() * sizeof(__nv_bfloat16)) == 0);
         for (size_t i = 0; i < yg_f.size(); ++i) {
             CHK(__bfloat162float(yg_b[i]) == __bfloat162float(__float2bfloat16_rn(yg_f[i])));
             CHK(__bfloat162float(yu_b[i]) == __bfloat162float(__float2bfloat16_rn(yu_f[i])));

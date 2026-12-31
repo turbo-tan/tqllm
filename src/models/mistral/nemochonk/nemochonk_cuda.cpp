@@ -53,6 +53,10 @@ void NemoChonkCuda::synchronize() {
     check_expert_slots();
 }
 
+std::vector<Model::RankDevice> NemoChonkCuda::rank_devices() const {
+    return tp ? tp->ranks() : std::vector<Model::RankDevice>{};
+}
+
 void NemoChonkCuda::set_sampling(float temperature, float top_p, int top_k, uint64_t seed, float presence) {
     samp.temperature = temperature > 0.0f ? temperature : 0.0f;
     samp.top_p = (top_p > 0.0f && top_p <= 1.0f) ? top_p : 1.0f;

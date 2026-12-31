@@ -140,24 +140,22 @@ std::unique_ptr<LockstepEngine> split_nemochonk_engine_rank(const GgufFile & g, 
         // Rank-local scratch reflects this card's own MMA/workspace policy even in hybrid splits (e.g. Blackwell + RDNA4).
         const uint64_t my_scratch = plan_with(dense_quant, tqllm::has_mma_m16n8()).scratch_per_rank_bytes;
         const uint64_t eff_margin = std::max<uint64_t>(margin, uint64_t(384) << 20);
-        const uint64_t fixed = std::max(uint64_t(1) << 30, eff_margin + my_scratch);
         const bool is_last = (comm->rank() == comm->world() - 1);
-        const uint64_t my_fixed = fixed + (is_last ? plan.head_bytes : 0u);
+        const uint64_t my_fixed =
+            std::max(uint64_t(1) << 30, eff_margin + my_scratch) + (is_last ? plan.head_bytes : 0u);
         const uint64_t my_budget = fr > my_fixed ? uint64_t(fr) - my_fixed : 0u;
         const uint64_t my_host_avail = uint64_t(host_available_ram_bytes());
 
-        struct SplitInit { uint64_t vram_budget, host_avail, fixed; };
-        const SplitInit mine{my_budget, my_host_avail, fixed};
+        struct SplitInit { uint64_t vram_budget, host_avail; };
+        const SplitInit mine{my_budget, my_host_avail};
         std::vector<SplitInit> all_init(size_t(comm->world()));
         comm->ctl_all_gather(&mine, all_init.data(), sizeof mine);
 
         uint64_t total_budget = 0;
         uint64_t min_host_avail = my_host_avail;
-        uint64_t split_fixed = fixed;
         for (const auto & r : all_init) {
             total_budget += r.vram_budget;
             if (r.host_avail && (!min_host_avail || r.host_avail < min_host_avail)) min_host_avail = r.host_avail;
-            split_fixed = std::max(split_fixed, r.fixed);
         }
         const size_t shared_host_avail = (comm->local_ranks() == comm->world()) ? size_t(min_host_avail) : size_t(my_host_avail);
 
@@ -176,10 +174,9 @@ std::unique_ptr<LockstepEngine> split_nemochonk_engine_rank(const GgufFile & g, 
                  : (size_t(plan.host_expert_bytes) > shared_host_avail));
         const bool fitq2_experts = std::any_of(g.tensors.begin(), g.tensors.end(),
                                                [](const auto & kv) { return kv.second.type == GGML_FITQ2_EXPS; });
-        std::vector<uint64_t> cost =
+        const std::vector<uint64_t> cost =
             nemochonk_split_costs(plan, total_budget, nemochonk_mtp_vram_spread(expect_nvme_spill, fitq2_experts));
-        if (!cost.empty()) cost.back() += plan.head_bytes;
-        const auto ranges = agree_split(*comm, cost, split_fixed, fr, o.split_at);
+        const auto ranges = agree_split(*comm, cost, my_fixed, fr, o.split_at);
         const LayerRange range = ranges[size_t(comm->rank())];
 
         size_t expert_bytes = 0;

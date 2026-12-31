@@ -546,6 +546,50 @@ inline int gemma4_effective_swa_min_pos(
     return 0;
 }
 
+// Select canonical MKKV scope_id for exported layers:
+// - Bolt E4B global set {5, 11, 17, 23} -> scope 4 (MK_SCOPE_FA_5_11_17_23)
+// - Any other 1..64 strictly ascending global-only layer set (e.g. Gemma 4 30L [5,11,17,23,29],
+//   Gemma 4 60L [5,11,17,23,29,35,41,47,53,59], Gemma 4 E2B [4,9,14], or pure-GQA) -> scope 8 (MK_SCOPE_GENERIC_GLOBAL)
+// - Exact Bolt E4B full KV-owning range 0..23 -> scope 0 (MK_SCOPE_FULL_0_23)
+// - Any other mixed/invalid layer set fails closed (returns std::nullopt).
+inline std::optional<uint8_t> select_mkkv_export_scope(
+    const std::vector<uint16_t> & layer_ids,
+    const std::vector<uint8_t> & is_global_flags) {
+    if (layer_ids.empty() || layer_ids.size() != is_global_flags.size()) {
+        return std::nullopt;
+    }
+    bool all_global = true;
+    for (size_t i = 0; i < layer_ids.size(); ++i) {
+        if (i > 0u && layer_ids[i] <= layer_ids[i - 1u]) {
+            return std::nullopt;
+        }
+        if (is_global_flags[i] == 0u) {
+            all_global = false;
+        }
+    }
+    if (all_global) {
+        if (layer_ids.size() == 4u &&
+            layer_ids[0] == 5u && layer_ids[1] == 11u &&
+            layer_ids[2] == 17u && layer_ids[3] == 23u) {
+            return static_cast<uint8_t>(4u);
+        }
+        if (layer_ids.size() <= 64u) {
+            return static_cast<uint8_t>(8u);
+        }
+        return std::nullopt;
+    }
+    if (layer_ids.size() == 24u) {
+        for (size_t i = 0; i < 24u; ++i) {
+            const bool exp_glob = (i == 5u || i == 11u || i == 17u || i == 23u);
+            if (layer_ids[i] != static_cast<uint16_t>(i) || (is_global_flags[i] != 0u) != exp_glob) {
+                return std::nullopt;
+            }
+        }
+        return static_cast<uint8_t>(0u);
+    }
+    return std::nullopt;
+}
+
 // Effective Gemma 4 SWA window under sparse MongrelKV compaction: indexes `swa_skip_layer`
 // by `kv_source_donor` so consumer layers with `has_kv == false` sharing an uncovered SWA donor
 // apply the same empty-SWA mask as their donor instead of attending to stale donor KV rows.

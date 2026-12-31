@@ -9,6 +9,21 @@ request, measured on the card named, with the build and date given under each ta
 Files: [YTan2000/Qwen3.8-27B-TQ](https://huggingface.co/YTan2000/Qwen3.8-27B-TQ) (TQ_XS / TQ_S / TQ_M / TQ_L, the `qsa/`
 files and `drafters/Qwen3.8-27B-DFlash2-TQ3.gguf`), [YTan2000/Qwen3.8-Flash-Next-tqLLM](https://huggingface.co/YTan2000/Qwen3.8-Flash-Next-tqLLM).
 
+## What `tqllm` starts by itself
+
+On an NVIDIA card a plain `tqllm` downloads and serves Muse-Glimmer-1.5-30B with its drafter: `TQX_M` from
+[YTan2000/Muse-Glimmer-1.5-30B-TQX](https://huggingface.co/YTan2000/Muse-Glimmer-1.5-30B-TQX) on 20 GB and more, `TQ_XS` from
+[YTan2000/Muse-Glimmer-1.5-30B-TQ](https://huggingface.co/YTan2000/Muse-Glimmer-1.5-30B-TQ) on 16 GB. To start another model
+every time, name it in `settings.yaml` (`~/.config/tqllm/settings.yaml`):
+
+```yaml
+model: YTan2000/Qwen3.8-27B-TQ3_4S/Qwen3.8-27B-TQ3_4S-v2.gguf
+drafter: YTan2000/Qwen3.8-27B-TQ/drafters/Qwen3.8-27B-DFlash2-TQ3.gguf
+draft_vocab: YTan2000/Qwen3.8-27B-TQ/mtp-vocab/atx_65536.txt
+```
+
+The table below is about picking a file by hand.
+
 ## Quick pick
 
 | Your hardware | Best for chats and documents | Best for very long documents (100K+) |

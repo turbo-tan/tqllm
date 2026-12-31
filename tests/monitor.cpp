@@ -40,7 +40,7 @@ void chat_proxy_gate() {
     socklen_t size = sizeof(address); getsockname(listener, reinterpret_cast<sockaddr *>(&address), &size);
     const auto upstream_port = ntohs(address.sin_port);
     Monitor monitor({"fixture", "test", "localhost", "", 2048, 1});
-    tqserve::MonitorServer server(monitor, "127.0.0.1", 0, "test-key", "", upstream_port);
+    tqserve::MonitorServer server(monitor, "127.0.0.1", 0, "test-key", {}, upstream_port);
     std::mutex mutex; std::condition_variable wake; bool admitted = false, release = false, forwarded = false;
     const std::string body = "{\"messages\":[{\"role\":\"user\",\"content\":\"private prompt\"}],\"stream\":true}";
     std::thread upstream([&] {
@@ -118,8 +118,8 @@ int main(int argc, char ** argv) {
         Monitor m({"Sample Qwen engine", "fixture", "Test host", "", 32768, 2});
         m.reasoning(false, {"low", "medium", "xhigh"}, "medium");  // a template with reasoning_effort, thinking off by default
         m.cluster({"GB10 worker", "RTX worker"}, {
-            {0, "0000:01:00.0", 0, 32, "GeForce RTX 3090", 19.2 * (1ull << 30), 24.0 * (1ull << 30)},
-            {1, "0000:0b:00.0", 32, 64, "GeForce RTX 3090", 17.1 * (1ull << 30), 24.0 * (1ull << 30)},
+            {0, "0000:01:00.0", 0, 32, "GeForce RTX 3090", 19.2 * (1ull << 30), 24.0 * (1ull << 30), "Test host", 82.0, 58.0, 240.0},
+            {1, "0000:0b:00.0", 32, 64, "GeForce RTX 3090", 17.1 * (1ull << 30), 24.0 * (1ull << 30), "Test host", 76.0, 64.0, 215.0},
         });
         const std::vector<tqserve::BoxStatus> boxes = {
             {true, 2, 2, 0, 0, 0, 1476, 91},
@@ -133,6 +133,12 @@ int main(int argc, char ** argv) {
             const auto model = snapshot(m);
             const auto * cluster = model.get("cluster");
             check(cluster->get("nodes")->arr.size() == 3 && cluster->get("devices")->arr.size() == 2, "cluster topology");
+            const auto & d0 = cluster->get("devices")->arr[0];
+            const auto & d1 = cluster->get("devices")->arr[1];
+            check(d0.get("host")->str == "Test host" && d0.get("gpu_percent")->num == 82.0 &&
+                  d0.get("gpu_celsius")->num == 58.0 && d0.get("gpu_watts")->num == 240.0, "rank 0 metrics");
+            check(d1.get("host")->str == "Test host" && d1.get("gpu_percent")->num == 76.0 &&
+                  d1.get("gpu_celsius")->num == 64.0 && d1.get("gpu_watts")->num == 215.0, "rank 1 metrics");
             const auto & routes = cluster->get("routes")->arr;
             check(routes[0].get("outcome")->str == "forwarded" && routes[1].get("outcome")->str == "local fallback" &&
                   routes[2].get("state_source")->num == 1, "cluster routing outcomes");
@@ -140,7 +146,7 @@ int main(int argc, char ** argv) {
         }
 #if defined(__linux__)
         if (argc >= 3 && argc <= 5 && std::string(argv[1]) == "--fixture") {
-            tqserve::MonitorServer server(m, "127.0.0.1", 0, argc >= 4 ? argv[3] : "", "", argc == 5 ? uint16_t(std::stoul(argv[4])) : 0);
+            tqserve::MonitorServer server(m, "127.0.0.1", 0, argc >= 4 ? argv[3] : "", {}, argc == 5 ? uint16_t(std::stoul(argv[4])) : 0);
             std::cout << server.port() << std::endl;
             const std::string initial_mode = read_fixture_mode(argv[2]);
             for (int i = 0; i < (initial_mode == "empty" ? 0 : 6); ++i) {
@@ -230,13 +236,86 @@ int main(int argc, char ** argv) {
         { Monitor temporary({}); orphan = temporary.begin(); }
         orphan.reset();
         {
+            // Multi-GPU same-host live matching (NVIDIA + AMD hybrid, canonical PCI normalization,
+            // 64+-char hostnames, pre-first-sample static capacity preservation) + strict cross-host
+            // and unknown-host same-PCI isolation.
+            check(!tqserve::same_pci_bus(" ", "\t"), "whitespace-only PCI strings never match");
+            check(!tqserve::is_local_host("host-a", ""), "empty device host fails closed when local host is known");
+            check(tqserve::is_local_host("host-a", "host-a"), "matching host is local");
+            check(tqserve::is_local_host("", ""), "both empty hosts match");
+            const std::string long_host(70, 'h');
+            Monitor mg({"Multi GPU", "test", long_host, "0000:04:00.0", 32768, 1});
+            mg.cluster({}, {
+                {0, "0000:04:00.0", 0, 14, "Fallback 0", std::nullopt, 24.0 * (1ull << 30), long_host},
+                {1, "0000:0e:00.0", 14, 32, "AMD Radeon AI PRO R9700", std::nullopt, 32.0 * (1ull << 30), long_host},
+                {2, "0000:0B:00.0", 32, 40, "Fallback 2", std::nullopt, 24.0 * (1ull << 30), long_host},
+                {3, "0000:04:00.0", 40, 64, "Remote GPU", std::nullopt, 48.0 * (1ull << 30), "host-b"},
+                {4, "0000:04:00.0", 64, 80, "Unknown Host GPU", std::nullopt, 16.0 * (1ull << 30), ""},
+            });
+            // Before first hardware sample: static total_bytes stays intact for rank 0 and peers.
+            {
+                const auto pre = snapshot(mg);
+                const auto & pdevs = pre.get("cluster")->get("devices")->arr;
+                check(pdevs.size() == 5 &&
+                      pdevs[0].get("total_bytes")->num == 24.0 * (1ull << 30) &&
+                      pdevs[2].get("bus")->str == "0000:0b:00.0",
+                      "pre-first-sample preserves total_bytes and canonicalizes PCI bus IDs");
+            }
+            Monitor::Hardware hw;
+            hw.device_name = "NVIDIA GeForce RTX 3090";
+            hw.gpu_percent = 95.0; hw.gpu_used_bytes = 22.0 * (1ull << 30); hw.gpu_total_bytes = 24.0 * (1ull << 30);
+            hw.gpu_celsius = 51.0; hw.gpu_watts = 280.0;
+            hw.gpus = {
+                {"00000000:04:00.0", "NVIDIA GeForce RTX 3090", 95.0, 22.0 * (1ull << 30), 24.0 * (1ull << 30), 51.0, 280.0},
+                {"0000:0E:00.0", "AMD Radeon AI PRO R9700", 89.0, 31.0 * (1ull << 30), 32.0 * (1ull << 30), 68.0, 215.0},
+                {"0000:0b:00.0", "NVIDIA GeForce RTX 3090", 88.0, 20.5 * (1ull << 30), 24.0 * (1ull << 30), 67.0, 260.0},
+            };
+            mg.hardware(hw);
+            const auto s = snapshot(mg);
+            const auto & devs = s.get("cluster")->get("devices")->arr;
+            check(devs.size() == 5, "five ranks reported");
+            check(devs[0].get("name")->str == "NVIDIA GeForce RTX 3090" && devs[0].get("gpu_percent")->num == 95.0 &&
+                  devs[0].get("gpu_celsius")->num == 51.0 && devs[0].get("gpu_watts")->num == 280.0 &&
+                  devs[0].get("used_bytes")->num == 22.0 * (1ull << 30), "live rank 0 sample (8-digit normalized PCI + 70-char host)");
+            check(devs[1].get("name")->str == "AMD Radeon AI PRO R9700" && devs[1].get("gpu_percent")->num == 89.0 &&
+                  devs[1].get("gpu_celsius")->num == 68.0 && devs[1].get("gpu_watts")->num == 215.0 &&
+                  devs[1].get("used_bytes")->num == 31.0 * (1ull << 30) &&
+                  devs[1].get("layer_start")->num == 14 && devs[1].get("layer_end")->num == 32, "live AMD rank 1 sample");
+            check(devs[2].get("name")->str == "NVIDIA GeForce RTX 3090" && devs[2].get("gpu_percent")->num == 88.0 &&
+                  devs[2].get("gpu_celsius")->num == 67.0 && devs[2].get("gpu_watts")->num == 260.0 &&
+                  devs[2].get("used_bytes")->num == 20.5 * (1ull << 30) &&
+                  devs[2].get("layer_start")->num == 32 && devs[2].get("layer_end")->num == 40, "live rank 2 sample (case-insensitive PCI)");
+            check(devs[3].get("host")->str == "host-b" && devs[3].get("name")->str == "Remote GPU" &&
+                  devs[3].get("total_bytes")->num == 48.0 * (1ull << 30) &&
+                  devs[3].get("used_bytes")->kind == tqllm::Json::Null &&
+                  devs[3].get("gpu_percent")->kind == tqllm::Json::Null &&
+                  devs[3].get("gpu_celsius")->kind == tqllm::Json::Null &&
+                  devs[3].get("gpu_watts")->kind == tqllm::Json::Null, "remote host never receives local PCI readings");
+            check(devs[4].get("host")->str.empty() && devs[4].get("name")->str == "Unknown Host GPU" &&
+                  devs[4].get("total_bytes")->num == 16.0 * (1ull << 30) &&
+                  devs[4].get("used_bytes")->kind == tqllm::Json::Null &&
+                  devs[4].get("gpu_percent")->kind == tqllm::Json::Null, "empty device host fails closed and never receives local PCI readings");
+            // Legacy single-GPU scalar Hardware (no gpus vector) still updates primary device.
+            Monitor sg({"Single GPU", "test", "host-a", "0000:0A:00.0", 32768, 1});
+            sg.cluster({}, {{0, "0000:0a:00.0", std::nullopt, std::nullopt, "", std::nullopt, std::nullopt, "host-a"}});
+            Monitor::Hardware hw1;
+            hw1.device_name = "Single Card"; hw1.gpu_percent = 40.0; hw1.gpu_used_bytes = 10.0 * (1ull << 30);
+            hw1.gpu_total_bytes = 16.0 * (1ull << 30); hw1.gpu_celsius = 45.0; hw1.gpu_watts = 110.0;
+            sg.hardware(hw1);
+            const auto single = snapshot(sg);
+            const auto & d0 = single.get("cluster")->get("devices")->arr[0];
+            check(d0.get("name")->str == "Single Card" && d0.get("gpu_percent")->num == 40.0 &&
+                  d0.get("used_bytes")->num == 10.0 * (1ull << 30) && d0.get("gpu_watts")->num == 110.0,
+                  "legacy scalar hardware updates primary device");
+        }
+        {
             // Cross-platform MonitorHost fallback device_name works without a PCI device or NVML.
-            tqserve::MonitorHost host("", "Cross-Platform GPU");
+            tqserve::MonitorHost host({}, "", "Cross-Platform GPU");
             check(host.sample().device_name == "Cross-Platform GPU", "MonitorHost fallback device_name");
         }
 #if defined(__linux__)
         {
-            tqserve::MonitorServer same_port(m,"127.0.0.1",0,"test-key","",0,false);
+            tqserve::MonitorServer same_port(m,"127.0.0.1",0,"test-key",{},0,false);
             check(same_port.port()==0,"sampler must not open a listener");
             auto route=[&](const std::string & path,const std::string & key) {
                 int pair[2]; check(::socketpair(AF_UNIX,SOCK_STREAM,0,pair)==0,"socketpair");
@@ -395,10 +474,45 @@ int main(int argc, char ** argv) {
                       "path traversal PCI id genuinely rejected");
             }
 
+            // Multi-GPU MonitorHost sysfs sampling: deduplicates equivalent PCI IDs, preserves per-device
+            // fallback_name when sysfs product_name is absent (e.g. AMD R9700), and mirrors explicit primary_bus
+            // (never promoting a secondary GPU when primary_bus is empty).
+            {
+                tqserve::MonitorHost multi(
+                    {
+                        {" 00000000:0E:00.0 ", "AMD Radeon AI PRO R9700"},
+                        {"0000:0A:00.0", "Ignored Fallback"},
+                        {"0000:0e:00.0", "Duplicate Ignored"},
+                    },
+                    "0000:0E:00.0", "AMD Radeon AI PRO R9700", root);
+                const auto mh = multi.sample();
+                check(mh.gpus.size() == 2, "multi-GPU sysfs deduplicates equivalent PCI bus IDs");
+                check(mh.device_name == "AMD Radeon AI PRO R9700" &&
+                      mh.gpu_percent && std::fabs(*mh.gpu_percent - 87.0) < 1e-6 &&
+                      mh.gpu_celsius && std::fabs(*mh.gpu_celsius - 63.5) < 1e-6 &&
+                      mh.gpu_watts && std::fabs(*mh.gpu_watts - 231.5) < 1e-6,
+                      "multi-GPU sysfs mirrors explicit primary_bus into top-level hardware");
+                check(mh.gpus[0].device_name == "AMD Radeon AI PRO R9700" &&
+                      mh.gpus[0].gpu_used_bytes && std::fabs(*mh.gpus[0].gpu_used_bytes - 32000000000.0) < 1.0 &&
+                      mh.gpus[0].gpu_total_bytes && std::fabs(*mh.gpus[0].gpu_total_bytes - 34208743424.0) < 1.0,
+                      "multi-GPU sysfs GPU 0 uses per-device fallback_name");
+                check(mh.gpus[1].device_name == "Sysfs Product Name" &&
+                      mh.gpus[1].gpu_celsius && std::fabs(*mh.gpus[1].gpu_celsius - (-10.0)) < 1e-6 &&
+                      mh.gpus[1].gpu_watts && std::fabs(*mh.gpus[1].gpu_watts - 145.0) < 1e-6 &&
+                      !mh.gpus[1].gpu_percent && !mh.gpus[1].gpu_used_bytes,
+                      "multi-GPU sysfs GPU 1 uses product_name and keeps missing metrics null");
+
+                tqserve::MonitorHost no_primary({{"0000:0e:00.0", "Secondary Card"}}, "", "Primary Fallback", root);
+                const auto np_hw = no_primary.sample();
+                check(np_hw.gpus.size() == 1 && !np_hw.gpu_percent && !np_hw.gpu_used_bytes &&
+                      !np_hw.gpu_celsius && !np_hw.gpu_watts && np_hw.device_name == "Primary Fallback",
+                      "missing primary_bus never promotes secondary GPU into top-level scalar hardware");
+            }
+
             // MonitorServer forwards fallback device_name without opening a TCP listener.
             {
                 Monitor dm({"Fallback name test", "fixture", "Test host", "", 2048, 1});
-                tqserve::MonitorServer ds(dm, "127.0.0.1", 0, "k", "", 0, false, "Explicit Device Name");
+                tqserve::MonitorServer ds(dm, "127.0.0.1", 0, "k", {}, 0, false, "Explicit Device Name");
                 bool seen_name = false;
                 for (int i = 0; i < 200 && !seen_name; ++i) {
                     seen_name = snapshot(dm).get("hardware")->get("device_name")->str == "Explicit Device Name";

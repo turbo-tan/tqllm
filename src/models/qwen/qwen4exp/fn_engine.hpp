@@ -485,6 +485,11 @@ public:
     const float * verify_logits() const override { return verify_logits_ ? verify_logits_->p : nullptr; }
     const float * logits() const override { return nullptr; }
     void synchronize() override { ck(cudaDeviceSynchronize()); }
+    std::vector<tqllm::Model::RankDevice> rank_devices() const override {
+        if (f_.cp->run.split) return f_.cp->run.split->ranks();
+        if (f_.cp->run.ep) return f_.cp->run.ep->ranks();
+        return {};
+    }
     uint32_t layers() const override { return uint32_t(f_.cp->config.layers); }
     uint32_t hidden() const override { return uint32_t(f_.cp->config.hidden); }
     uint32_t vocab() const override { return uint32_t(f_.cp->head_resident().m.rows); }

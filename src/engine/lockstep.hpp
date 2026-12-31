@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <exception>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -203,7 +204,16 @@ public:
         load_timings = e_->load_timings;
     }
     ~LockstepEngine() override {
-        try { stop_followers(); } catch (...) {}
+        if (std::uncaught_exceptions() > uncaught_at_ctor_) {
+            if (ch_) ch_->shutdown();
+            if (cleanup_) {
+                auto fn = std::move(cleanup_);
+                cleanup_ = nullptr;
+                try { fn(); } catch (...) {}
+            }
+        } else {
+            try { stop_followers(); } catch (...) {}
+        }
         e_.reset();
     }
     void attach_cleanup(std::function<void()> fn) { cleanup_ = std::move(fn); }
@@ -247,7 +257,10 @@ public:
                 lockstep::Reader r(*ch_);
                 bool recoverable = false;
                 try {
-                    if (!lockstep::apply(*e_, r, recoverable)) return;
+                    if (!lockstep::apply(*e_, r, recoverable)) {
+                        ch_->mark_clean_stop();
+                        return;
+                    }
                 } catch (const std::exception & ex) {
                     if (!recoverable) throw;
                     // rank 0 runs the same checks on the same input and fails the same call
@@ -264,6 +277,7 @@ public:
             stopped_ = true;
             try {
                 lockstep::Writer(lockstep::Op::stop).send(*ch_);
+                if (ch_) ch_->mark_clean_stop();
             } catch (...) {
                 if (ch_) ch_->shutdown();
             }
@@ -339,6 +353,7 @@ public:
     const float * verify_logits() const override { return e_->verify_logits(); }
     void set_full_logits(bool b) override { call(lockstep::Writer(lockstep::Op::full_logits).put(uint8_t(b))); e_->set_full_logits(b); }
     void synchronize() override { e_->synchronize(); }
+    std::vector<Model::RankDevice> rank_devices() const override { return e_->rank_devices(); }
     uint32_t layers() const override { return e_->layers(); }
     uint32_t hidden() const override { return e_->hidden(); }
     uint32_t vocab() const override { return e_->vocab(); }
@@ -361,6 +376,7 @@ private:
     std::shared_ptr<ByteChannel> ch_;
     std::function<void()> cleanup_;
     int rank_ = 0;
+    int uncaught_at_ctor_ = std::uncaught_exceptions();
     bool stopped_ = false;
 };
 

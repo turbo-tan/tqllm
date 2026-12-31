@@ -4,6 +4,7 @@
 #include <memory>
 namespace tqllm { class ExpertParallel; }
 namespace tqllm { class TpComm; }
+#include "core/tp_comm_rules.hpp"
 #include "debug.hpp"
 #include "core/env_flags.hpp"
 #include "cuda_recover.hpp"
@@ -85,7 +86,16 @@ inline void ck(cudaError_t rc, const char * file = __builtin_FILE(), int line = 
     if (rc == cudaSuccess) return;
     if (rc != cudaErrorMemoryAllocation) dump_expert_links(cudaGetErrorString(rc));
     const char * base = std::strrchr(file, '/');
-    throw std::runtime_error(std::string(cudaGetErrorString(rc)) + " (" + (base ? base + 1 : file) + ":" + std::to_string(line) + ")");
+    const std::string site = std::string(base ? base + 1 : file) + ":" + std::to_string(line);
+    if (rc == cudaErrorMemoryAllocation) {
+        size_t fr = 0, tot = 0;
+        if (cudaMemGetInfo(&fr, &tot) != cudaSuccess) {
+            (void) cudaGetLastError();
+            fr = tot = 0;
+        }
+        throw std::runtime_error(tqllm::format_card_oom_error(fr, tot, site.c_str()));
+    }
+    throw std::runtime_error(std::string(cudaGetErrorString(rc)) + " (" + site + ")");
 }
 inline void require(bool ok, const std::string & why) { if (!ok) throw std::runtime_error(why); }
 inline bool exact_f32() { return false; }  // the fp32 reference path is for tests only

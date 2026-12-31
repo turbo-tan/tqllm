@@ -17,5 +17,6 @@ int main(int argc, char ** argv) try {
     cudaStreamSynchronize(s);
     const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / it;
     std::printf("rank %d: all-reduce %zu floats: %.1f us each\n", rank, n, us);
+    tp.mark_clean_stop();
     return 0;
 } catch (const std::exception & e) { std::fprintf(stderr, "tp-bench: %s\n", e.what()); return 1; }

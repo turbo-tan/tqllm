@@ -19,11 +19,13 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <exception>
 #include <functional>
 #include <list>
 #include <mutex>
 #include <stdexcept>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 #ifndef TQLLM_COMMIT
@@ -248,8 +250,8 @@ public:
             for (auto & l : link) if (l) l->start();
             watchdog = std::thread([this] {
                 const std::vector<std::intptr_t> fds = ctl->fds();
-                while (!stop) {
-                    if (!sock::hung_up(fds.data(), fds.size(), 1000) || stop) continue;
+                while (!stop.load()) {
+                    if (!sock::hung_up(fds.data(), fds.size(), 100) || stop.load()) continue;
                     std::fprintf(stderr, "tp: a rank went away\n");
                     abort_transport();
                     return;
@@ -291,14 +293,20 @@ public:
     };
 
     ~HostTransport() override {
-        stop_threads();
+        const TpTeardownAction action = choose_nccl_teardown(
+            aborted.load(), clean_stop_.load(), std::uncaught_exceptions(), uncaught_at_ctor_);
+        stop_threads(action == TpTeardownAction::Abort);
         link.clear();
         red_.reset();
         retired_red_.clear();
     }
 
-    void stop_threads() noexcept {
+    void stop_threads(bool abort_peers = false) noexcept {
         stop = true;
+        if (abort_peers) {
+            aborted = true;
+            if (ctl) ctl->shutdown_all();
+        }
         if (watchdog.joinable()) watchdog.join();
         for (auto & l : link) if (l) l->stop_reader();
     }
@@ -612,6 +620,7 @@ public:
             group_submitted_ = false;
         }
     }
+    void mark_clean_stop() noexcept override { clean_stop_.store(true); }
     void ctl_send(const void * buf, size_t bytes) override {
         if (rank_ == 0) ctl->fan_out(buf, bytes);
         else ctl->send(0, buf, bytes);
@@ -628,7 +637,8 @@ private:
     int rank_ = 0, world_ = 1;
     std::unique_ptr<CtlStar> ctl;
     std::vector<std::unique_ptr<Link>> link;  // by rank (null: self)
-    std::atomic<bool> stop{false}, aborted{false};
+    int uncaught_at_ctor_ = std::uncaught_exceptions();
+    std::atomic<bool> stop{false}, aborted{false}, clean_stop_{false};
     std::thread watchdog;
     std::mutex ops_m;
     std::list<std::unique_ptr<Op>> kept;  // ops captured into graphs
@@ -643,6 +653,49 @@ private:
     std::vector<PendingSlice> flush_buf_;
     size_t pending_bytes_ = 0;
 };
+
+std::vector<Model::RankDevice> gather_tp_ranks(CtlStar & ctl) {
+    struct Wire {
+        char host[256];
+        char bus[32];
+        char name[256];
+        uint64_t total_bytes;
+    };
+    static_assert(sizeof(Wire) == 552 && std::is_trivially_copyable_v<Wire>, "Wire layout must be fixed POD");
+    auto copy_str = [](char * dst, size_t cap, const std::string & src) {
+        if (cap > 1 && !src.empty()) std::memcpy(dst, src.data(), std::min(src.size(), cap - 1));
+    };
+    auto read_str = [](const char * src, size_t cap) {
+        return std::string(src, size_t(std::find(src, src + cap, '\0') - src));
+    };
+    int dev = -1;
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        dev = -1;
+    }
+    const Model::RankDevice local = TpComm::probe_local_rank(0, dev);
+    Wire mine{};
+    copy_str(mine.host, sizeof mine.host, local.host);
+    copy_str(mine.bus, sizeof mine.bus, local.bus);
+    copy_str(mine.name, sizeof mine.name, local.name);
+    mine.total_bytes = local.total_bytes;
+    const int world = ctl.world();
+    std::vector<Wire> all(static_cast<size_t>(world));
+    ctl.all_gather(&mine, all.data(), sizeof mine);
+    std::vector<Model::RankDevice> out;
+    out.reserve(static_cast<size_t>(world));
+    for (int r = 0; r < world; ++r) {
+        const auto & w = all[size_t(r)];
+        Model::RankDevice d;
+        d.rank = r;
+        d.host = read_str(w.host, sizeof w.host);
+        d.bus = read_str(w.bus, sizeof w.bus);
+        d.name = read_str(w.name, sizeof w.name);
+        d.total_bytes = w.total_bytes;
+        out.push_back(std::move(d));
+    }
+    return out;
+}
 }  // namespace
 
 TpComm::TpComm(int rank, int world, const std::string & peer, int port, const std::string & protocol)
@@ -651,9 +704,10 @@ TpComm::TpComm(int rank, int world, const std::string & peer, int port, const st
         throw std::invalid_argument("tp: rank " + std::to_string(rank) + " of " + std::to_string(world) +
                                     " (2 .. " + std::to_string(kMaxRanks) + " ranks)");
     std::vector<char> blob;
-    std::string tag = std::string(TQLLM_COMMIT) + "/tp";
+    std::string tag = std::string(TQLLM_COMMIT) + "/tp3";
     if (!protocol.empty()) tag += "/" + protocol;
     auto ctl = std::make_unique<CtlStar>(rank, world, peer, port, blob, tag);
+    ranks_ = gather_tp_ranks(*ctl);
     const int32_t my_nccl = nccl_transport_version();
     std::vector<int32_t> all_nccl(static_cast<size_t>(world), 0);
     ctl->all_gather(&my_nccl, all_nccl.data(), sizeof my_nccl);

@@ -297,8 +297,10 @@ struct PrefillPlan {
     size_t trunk_peak = 0, catchup_peak = 0;
     size_t need = 0;         // device bytes the request must have free before its first kernel (peak + the prompt-length term)
     size_t release = 0;      // bank bytes to release (0: fits in the free memory as is)
-    size_t host_copies = 0;  // expert bytes streamed from host over the whole prompt (all experts once per layer-chunk)
+    size_t host_copies = 0;  // estimated expert bytes to stream from the host (all experts once per planned pass)
 };
+
+inline const char * prefill_expert_stream_label() noexcept { return "GB of experts to stream (plan estimate)"; }
 
 inline size_t prefill_add_sat(size_t a, size_t b) noexcept { return b > SIZE_MAX - a ? SIZE_MAX : a + b; }
 inline size_t prefill_mul_sat(size_t a, size_t b) noexcept { return a && b > SIZE_MAX / a ? SIZE_MAX : a * b; }

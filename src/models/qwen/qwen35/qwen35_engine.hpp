@@ -202,6 +202,9 @@ public:
 
     const float * logits() const override { return logits_buf.as<float>(); }
     void synchronize() override { sync_ck(); }
+    std::vector<Model::RankDevice> rank_devices() const override {
+        return tp_ ? tp_->ranks() : std::vector<Model::RankDevice>{};
+    }
     uint32_t layers() const override { return cfg.layers; }
     uint32_t hidden() const override { return cfg.hidden; }
     uint32_t vocab() const override { return cfg.vocab; }

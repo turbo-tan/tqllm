@@ -1172,42 +1172,56 @@ void MixedExpertCache::commit_verify_heat(int layer, const int * committed_ids, 
     vm.clear();
 }
 
+bool MixedExpertCache::has_empty_slots(int layer) const {
+    const auto & s = *state_;
+    const auto it = s.banks.find(layer);
+    if (it == s.banks.end()) return false;
+    for (int id : it->second->ids) if (id < 0) return true;
+    return false;
+}
+
 std::vector<int> MixedExpertCache::plan_cpu_lane_promotions(int layer, const std::vector<int> & cpu_miss_ids,
-                                                            int n_tokens, bool defer_heat, bool has_gpu_hits,
+                                                            int n_tokens, bool defer_heat, int gpu_hit_count,
                                                             int max_promote, bool require_in_tier,
                                                             std::vector<int> * async_promote,
-                                                            float * async_promote_gain, bool require_empty_in_tier) {
+                                                            float * async_promote_gain, bool require_empty_in_tier,
+                                                            int max_empty_sync, bool * async_promote_empty_only) {
     auto & s = *state_;
     std::vector<int> promote;
     if (async_promote) async_promote->clear();
     if (async_promote_gain) *async_promote_gain = 0.0f;
+    if (async_promote_empty_only) *async_promote_empty_only = false;
     if (layer < 0 || layer >= s.layers || cpu_miss_ids.empty()) return promote;
     const auto it = s.banks.find(layer);
     if (it == s.banks.end()) return cpu_miss_ids;  // bank not built yet: let GPU prepare() initialize it
     auto & bank = *it->second;
     (void) s.reap_ready(bank);
 
-    // Deduplicate incoming CPU misses while preserving order.
+    // Deduplicate and count incoming CPU misses in a single pass while preserving first-seen order.
     std::vector<int> uniq;
     uniq.reserve(cpu_miss_ids.size());
+    std::vector<int> miss_cnt(size_t(s.experts), 0);
     for (int id : cpu_miss_ids) {
         if (id < 0 || id >= s.experts) continue;
-        if (std::find(uniq.begin(), uniq.end(), id) == uniq.end()) uniq.push_back(id);
+        if (miss_cnt[size_t(id)]++ == 0) uniq.push_back(id);
     }
     if (uniq.empty()) return promote;
 
     const bool use_adaptive = s.adaptive_heat && s.policy.layers > 0;
 
     // 1) Decide promotions BEFORE accounting so eagerly promoted IDs are accounted solely by the caller's prepare()
-    //    (zero double-counting and zero double-decay). Full-bank async promotions stay in `stay_uniq` so they are
-    //    accounted here and executed immediately on the CPU/scratch lane before background D2H+H2D runs after compute.
+    //    (zero double-counting and zero double-decay). Full-bank and paced empty-slot async promotions stay in
+    //    `stay_uniq` so they are accounted here and executed immediately on the CPU/scratch lane before background
+    //    D2H+H2D runs at the peer-wait / step boundary.
     int empty_slots = 0;
     for (int j = 0; j < bank.cap; ++j) empty_slots += (bank.ids[size_t(j)] < 0);
+    const bool tier_has_layer = s.tier && s.tier->has_layer(layer);
+    bool empty_fit = false;
     if (empty_slots > 0) {
         int cap = empty_slots;
         const std::vector<int> * cands = &uniq;
         std::vector<int> ram_cands;
-        if (s.tier && s.tier->has_layer(layer)) {
+        if (tier_has_layer) {
             if (const int ta = s.tier->class_active_blocks(layer); ta > 0)
                 cap = std::min(cap, std::max(1, ta / (s.tier_copy_back ? 2 : 1)));
             if (require_empty_in_tier) {
@@ -1217,10 +1231,32 @@ std::vector<int> MixedExpertCache::plan_cpu_lane_promotions(int layer, const std
         } else if (s.tier && require_empty_in_tier) {
             cands = &ram_cands;
         }
-        promote = fit_subset(layer, *cands, /*empty_only=*/true);  // slots of their own size: only the ones an empty slot holds
+        std::vector<int> ranked;
+        const std::vector<int> * order = cands;
+        if (max_empty_sync >= 0 && cands->size() > 1) {
+            // Prioritize highest-reuse experts in this batch when pacing synchronous empty-slot promotions.
+            ranked = *cands;
+            std::stable_sort(ranked.begin(), ranked.end(), [&](int a, int b) {
+                return miss_cnt[size_t(a)] > miss_cnt[size_t(b)];
+            });
+            order = &ranked;
+        }
+        promote = fit_subset(layer, *order, /*empty_only=*/true);  // slots of their own size: only the ones an empty slot holds
+        empty_fit = !promote.empty();
         if (int(promote.size()) > cap) promote.resize(size_t(cap));
+        if (max_empty_sync >= 0 && int(promote.size()) > max_empty_sync) {
+            if (max_promote > 0 && async_promote && s.async_promote_capable() && tier_has_layer && !bank.pending) {
+                for (size_t i = size_t(max_empty_sync); i < promote.size(); ++i) {
+                    if (s.tier->peek(layer, promote[i]) >= 0) async_promote->push_back(promote[i]);
+                }
+                if (!async_promote->empty()) {
+                    if (async_promote_empty_only) *async_promote_empty_only = true;
+                }
+            }
+            promote.resize(size_t(max_empty_sync));
+        }
     }
-    if ((empty_slots == 0 || (bank.sized && promote.empty())) && max_promote > 0 && use_adaptive) {
+    if ((empty_slots == 0 || (bank.sized && !empty_fit)) && max_promote > 0 && use_adaptive) {
         const bool async_capable = s.async_promote_capable();
         // When the caller opted into non-blocking async promotion on an async-capable GPU, never downgrade
         // a still-pending bank to synchronous blocking `promote`: skip this layer until its drip finishes.
@@ -1246,7 +1282,7 @@ std::vector<int> MixedExpertCache::plan_cpu_lane_promotions(int layer, const std
                     const float low = bank.sized ? coldest_for(id) : min_vram;
                     if (low < 0.0f) continue;
                     const float thresh = std::max(0.85f, low * 1.50f);
-                    if (require_in_tier && s.tier && s.tier->peek(layer, id) < 0) continue;
+                    if (require_in_tier && s.tier && (!tier_has_layer || s.tier->peek(layer, id) < 0)) continue;
                     const float recent_heat = s.heat_of(layer, id);
                     const float sc = s.policy.blended(layer, id);
                     if (recent_heat >= 1.2f && sc > thresh) cands.push_back({sc, id});
@@ -1274,7 +1310,7 @@ std::vector<int> MixedExpertCache::plan_cpu_lane_promotions(int layer, const std
         if (!is_promoted(id)) stay_uniq.push_back(id);
 
     // 2) Account only for experts staying on the CPU lane (promoted IDs will be accounted by prepare()).
-    const bool will_call_gpu = has_gpu_hits || !promote.empty();
+    const bool will_call_gpu = gpu_hit_count > 0 || !promote.empty();
     if (!will_call_gpu) {
         if (!s.layer_calls.empty()) ++s.layer_calls[size_t(layer)];
         ++s.layer_uses[size_t(layer)];
@@ -1288,27 +1324,33 @@ std::vector<int> MixedExpertCache::plan_cpu_lane_promotions(int layer, const std
             if (std::find(vm.begin(), vm.end(), id) == vm.end()) vm.push_back(id);
         }
     } else {
-        for (int id : cpu_miss_ids) {
-            if (id >= 0 && id < s.experts && !is_promoted(id))
-                ++s.frequency[size_t(layer) * size_t(s.experts) + size_t(id)];
+        for (int id : stay_uniq) {
+            s.frequency[size_t(layer) * size_t(s.experts) + size_t(id)] += uint64_t(miss_cnt[size_t(id)]);
         }
+        // When caller will run prepare() for GPU hits/promotions in this same step, prepare() increments
+        // layer_uses[layer] and decays the layer once; evaluate historical heat at that upcoming epoch and
+        // pre-compensate ARC-Heat credit for the exact decay factor prepare_decode() will apply.
+        const uint32_t next_use = s.layer_uses[size_t(layer)] + (will_call_gpu ? 1u : 0u);
         for (int id : stay_uniq) {
             const size_t k = size_t(layer) * size_t(s.experts) + size_t(id);
-            s.heat[k] = s.heat_of(layer, id) + 1.f;
-            // When caller will run prepare() for GPU hits/promotions in this same step, prepare() increments
-            // layer_uses[layer] and decays the layer once; align heat_at and pre-compensate credit_decode.
-            s.heat_at[k] = s.layer_uses[size_t(layer)] + (will_call_gpu ? 1u : 0u);
+            const uint32_t dt = next_use > s.heat_at[k] ? (next_use - s.heat_at[k]) : 0u;
+            const float prev_h = dt >= s.heat_pow.size() ? 0.f : s.heat[k] * s.heat_pow[dt];
+            s.heat[k] = prev_h + 1.f;
+            s.heat_at[k] = next_use;
         }
         if (use_adaptive) {
-            s.policy.adapt_w_long(layer, bank.cap, stay_uniq, std::max(1, n_tokens));
-            const float w = 1.0f / float(std::max(1, n_tokens));
+            const int nt = std::max(1, n_tokens);
+            s.policy.adapt_w_long(layer, bank.cap, stay_uniq, nt);
+            const float w = 1.0f / float(nt);
             if (!will_call_gpu) {
                 s.policy.decay_layer(layer, ExpertHeatPolicy::kShortDecay, ExpertHeatPolicy::kLongDecay);
                 s.policy.credit_decode(layer, stay_uniq, w);
             } else {
+                const int top_k_gpu = std::max(0, gpu_hit_count) + int(promote.size());
+                const float long_dec = ExpertHeatPolicy::decode_long_decay(nt, top_k_gpu, promote.size());
                 s.policy.credit_decode_split(layer, stay_uniq,
                                              w / ExpertHeatPolicy::kShortDecay,
-                                             w / ExpertHeatPolicy::kLongDecay);
+                                             w / long_dec);
             }
         }
     }
@@ -1382,12 +1424,14 @@ int MixedExpertCache::promote_async_batch(const std::vector<AsyncPromoteItem> & 
     struct Selected {
         int id = -1;
         bool defer_heat = false;
+        bool empty_only = false;
         const char * packed_src = nullptr;
     };
     struct LayerGroup {
         int layer = -1;
         State::Bank * bank = nullptr;
         size_t exp_b = 0;
+        std::vector<uint8_t> reserved_empty;  // Phase-1 reserved empty slots (prevents empty_only budget overcommit)
         std::vector<Selected> want;
         std::vector<void *> back_dst, h2d_dst;
         std::vector<const void *> back_src, h2d_src;
@@ -1396,6 +1440,14 @@ int MixedExpertCache::promote_async_batch(const std::vector<AsyncPromoteItem> & 
         std::vector<State::DownTransJob> h2d_col_down;
         std::vector<Commit> commits;
         bool h2d_started = false;
+    };
+
+    auto find_empty_slot = [](const State::Bank & bank, int id, const std::vector<uint8_t> * closed) -> int {
+        auto skip = [&](int j) { return closed && size_t(j) < closed->size() && (*closed)[size_t(j)] != 0u; };
+        if (bank.sized) return bank.smallest_empty(id, skip);
+        for (int j = 0; j < bank.cap; ++j)
+            if (bank.ids[size_t(j)] < 0 && !bank.dripping[size_t(j)] && !skip(j)) return j;
+        return -1;
     };
 
     // Phase 1: filter valid candidates up to `max_bytes` (always admitting at least one valid item)
@@ -1421,6 +1473,9 @@ int MixedExpertCache::promote_async_batch(const std::vector<AsyncPromoteItem> & 
                                          [&](const Selected & x) { return x.id == item.expert_id; });
             if (dup) continue;
         }
+        const int free_slot = find_empty_slot(bank, item.expert_id, git != groups.end() ? &git->reserved_empty : nullptr);
+        if (item.empty_only && free_slot < 0) continue;  // skip before consuming budget or pinning HostTier block
+
         const size_t exp_b = State::expert_bytes(bank);
         if (selected_count > 0 && max_bytes > 0) {
             if (selected_bytes >= max_bytes) break;
@@ -1436,8 +1491,10 @@ int MixedExpertCache::promote_async_batch(const std::vector<AsyncPromoteItem> & 
             git->layer = item.layer;
             git->bank = &bank;
             git->exp_b = exp_b;
+            git->reserved_empty.assign(size_t(bank.cap), 0u);
         }
-        git->want.push_back({item.expert_id, item.defer_heat, packed_src});
+        if (free_slot >= 0) git->reserved_empty[size_t(free_slot)] = 1u;
+        git->want.push_back({item.expert_id, item.defer_heat, item.empty_only, packed_src});
         selected_bytes += exp_b;
         ++selected_count;
     }
@@ -1474,14 +1531,14 @@ int MixedExpertCache::promote_async_batch(const std::vector<AsyncPromoteItem> & 
                     unfit.resize(size_t(bank.cap));
                     for (int j = 0; j < bank.cap; ++j) unfit[size_t(j)] = !bank.fits(j, sel.id);
                 }
-                int target = bank.sized ? bank.smallest_empty(sel.id, [](int) { return false; }) : -1;
+                int target = find_empty_slot(bank, sel.id, nullptr);
+                if (sel.empty_only && target < 0) continue;  // never evict residents for an empty-slot-only fill
                 bool skipped_drip = false;
                 for (int pass = 0; pass < 2 && target < 0; ++pass) {
                     for (int j = 0; j < bank.cap; ++j) {
                         const int old = bank.ids[size_t(j)];
-                        if (is_protected(old) || bank.dripping[size_t(j)] || (!unfit.empty() && unfit[size_t(j)])) continue;
+                        if (old < 0 || is_protected(old) || bank.dripping[size_t(j)] || (!unfit.empty() && unfit[size_t(j)])) continue;
                         if (pass == 0 && bank.in_use[size_t(j)]) continue;
-                        if (old < 0) { target = j; break; }
                         if (bank.scan_transient[size_t(j)] != 0) {
                             if (target < 0 || bank.ages[size_t(j)] < bank.ages[size_t(target)]) target = j;
                         }
@@ -1520,9 +1577,8 @@ int MixedExpertCache::promote_async_batch(const std::vector<AsyncPromoteItem> & 
                     for (int pass = 0; pass < 2 && target < 0; ++pass) {
                         for (int j = 0; j < bank.cap; ++j) {
                             const int old = bank.ids[size_t(j)];
-                            if (is_protected(old) || bank.dripping[size_t(j)] || (!unfit.empty() && unfit[size_t(j)])) continue;
+                            if (old < 0 || is_protected(old) || bank.dripping[size_t(j)] || (!unfit.empty() && unfit[size_t(j)])) continue;
                             if (pass == 0 && bank.in_use[size_t(j)]) continue;
-                            if (old < 0) { target = j; break; }
                             const double vj = s.heat_of(layer, old);
                             if (target < 0 || vj < vt || (vj == vt && bank.ages[size_t(j)] < bank.ages[size_t(target)])) {
                                 target = j;
@@ -1579,7 +1635,7 @@ int MixedExpertCache::promote_async_batch(const std::vector<AsyncPromoteItem> & 
                 bank.ages[size_t(target)] = sel.defer_heat ? 0 : ++s.clock;
                 bank.pf_age[size_t(target)] = 0;
                 bank.speculative[size_t(target)] = 0;
-                bank.scan_transient[size_t(target)] = tier_do_release ? 0u : 1u;
+                bank.scan_transient[size_t(target)] = 0u;
                 bank.inflight[size_t(target)] = 1;
                 ++total_commits;
             }
