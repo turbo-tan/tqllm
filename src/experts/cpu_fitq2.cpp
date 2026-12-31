@@ -496,6 +496,7 @@ void fitq2_accum_tiles_avx2_ptrs(const Fitq2SlotView & w, const Fitq2ActBlock * 
                                  int rt0, int rt1, int b_lo, int b_hi, float * const * y_ptrs) noexcept {
     constexpr int kRtBlk = fitq2_rt_blk(M);
     constexpr size_t kDotStride = fitq2_dot_stride(M);
+    static_assert((kDotStride & 7u) == 0u, "interleaved 256-bit tile dots require 32B stride alignment");
     alignas(32) int32_t dots[size_t(M) * kDotStride];
 
     const int end_kt = b_hi << 3;
@@ -558,20 +559,8 @@ void fitq2_accum_tiles_avx2_ptrs(const Fitq2SlotView & w, const Fitq2ActBlock * 
                 const __m256 vstep = _mm256_set1_ps(ab.step);
                 const int32_t * dp = dots + size_t(t) * kDotStride;
                 float * yp = y_ptrs[t] + y_off;
-                if (b == b_lo) {
-                    for (int r = 0; r < sub_rows; r += 8) {
-                        const __m256i du = _mm256_load_si256(reinterpret_cast<const __m256i *>(dp + r));
-                        const __m256 ds = _mm256_cvtepi32_ps(_mm256_sub_epi32(du, vqbias));
-                        _mm256_storeu_ps(yp + r, _mm256_mul_ps(_mm256_sub_ps(ds, vcterm), vstep));
-                    }
-                } else {
-                    for (int r = 0; r < sub_rows; r += 8) {
-                        const __m256i du = _mm256_load_si256(reinterpret_cast<const __m256i *>(dp + r));
-                        const __m256 ds = _mm256_cvtepi32_ps(_mm256_sub_epi32(du, vqbias));
-                        const __m256 add = _mm256_mul_ps(_mm256_sub_ps(ds, vcterm), vstep);
-                        _mm256_storeu_ps(yp + r, _mm256_add_ps(_mm256_loadu_ps(yp + r), add));
-                    }
-                }
+                if (b == b_lo) fitq2_avx2::fold_dot_groups_avx2<true>(dp, yp, sub_rows, vqbias, vcterm, vstep);
+                else fitq2_avx2::fold_dot_groups_avx2<false>(dp, yp, sub_rows, vqbias, vcterm, vstep);
             }
         }
     }

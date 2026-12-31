@@ -255,6 +255,57 @@ void test_slot_parse_and_parity() {
             std::printf("  code=%u rot_out=%d M=1..5: AVX2==scalar==slice bitwise, max_abs_vs_codec=%.3e\n",
                         unsigned(code), rot_out, max_ref);
             check(max_ref == 0.0, "matches fitq2_a8_block128_matvec bit-for-bit (0.0 error)");
+
+            // Verify odd-count and final-tile slicing across M=1..5 (un-interleaving 256-bit tile dot groups),
+            // tight exact-length all-0xFF stream masking/bounds (catches >=1B over-reads under ASan), and
+            // saturated q=+-127 activation bounds across all 15 codes.
+            if (rot_out == 0) {
+                const int nt = rows >> 4;
+                std::vector<float> y_full(size_t(kMaxM) * size_t(rows), -7.5f);
+                std::vector<float> y_sub(size_t(kMaxM) * 48u, -7.5f);
+                float * p_full[kMaxM], * p_sub[kMaxM];
+                for (int t = 0; t < kMaxM; ++t) p_full[t] = y_full.data() + size_t(t) * size_t(rows);
+                cpu::fitq2_matmul_tiles(vw, acts_avx.data(), kMaxM, 0, nt, p_full);
+                const std::pair<int, int> tile_ranges[] = {{1, 2}, {3, 6}, {nt - 1, nt}};
+                for (int m = 1; m <= kMaxM; ++m) {
+                    for (const auto [rt0, rt1] : tile_ranges) {
+                        const size_t n_row = size_t(rt1 - rt0) * 16u;
+                        std::fill(y_sub.begin(), y_sub.end(), -7.5f);
+                        for (int t = 0; t < m; ++t) p_sub[t] = y_sub.data() + size_t(t) * n_row;
+                        cpu::fitq2_matmul_tiles(vw, acts_avx.data(), m, rt0, rt1, p_sub);
+                        for (int t = 0; t < m; ++t) {
+                            check(std::memcmp(p_sub[t], p_full[t] + size_t(rt0) * 16u, n_row * sizeof(float)) == 0,
+                                  "fitq2_matmul_tiles odd/final tile slice matches full tiles bitwise");
+                        }
+                    }
+                }
+                auto ff_vw = vw;
+                std::vector<uint8_t> tight_ff(vw.hdr.stream_bytes, 0xFF);
+                ff_vw.streams = tight_ff.data();
+                std::vector<float> ys(size_t(kMaxM) * size_t(rows), -7.5f);
+                float * pys[kMaxM];
+                for (int t = 0; t < kMaxM; ++t) pys[t] = ys.data() + size_t(t) * size_t(rows);
+                std::fill(y_full.begin(), y_full.end(), -7.5f);
+                cpu::fitq2_matmul_stream(ff_vw, acts_avx.data(), kMaxM, p_full);
+                cpu::fitq2_matmul_bands_scalar(ff_vw, acts_sca.data(), kMaxM, 0, rows / 128, pys);
+                check(std::memcmp(y_full.data(), ys.data(), y_full.size() * sizeof(float)) == 0,
+                      "tight all-0xFF stream AVX2 matches scalar bitwise");
+
+                // Stress pair_dot_small_avx2 / dot2_u8_avx2 with saturated q = +-127 on all-0xFF tiles.
+                std::vector<cpu::Fitq2ActBlock> sat_acts(size_t(kMaxM) * size_t(cols / 128));
+                for (size_t i = 0; i < sat_acts.size(); ++i) {
+                    const int8_t qv = (i & 1u) ? int8_t(-127) : int8_t(127);
+                    std::fill_n(sat_acts[i].q, 128, qv);
+                    sat_acts[i].step = 0.01f;
+                    sat_acts[i].qsum = 128 * int32_t(qv);
+                }
+                std::fill(y_full.begin(), y_full.end(), -7.5f);
+                std::fill(ys.begin(), ys.end(), -7.5f);
+                cpu::fitq2_matmul_stream(ff_vw, sat_acts.data(), kMaxM, p_full);
+                cpu::fitq2_matmul_bands_scalar(ff_vw, sat_acts.data(), kMaxM, 0, rows / 128, pys);
+                check(std::memcmp(y_full.data(), ys.data(), y_full.size() * sizeof(float)) == 0,
+                      "tight all-0xFF saturated q=+-127 AVX2 matches scalar bitwise");
+            }
         }
     }
 }
