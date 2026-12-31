@@ -1104,6 +1104,7 @@ void test_adaptive_heat_policy() {
         const int active_exp = int(std::count_if(h_slots.begin(), h_slots.end(), [](int s) { return s >= 0; }));
         check(hc.hit_asgs + hc.miss_asgs == active_exp && hc.gu_ints > 0 && h_buf[2u * hc.gu_ints] == -33 &&
               ds41_fill_verify_dedup_maps(nullptr, p_missed.data(), 2, 3, p_buf.data()).gu_ints == 0 &&
+              ds41_fill_verify_dedup_maps(p_slots.data(), nullptr, 2, 3, p_buf.data()).gu_ints == 0 &&
               ds41_fill_verify_dedup_maps(p_slots.data(), p_missed.data(), 0, 3, p_buf.data()).gu_ints == 0 &&
               ds41_fill_verify_dedup_maps(p_slots.data(), p_missed.data(), std::numeric_limits<int>::max(), 2, p_buf.data()).gu_ints == 0,
               "ds41_fill_verify_dedup_maps handles heap fallback (144>128) and invalid/overflow inputs");
@@ -1136,6 +1137,101 @@ void test_adaptive_heat_policy() {
         check(dp2.hit_groups == 2 && dp2.miss_groups == 0 && dp2.hit_asgs == 10 &&
               dp2.gu_map[1] == 8 && dp2.gu_map[size_t(kDs41VerifyDedupStride) + 1] == 2,
               "verify dedup chunks >8 duplicate assignments into groups of <=8");
+
+        // A8 verify dedup map builder (identity assignment output + hit/miss slot masks):
+        {
+            const std::vector<int> a8_slots = {2, 5, -1, 5, 2, 7, 7, -1, 5, 2, 9, 5};
+            const std::vector<uint8_t> a8_missed = {0, 1, 0, 1, 0, 0, 0, 1, 1, 0, 1, 1};
+            constexpr int a8_n = 4, a8_k = 3, a8_tot = a8_n * a8_k;
+            std::vector<int> a8_buf(size_t(a8_tot) * (2u + size_t(kDs41VerifyDedupStride)) + 1u, -99);
+            const auto ac = ds41_fill_a8_verify_dedup_maps(a8_slots.data(), a8_missed.data(), a8_n, a8_k, a8_buf.data());
+            check(ac.hit_groups == 2 && ac.miss_groups == 2 && ac.hit_asgs == 5 && ac.miss_asgs == 5 &&
+                  ac.gu_ints == 4u * size_t(kDs41VerifyDedupStride) &&
+                  a8_buf[2u * size_t(a8_tot) + ac.gu_ints] == -99,
+                  "ds41_fill_a8_verify_dedup_maps counts hit/miss groups and keeps sentinel intact");
+            for (int a = 0; a < a8_tot; ++a) {
+                const int want_hit = (a8_slots[size_t(a)] >= 0 && !a8_missed[size_t(a)]) ? a8_slots[size_t(a)] : -1;
+                const int want_miss = (a8_slots[size_t(a)] >= 0 && a8_missed[size_t(a)]) ? a8_slots[size_t(a)] : -1;
+                check(a8_buf[size_t(a)] == want_hit && a8_buf[size_t(a8_tot) + size_t(a)] == want_miss,
+                      "ds41_fill_a8_verify_dedup_maps writes exact hit/miss slot masks");
+            }
+            std::vector<int> seen(size_t(a8_tot), 0);
+            const int *gm = a8_buf.data() + 2 * a8_tot;
+            for (int g = 0; g < ac.hit_groups + ac.miss_groups; ++g) {
+                const size_t base = size_t(g) * size_t(kDs41VerifyDedupStride);
+                const int sl = gm[base + 0], cnt = gm[base + 1];
+                check(sl >= 0 && cnt >= 1 && cnt <= kDs41VerifyDedupCols, "A8 dedup group header valid");
+                if (cnt < 1 || cnt > kDs41VerifyDedupCols) continue;
+                for (int c = 0; c < cnt; ++c) {
+                    const int tok = gm[base + 2 + size_t(c)];
+                    const int asg = gm[base + 2 + size_t(kDs41VerifyDedupCols) + size_t(c)];
+                    check(asg >= 0 && asg < a8_tot && tok == asg / a8_k && a8_slots[size_t(asg)] == sl &&
+                          ((g < ac.hit_groups) ? (a8_missed[size_t(asg)] == 0) : (a8_missed[size_t(asg)] == 1)),
+                          "A8 dedup entry preserves token, identity assignment index, and phase");
+                    if (asg >= 0 && asg < a8_tot) ++seen[size_t(asg)];
+                }
+            }
+            for (int a = 0; a < a8_tot; ++a)
+                check(seen[size_t(a)] == (a8_slots[size_t(a)] >= 0 ? 1 : 0),
+                      "A8 dedup covers every active assignment once and skips -1");
+            // All-misses (hit_groups == 0): hit_slots all -1, miss groups start at offset 0.
+            const std::vector<int> miss_slots = {4, -1, 4, 9, 4, 9};
+            const std::vector<uint8_t> all_miss(6, 1);
+            std::vector<int> mbuf(size_t(6) * (2u + size_t(kDs41VerifyDedupStride)) + 1u, -66);
+            const auto ac_miss = ds41_fill_a8_verify_dedup_maps(miss_slots.data(), all_miss.data(), 2, 3, mbuf.data());
+            check(ac_miss.hit_groups == 0 && ac_miss.miss_groups == 2 && ac_miss.hit_asgs == 0 && ac_miss.miss_asgs == 5 &&
+                  ac_miss.gu_ints == 2u * size_t(kDs41VerifyDedupStride) && mbuf[12u + ac_miss.gu_ints] == -66 &&
+                  std::all_of(mbuf.begin(), mbuf.begin() + 6, [](int v) { return v == -1; }) &&
+                  std::equal(miss_slots.begin(), miss_slots.end(), mbuf.begin() + 6) &&
+                  mbuf[12] == 4 && mbuf[13] == 3 && mbuf[12 + kDs41VerifyDedupStride] == 9 &&
+                  mbuf[13 + kDs41VerifyDedupStride] == 2,
+                  "ds41_fill_a8_verify_dedup_maps handles all-miss batches with miss groups at offset 0");
+            // Large heap-fallback batch (n=64, K=8, total=512 > 128) with sparse -1 slots and mixed phases.
+            constexpr int ln = 64, lK = 8, ltot = ln * lK;
+            std::vector<int> l_slots(static_cast<size_t>(ltot)), l_seen(static_cast<size_t>(ltot), 0);
+            std::vector<uint8_t> l_missed(static_cast<size_t>(ltot));
+            int l_active = 0;
+            for (int a = 0; a < ltot; ++a) {
+                l_slots[size_t(a)] = (a % 11 == 0) ? -1 : (a % 19);
+                l_missed[size_t(a)] = uint8_t((a % 5) == 0);
+                if (l_slots[size_t(a)] >= 0) ++l_active;
+            }
+            std::vector<int> lbuf(size_t(ltot) * (2u + size_t(kDs41VerifyDedupStride)) + 1u, -44);
+            const auto ac_big = ds41_fill_a8_verify_dedup_maps(l_slots.data(), l_missed.data(), ln, lK, lbuf.data());
+            const int *lgm = lbuf.data() + 2 * ltot;
+            for (int g = 0; g < ac_big.hit_groups + ac_big.miss_groups; ++g) {
+                const size_t base = size_t(g) * size_t(kDs41VerifyDedupStride);
+                const int sl = lgm[base + 0], cnt = lgm[base + 1];
+                if (cnt < 1 || cnt > kDs41VerifyDedupCols) { check(false, "large A8 dedup group count"); continue; }
+                for (int c = 0; c < cnt; ++c) {
+                    const int tok = lgm[base + 2 + size_t(c)];
+                    const int asg = lgm[base + 2 + size_t(kDs41VerifyDedupCols) + size_t(c)];
+                    if (asg >= 0 && asg < ltot && tok == asg / lK && l_slots[size_t(asg)] == sl &&
+                        ((g < ac_big.hit_groups) ? (l_missed[size_t(asg)] == 0) : (l_missed[size_t(asg)] == 1)))
+                        ++l_seen[size_t(asg)];
+                }
+            }
+            bool l_exact = (ac_big.hit_asgs + ac_big.miss_asgs == l_active && ac_big.hit_groups > 0 &&
+                            ac_big.miss_groups > 0 && lbuf[2u * size_t(ltot) + ac_big.gu_ints] == -44);
+            for (int a = 0; a < ltot && l_exact; ++a) l_exact = (l_seen[size_t(a)] == (l_slots[size_t(a)] >= 0 ? 1 : 0));
+            check(l_exact, "ds41_fill_a8_verify_dedup_maps handles n=64 K=8 (512>128) heap fallback with sparse -1");
+            // Null missed treats all non-negative slots as hits; >8 duplicates chunk cleanly; all -1 / invalid -> 0.
+            std::vector<int> dup_buf(size_t(10) * (2u + size_t(kDs41VerifyDedupStride)) + 1u, -88);
+            const auto ac_null = ds41_fill_a8_verify_dedup_maps(dup_slots.data(), nullptr, 5, 2, dup_buf.data());
+            const auto ac_skip = ds41_fill_a8_verify_dedup_maps(all_skip.data(), nullptr, 2, 3, a8_buf.data());
+            check(ac_null.hit_groups == 2 && ac_null.miss_groups == 0 && ac_null.hit_asgs == 10 &&
+                  dup_buf[2u * 10u + 1u] == 8 && dup_buf[2u * 10u + size_t(kDs41VerifyDedupStride) + 1u] == 2 &&
+                  dup_buf[2u * 10u + ac_null.gu_ints] == -88 &&
+                  std::all_of(dup_buf.begin(), dup_buf.begin() + 10, [](int v) { return v == 3; }) &&
+                  std::all_of(dup_buf.begin() + 10, dup_buf.begin() + 20, [](int v) { return v == -1; }) &&
+                  ac_skip.gu_ints == 0 &&
+                  ds41_fill_a8_verify_dedup_maps(nullptr, nullptr, 2, 3, a8_buf.data()).gu_ints == 0 &&
+                  ds41_fill_a8_verify_dedup_maps(dup_slots.data(), nullptr, 5, 2, nullptr).gu_ints == 0 &&
+                  ds41_fill_a8_verify_dedup_maps(dup_slots.data(), nullptr, 0, 2, dup_buf.data()).gu_ints == 0 &&
+                  ds41_fill_a8_verify_dedup_maps(dup_slots.data(), nullptr, 5, 0, dup_buf.data()).gu_ints == 0 &&
+                  ds41_fill_a8_verify_dedup_maps(dup_slots.data(), nullptr, std::numeric_limits<int>::max(), 2, dup_buf.data()).gu_ints == 0,
+                  "ds41_fill_a8_verify_dedup_maps handles null missed, >8 chunking, all -1, and invalid args");
+        }
     }
     // 9k. ExpertHeatPolicy symmetric online regret & multi-token verify scaling:
     //     - cold misses outside both short_h and long_h top-cap leave w_long unchanged (zero regret);

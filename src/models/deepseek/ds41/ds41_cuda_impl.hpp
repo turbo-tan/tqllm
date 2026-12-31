@@ -1059,6 +1059,14 @@ struct Ds41Cuda final : Engine, MemoryLoans, ChunkedPrefill {
                             const float *x_f32, const A8ExpertRoutes &routes, int act_rows,
                             float limit, __nv_bfloat16 *out_b, const A8Act *pre_shared = nullptr,
                             const int *host_counts = nullptr);
+    static bool has_a8_experts(const Mat &g, const Mat &u, const Mat &d) noexcept {
+        return g.fmt && u.fmt && d.fmt && g.fmt == u.fmt && g.fmt->has_expert_a8() && d.fmt->has_expert_a8();
+    }
+    Ds41VerifyDedupCounts upload_a8_verify_dedup(const int *slots, const uint8_t *missed, int n);
+    void project_a8_verify_phase(int local_layer, const Mat &g, const Mat &u, const Mat &d, int n,
+                                 float limit, const A8Act *pre_shared, const Ds41VerifyDedupCounts &dp, bool miss_phase);
+    void run_verify_a8_dedup(int local_layer, const Mat &g, const Mat &u, const Mat &d,
+                             const std::vector<int> &slots, int n, float limit);
     bool can_stage_cpu_x(int local_layer, int n) const noexcept {
         return pinned_cpu_x && cpu_x_ev && cpu_lane_active(local_layer) &&
                n > 0 && n <= std::min(chunk, HostTierCpuExec::kMaxTokens);
