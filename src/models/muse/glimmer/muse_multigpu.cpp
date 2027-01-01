@@ -1096,10 +1096,16 @@ void MuseEngine::load_token_embed(const GgufFile & f, bool tp_mode) {
             if (n_thr == 1u) {
                 worker();
             } else {
-                std::vector<std::thread> pool;
-                pool.reserve(n_thr);
-                for (unsigned i = 0; i < n_thr; ++i) pool.emplace_back(worker);
-                for (auto & th : pool) th.join();
+                struct JoinPool {
+                    std::vector<std::thread> threads;
+                    ~JoinPool() {
+                        for (auto & th : threads) {
+                            if (th.joinable()) th.join();
+                        }
+                    }
+                } pool;
+                pool.threads.reserve(n_thr);
+                for (unsigned i = 0; i < n_thr; ++i) pool.threads.emplace_back(worker);
             }
             if (err) std::rethrow_exception(err);
         };

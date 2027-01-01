@@ -1367,6 +1367,41 @@ int main() {
         for (float v : lgb) {
             req(std::isfinite(v) && std::fabs(v) < 20.0f, "short model. prefix rotated embed_tokens logit within softcap");
         }
+
+        // 11c. Tied rotated embed_tokens (no lm_head.*): output.weight built as BF16 from token_embd.weight.
+        const fs::path dir_c = fs::temp_directory_path() / ("tqllm_muse_ora_exl3_c_" + std::to_string(tqllm::os::process_id()));
+        fs::remove_all(dir_c);
+        fs::create_directories(dir_c);
+        Cleanup cleanup_c{dir_c};
+        std::filesystem::copy_file(dir_b / "config.json", dir_c / "config.json");
+        std::map<std::string, StTensor> ts_c = ts_b;
+        ts_c.erase("lm_head.weight");
+        write_safetensors_file(dir_c / "model.safetensors", ts_c);
+
+        const GgufFile fc = gguf_open(dir_c.string());
+        muse_validate_gguf(fc);
+        const auto & emb_c = fc.tensors.at("token_embd.weight");
+        const auto & out_c = fc.tensors.at("output.weight");
+        req(out_c.type == GGML_BF16 && out_c.ne == std::vector<uint64_t>({Hb, Vb}),
+            "tied rotated embed_tokens builds BF16 output.weight with matching shape");
+        const std::vector<char> out_raw = fc.read(out_c);
+        req(out_raw.size() == size_t(Vb * Hb * 2u), "tied BF16 output.weight byte size matches");
+        std::vector<uint64_t> all_ids(static_cast<size_t>(Vb));
+        for (uint64_t r = 0; r < Vb; ++r) all_ids[static_cast<size_t>(r)] = r;
+        std::vector<float> emb_f32(static_cast<size_t>(Vb * Hb));
+        emb_c.gather(all_ids, emb_f32.data());
+        for (size_t i = 0; i < emb_f32.size(); ++i) {
+            const uint16_t want = hf_to_bf16(emb_f32[i]);
+            uint16_t got = 0;
+            std::memcpy(&got, out_raw.data() + i * 2u, 2);
+            req(got == want, "tied BF16 output.weight matches hf_to_bf16 of gathered token_embd.weight");
+        }
+        MuseCpu cpuc(fc);
+        const auto lgc = cpuc.step(3);
+        req(lgc.size() == Vb, "tied rotated embed_tokens produces 16 logits");
+        for (float v : lgc) {
+            req(std::isfinite(v) && std::fabs(v) < 20.0f, "tied rotated embed_tokens logit within softcap");
+        }
     }
 
     std::printf("test-muse-arch: ALL PASS\n");

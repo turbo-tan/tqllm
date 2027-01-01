@@ -136,13 +136,11 @@ int run_muse15_turn_reuse_case(const std::filesystem::path & dir, int gpu_count)
         }
         MuseVmmBuffer::map_memory = map_memory;
     }
-    int run_muse15_exl3_ora_case(const std::filesystem::path & dir);
-    if (tqllm::has_mma_m16n8()) fails += run_muse15_exl3_ora_case(dir);
     return fails;
 }
 
-// Synthetic Ora exllamav3/ Muse-Glimmer folder (K=4 rotated embed_tokens.trellis + .signs,
-// padded EXL3 lm_head 256 -> 200, mixed K=1.5..3.0 EXL3 layers) run on GPU with VRAM and pinned-host embeddings.
+// Synthetic Ora exllamav3/ Muse-Glimmer folder (K=4 rotated embed_tokens.trellis + .signs, 2 groups trimmed 512 -> 384,
+// V=300 > 256 multi-chunk parallel decode, padded EXL3 lm_head 384 -> 300, mixed K=1.5..3.0 EXL3 layers).
 int run_muse15_exl3_ora_case(const std::filesystem::path & dir) {
     namespace fs = std::filesystem;
     const fs::path exl = dir / "muse15_ora_exl3_hf";
@@ -201,18 +199,18 @@ int run_muse15_exl3_ora_case(const std::filesystem::path & dir) {
         ts[mod + ".mul1"] = {"I32", {}, std::vector<char>(4, 0)};
     };
 
-    constexpr uint64_t H = 256, NH = 2, NKV = 1, HD = 128, QD = NH * HD, KD = NKV * HD, FF = 256, V = 200, V_PAD = 256;
+    constexpr uint64_t H = 384, NH = 2, NKV = 1, HD = 128, QD = NH * HD, KD = NKV * HD, FF = 384, V = 300, V_PAD = 384;
     {
         std::ofstream cfg(exl / "config.json");
         cfg << R"({"architectures":["MuseGlimmerForConditionalGeneration"],"text_config":{)"
-            << R"("num_hidden_layers":2,"vocab_size":200,"max_position_embeddings":4096,)"
-            << R"("hidden_size":256,"intermediate_size":256,"num_attention_heads":2,)"
+            << R"("num_hidden_layers":2,"vocab_size":300,"max_position_embeddings":4096,)"
+            << R"("hidden_size":384,"intermediate_size":384,"num_attention_heads":2,)"
             << R"("num_key_value_heads":1,"head_dim":128,"rms_norm_eps":1e-5,"post_norm_eps":1e-8,)"
             << R"("sliding_window":2048,"layer_types":["sliding_attention","full_attention"],)"
             << R"("layer_rope_theta":[500000.0,0],"qk_scale_factor":3.87,)"
             << R"("output_multiplier":0.19611613513818404,"final_logit_softcapping":20.0}})";
         std::ofstream tj(exl / "tokenizer.json");
-        tj << R"({"version":"1.0","added_tokens":[{"id":198,"content":"<|eom|>","special":true},{"id":199,"content":"<|eot|>","special":true}],"post_processor":null,"model":{"type":"BPE","vocab":{"a":0,"b":1},"merges":[]}})";
+        tj << R"({"version":"1.0","added_tokens":[{"id":298,"content":"<|eom|>","special":true},{"id":299,"content":"<|eot|>","special":true}],"post_processor":null,"model":{"type":"BPE","vocab":{"a":0,"b":1},"merges":[]}})";
         std::ofstream tc(exl / "tokenizer_config.json");
         tc << R"({"add_bos_token":null,"bos_token":"a","eos_token":"b"})";
     }
@@ -229,8 +227,8 @@ int run_muse15_exl3_ora_case(const std::filesystem::path & dir) {
     };
     std::map<std::string, StEnt> ts;
     const std::string P = "model.language_model.";
-    ts[P + "embed_tokens.trellis"] = {"I16", {V, 65u}, make_rot_trellis(V, 1u, 401u)};
-    ts[P + "embed_tokens.signs"] = {"F16", {1u, 256u}, make_f16_signs(256u, 402u)};
+    ts[P + "embed_tokens.trellis"] = {"I16", {V, 2u * 65u}, make_rot_trellis(V, 2u, 401u)};
+    ts[P + "embed_tokens.signs"] = {"F16", {2u, 256u}, make_f16_signs(512u, 402u)};
     ts[P + "norm.weight"] = {"BF16", {H}, encode_bf16(std::vector<float>(H, 1.0f))};
     add_exl3_mod(ts, "lm_head", V_PAD, H, 32u, 410u);
     for (uint32_t l = 0; l < 2; ++l) {
@@ -283,7 +281,7 @@ int run_muse15_exl3_ora_case(const std::filesystem::path & dir) {
         ++fails;
     };
     const GgufFile g = gguf_open(exl.string());
-    const std::vector<uint32_t> prompt = {1u, 7u, 42u, 197u};
+    const std::vector<uint32_t> prompt = {1u, 7u, 142u, 275u};
     auto copy_logits = [&](const muse_detail::MuseEngine & me) {
         std::vector<float> lg(V, 0.0f);
         if (cudaMemcpy(lg.data(), me.logits(), V * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
@@ -291,9 +289,19 @@ int run_muse15_exl3_ora_case(const std::filesystem::path & dir) {
         }
         return lg;
     };
+    constexpr size_t kEmbBytes = size_t(V * H * 2u);
     auto run_arm = [&](int embed_host) {
         auto eng = make_muse_engine_gguf(g, "", 512u, "", "bf16", false, {}, {}, false, 1, embed_host);
         auto & me = static_cast<muse_detail::MuseEngine &>(*eng);
+        const EngineMemory rep = me.memory_report();
+        const std::string tag = me.kernels();
+        if (embed_host == 0) {
+            check(rep.placed_embed == 0u && rep.placeable_embed == kEmbBytes, "VRAM arm reports placed_embed=0 and placeable_embed=V*H*2");
+            check(tag.find("(host)") == std::string::npos, "VRAM arm kernels tag omits (host)");
+        } else {
+            check(rep.placed_embed == kEmbBytes && rep.placeable_embed == 0u, "host arm reports placed_embed=V*H*2 and placeable_embed=0");
+            check(tag.find("(host)") != std::string::npos, "host arm kernels tag includes (host)");
+        }
         std::vector<std::vector<float>> out;
         std::vector<uint32_t> prefix(prompt.begin(), prompt.end() - 1);
         if (!me.prefill_state(prefix, 0u)) {
@@ -312,7 +320,7 @@ int run_muse15_exl3_ora_case(const std::filesystem::path & dir) {
     check(vram.size() == 3u && host.size() == 3u, "3 logit vectors produced");
     float worst_abs = 0.0f;
     for (size_t s = 0; s < vram.size() && s < host.size(); ++s) {
-        check(vram[s].size() == V && host[s].size() == V, "logit vector length == 200");
+        check(vram[s].size() == V && host[s].size() == V, "logit vector length == 300");
         float max_abs = 0.0f, vmin = 1e30f, vmax = -1e30f;
         int n_bad = 0;
         for (size_t i = 0; i < V; ++i) {
