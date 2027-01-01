@@ -4,6 +4,7 @@
 //   - BF16 Tensor-Core Sparse & Dense NoPE MQA (n_head in {16, 32}, head_dim=256, masked -1 slots, NaN safety)
 //   - WeightFormat::dequant_rows_h() bit-exactness/validation + IQ2_XXS MMQ GEMM + attach_mmq_scratch()
 #include "nemochonk_cuda_test_util.hpp"
+#include "nemochonk_dsa_opt_tests.hpp"
 #include "nemochonk_cuda_impl.hpp"
 #include "nemochonk_kernels.cuh"
 #include "nemochonk_super_work.hpp"
@@ -380,71 +381,7 @@ void test_dsa_mqa_tensor_core() {
     }
 }
 
-// #377: each row of a verify block (n = 2..8) must equal, bit for bit, the single-token step at its position, or greedy
-// text depends on whether a drafter is used. The blocks start at, end at and cross the lengths where the split count
-// used to change, and top_k.
-void test_dsa_mqa_verify_equals_decode() {
-    Rng rng{0x377ull};
-    constexpr int hd = 256, top_k = 2048, max_n = kDsaMqaMaxSplitTokens, max_seq = 4096 + 2 * max_n;
-    const float scale = 1.0f / std::sqrt(float(hd));
-    const auto kv_k = rng.vec(size_t(max_seq) * hd, 0.35f), kv_v = rng.vec(size_t(max_seq) * hd, 0.35f);
-    DevBuf<float> d_k(kv_k.size()), d_v(kv_v.size());
-    DevBuf<__nv_bfloat16> d_kc(kv_k.size()), d_vc(kv_v.size()), d_ikc(kv_k.size());
-    d_k.upload(kv_k); d_v.upload(kv_v);
-    dsa_kv_write(d_k.p, d_v.p, d_k.p, d_kc.p, d_vc.p, d_ikc.p, hd, hd, 0, max_seq, nullptr);
-
-    int bad_rows = 0, rows = 0;
-    for (int n_head : {16, 32}) {
-        const size_t row = size_t(n_head) * hd;
-        const auto q = rng.vec(size_t(max_n) * row, 0.35f);
-        DevBuf<float> d_q(q.size()), d_out(q.size()), d_one(q.size());
-        DevBuf<float> d_split(size_t(max_n) * kDsaMqaMaxSplits * size_t(n_head) * kDsaMqaSplitStride);
-        DevBuf<int> d_topk(size_t(max_n) * top_k);
-        d_q.upload(q);
-        for (int len : {2, 17, 120, 512, 576, 768, 1024, 2048, 4096}) {
-            for (int pos : {std::max(0, len - max_n), std::max(0, len - 3), len}) {
-                // Ascending picks of each row past top_k: every key but an evenly spaced few.
-                std::vector<int> ids(size_t(max_n) * top_k, -1);
-                for (int t = 0; t < max_n; ++t) {
-                    const int valid = pos + t + 1;
-                    if (valid <= top_k) continue;
-                    for (int i = 0; i < top_k; ++i) ids[size_t(t) * top_k + size_t(i)] = int(int64_t(i) * valid / top_k);
-                }
-                d_topk.upload(ids);
-                for (bool sparse : {false, true}) {
-                    auto step = [&](int t0, int n, bool pick, float * out) {
-                        const float * qt = d_q.p + size_t(t0) * row;
-                        if (pick)
-                            dsa_sparse_mqa(qt, d_kc.p, d_vc.p, d_topk.p + size_t(t0) * top_k, out, n_head, hd, pos + t0, n,
-                                           top_k, scale, nullptr, d_split.p);
-                        else
-                            dsa_dense_mqa(qt, d_kc.p, d_vc.p, out, n_head, hd, pos + t0, n, scale, nullptr, d_split.p);
-                    };
-                    // As in the engine, a single step takes the dense path until its own row passes top_k.
-                    for (int t = 0; t < max_n; ++t) step(t, 1, sparse && pos + t + 1 > top_k, d_one.p + size_t(t) * row);
-                    CHECK(cudaDeviceSynchronize() == cudaSuccess);
-                    const auto one = d_one.download(q.size());
-                    CHECK(std::all_of(one.begin(), one.end(), [](float x) { return std::isfinite(x); }));
-                    for (int n = 2; n <= max_n; ++n) {
-                        step(0, n, sparse, d_out.p);
-                        CHECK(cudaDeviceSynchronize() == cudaSuccess);
-                        const auto got = d_out.download(size_t(n) * row);
-                        int bad = 0;
-                        for (int t = 0; t < n; ++t)
-                            bad += std::memcmp(got.data() + size_t(t) * row, one.data() + size_t(t) * row, row * sizeof(float)) != 0;
-                        if (bad)
-                            std::fprintf(stderr, "nemochonk-cuda: DSA MQA heads=%d pos=%d n=%d %s: %d of %d rows differ from n=1\n",
-                                         n_head, pos, n, sparse ? "sparse" : "dense", bad, n);
-                        bad_rows += bad;
-                        rows += n;
-                    }
-                }
-            }
-        }
-    }
-    std::fprintf(stderr, "nemochonk-cuda: DSA MQA verify (n=2..8) vs n=1 decode: %d of %d rows differ\n", bad_rows, rows);
-    CHECK(bad_rows == 0);
-}
+// Shared CUDA/HIP MQA verify==decode and DSA optimization tests live in tests/nemochonk_dsa_opt_tests.hpp.
 
 void test_dequant_rows_h_and_iq2xxs_mmq() {
     Rng rng{0xDEADBEEF42421234ull};
@@ -1983,7 +1920,6 @@ void run_nemochonk_dsa_tc_tests() {
     test_mxfp4_expert_gemm_dynamic_and_fused_clamped_relu();
     test_dsa_indexer_tensor_core();
     test_dsa_mqa_tensor_core();
-    test_dsa_mqa_verify_equals_decode();
     test_dequant_rows_h_and_iq2xxs_mmq();
     test_super_window_kernels();
     test_double_buffered_pinned_upload();
@@ -1991,5 +1927,6 @@ void run_nemochonk_dsa_tc_tests() {
     test_gdp_smem_prefill_parity();
     test_super_work_arena_a8_and_d2h_stream();
     test_dsa_dpos_graph_parity();
+    nemochonk_cuda_test::run_nemochonk_dsa_opt_tests("nemochonk-cuda");
     test_nvfp4g_load_parity_with_dense_requant();
 }
