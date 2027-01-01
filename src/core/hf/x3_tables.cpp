@@ -9,6 +9,7 @@
 #include <cstring>
 #include <functional>
 #include <limits>
+#include <memory>
 #include <stdexcept>
 #include <thread>
 
@@ -26,9 +27,34 @@ uint16_t hf_to_f16(float f) {  // round to nearest even (dequantised values; not
     return uint16_t(sign | r);
 }
 
+void hf_check_order(const HfBlockOrder & o, uint64_t extent, const std::string & what) {
+    if (o.order.empty()) return;
+    if (!o.block || o.offset > extent || o.order.size() > (extent - o.offset) / o.block) throw std::runtime_error("hf: " + what + " blocks beyond the matrix");
+    for (uint32_t b : o.order) if (b >= o.order.size()) throw std::runtime_error("hf: " + what + " block out of range");
+}
+
+size_t hf_warm(const std::vector<SafeTensor> & parts, int threads) {
+    constexpr uint64_t kStep = uint64_t(1) << 24;
+    std::vector<std::pair<size_t, uint64_t>> steps;  // one large tensor is shared by the threads too
+    for (size_t i = 0; i < parts.size(); ++i) for (uint64_t at = 0; at < parts[i].bytes; at += kStep) steps.emplace_back(i, at);
+    std::atomic<size_t> next{0}, done{0}; std::vector<std::thread> pool;
+    for (int i = 0; i < std::max(1, threads); ++i) pool.emplace_back([&] {
+        std::vector<char> buf(static_cast<size_t>(kStep));
+        std::unique_ptr<os::ReadFile> file; std::string open;
+        for (size_t j; (j = next++) < steps.size();) {
+            const SafeTensor & p = parts[steps[j].first];
+            if (!file || open != p.file) { file = std::make_unique<os::ReadFile>(p.file); open = p.file; }
+            if (!file->ok()) continue;
+            const int64_t r = file->read_at(buf.data(), size_t(std::min(kStep, p.bytes - steps[j].second)), p.begin + steps[j].second);
+            if (r > 0) done += size_t(r);
+        }
+    });
+    for (auto & t : pool) t.join();
+    return done;
+}
+
 std::function<std::vector<char>()> hf_reorder_columns(std::function<std::vector<char>()> make, HfBlockOrder cols, uint64_t n, uint64_t es) {
-    if (!cols.block || cols.offset > n || cols.order.size() > (n - cols.offset) / cols.block) throw std::runtime_error("hf: column blocks beyond the matrix");
-    for (uint32_t b : cols.order) if (b >= cols.order.size()) throw std::runtime_error("hf: column block out of range");
+    hf_check_order(cols, n, "column");
     return [make = std::move(make), cols = std::move(cols), n, es] {
         auto v = make();
         const size_t row = size_t(n * es), at = size_t(cols.offset * es), block = size_t(cols.block * es);
@@ -51,6 +77,7 @@ GgufTensor HfFolder::trellis_values(const std::string & m, uint32_t type, const 
     if (!cols || !rows || cols % 128 || rows % 128 || words % 8 || words < 16 || words > 128 || suh.bytes != cols * 2 ||
         svh.bytes != rows * 2 || tr.bytes != cols / 16 * (rows / 16) * words * 2 || row0 > rows || n > rows - row0)
         throw std::runtime_error("hf: " + m + " trellis shape");
+    hf_check_order(row_order, rows, m + " row"); hf_check_order(col_order, cols, m + " column");
     const uint64_t es = type == GGML_F32 ? 4 : 2;
     GgufTensor t; t.type = type; t.ne = {cols, n}; t.bytes = cols * n * es;
     t.make = [=] {
@@ -115,6 +142,7 @@ GgufTensor HfFolder::rotated_table(const std::string & m, uint64_t cols) const {
     auto file = std::make_shared<os::MappedFile>(tr.file);
     if (tr.begin > file->size() || tr.bytes > file->size() - tr.begin)
         throw std::runtime_error("hf: " + m + " ends before its data");
+    file->advise_random();  // read row by row: a fault must not pull the read-ahead around it
     auto signs = std::make_shared<std::vector<char>>(safetensors_read(sg));
     GgufTensor t; t.type = GGML_F32; t.ne = {out_cols, rows}; t.bytes = rows * out_cols * 4; t.file = tr.file;
     t.gather = [=, begin = tr.begin](const std::vector<uint64_t> & want, float * out) {
@@ -171,6 +199,7 @@ GgufTensor HfFolder::ng8_table(const std::string & file, const std::string & pre
     auto map = std::make_shared<os::MappedFile>((dir_ / file).string());
     for (const SafeTensor & s : *shards)
         if (s.begin > map->size() || s.bytes > map->size() - s.begin) throw std::runtime_error("hf: " + file + " ends before its data");
+    map->advise_random();
     GgufTensor t; t.type = GGML_F16; t.ne = {128, rows}; t.bytes = rows * 130;  // the stored size
     t.gather = [=](const std::vector<uint64_t> & want, float * out) {
         const uint64_t per = shards->front().shape[0];
@@ -181,7 +210,7 @@ GgufTensor HfFolder::ng8_table(const std::string & file, const std::string & pre
             x3dec::ng8_row(row, reinterpret_cast<const uint16_t *>(bias->data()) + head * 128, out + i * 128);
         }
     };
-    t.warm = [](int) { return size_t(0); };  // read on demand from the page cache
+    t.warm = [shards](int threads) { return hf_warm(*shards, threads); };
     t.make = []() -> std::vector<char> { throw std::runtime_error("hf: a row-gathered table is read by row (gather_rows), not whole"); };
     return t;
 }
