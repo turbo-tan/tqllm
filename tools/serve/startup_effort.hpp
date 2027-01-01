@@ -36,6 +36,8 @@ struct ServeOptions {
     // think_off opens the answer message, so think_close (one token) ends the reply (Inkling-2: after the answer's
     // <|end_message|> the model can open a thinking message and a second answer; the detokenizer joined all three)
     bool think_off_ends_at_close = false;
+    bool model_opens_thinking = false;  // the template leaves the turn to the model: a reply thinks only when the prompt or the reply opens it
+    std::string think_label;  // what the model writes after think_open before its thoughts (Gemma 4: "thought")
     bool keep_high = false;  // Inkling-2: template-native effort levels + Inkling-2 bare-name tool-call extraction
     bool verbatim_effort = false;  // template has its own reasoning_effort levels (e.g. DeepSeek-V4.1 low/medium/high/max/1..100, no xhigh): pass verbatim without changing tool-call parsing
     bool effort_has_high = false;  // template explicitly supports "high" (e.g. Qwen4): keep "high" instead of mapping high -> xhigh
@@ -51,6 +53,28 @@ struct ServeOptions {
 inline ServeOptions & serve_options() {  // set by tqserve's main before the first request
     static ServeOptions o;
     return o;
+}
+
+// Gemma 4: <|channel>thought\n ... <channel|>answer. The model opens the block itself, and only when it thinks.
+template <class TokenizerT> inline void detect_gemma_thinking(const TokenizerT & tokenizer, ServeOptions & so) {
+    if (tokenizer.special_id("<|channel>") == ~0u || tokenizer.special_id("<channel|>") == ~0u) return;
+    so.think_open = "<|channel>"; so.think_close = "<channel|>"; so.think_label = "thought";
+    so.model_opens_thinking = true;
+}
+// The thoughts without the label; a start that can still become the label is held back (streaming).
+inline std::string_view drop_think_label(std::string_view reasoning, const std::string & label) {
+    if (label.empty() || !reasoning.starts_with(label)) return label.starts_with(reasoning) ? std::string_view() : reasoning;
+    const auto rest = reasoning.substr(label.size());
+    const size_t at = rest.find_first_not_of(" \t\r\n");
+    return at == 0 ? reasoning : at == std::string_view::npos ? std::string_view() : rest.substr(at);
+}
+// What a template does without enable_thinking, as Hugging Face, vLLM and llama.cpp render it: one that gives it the
+// default false (Gemma 4) does not think; the others that name it, or <think>, do.
+inline bool template_thinks_by_default(std::string_view src, bool has_effort) {
+    std::string s;
+    for (char c : src) if (c != ' ' && c != '\n' && c != '\t' && c != '\r') s += c;
+    if (s.find("enable_thinking|default(false") != std::string::npos) return false;
+    return has_effort || s.find("enable_thinking") != std::string::npos || s.find("<think>") != std::string::npos;
 }
 
 // Resolves ServeOptions effort flags, server default effort, and monitor UI effort levels/selection from

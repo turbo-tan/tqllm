@@ -57,8 +57,9 @@ std::string mock(const std::string & dir) {
     std::vector<int32_t> types;
     for (int b = 0; b < 256; ++b) {tokens.push_back(utf8(code[b])); types.push_back(1);}
     // Inkling-2's message tokens: 256 end of sampling (EOS), 257 model message, 258 thinking content, 259 end of message,
-    // 260 text content
-    for (const char * t : {"<|content_model_end_sampling|>", "<|message_model|>", "<|content_thinking|>", "<|end_message|>", "<|content_text|>"}) {
+    // 260 text content; Gemma 4: 261 opens a channel, 262 closes it
+    for (const char * t : {"<|content_model_end_sampling|>", "<|message_model|>", "<|content_thinking|>", "<|end_message|>", "<|content_text|>",
+                          "<|channel>", "<channel|>"}) {
         tokens.push_back(t); types.push_back(3);
     }
     GgufWriter w;
@@ -192,6 +193,44 @@ int main() {
         const auto on = tqserve::parse_request(R"({"messages":[{"role":"user","content":"hi"}]})", 64, "", true, true, "high", &render);
         check(!on.answer_open, "thinking on: no answer end rule");
         so.think_off.clear(); so.think_off_without_tools = false; so.think_off_ends_at_close = false;
+    }
+    {   // Gemma 4: <|channel>thought\n ... <channel|>answer; the model opens the block, and only when it thinks. The answer
+        // landed in reasoning_content with empty content, because the tags were not known
+        so = tqserve::ServeOptions();
+        tqserve::detect_gemma_thinking(tok, so);
+        std::vector<uint32_t> thinks = {261}, answers = bytes(answer), cut = {261};
+        for (auto b : bytes("thought\n" + think + "\n")) thinks.push_back(b);
+        for (auto b : bytes("thought\n" + think)) cut.push_back(b);
+        thinks.push_back(262);
+        for (auto b : bytes(answer)) thinks.push_back(b);
+        thinks.push_back(256); answers.push_back(256);
+        for (const bool thinking : {false, true}) {
+            tqserve::ChatRequest req;
+            req.chat = true;
+            req.thinking = thinking;
+            req.prompt_text = "<|turn>model\n";
+            const auto both = [&](const std::vector<uint32_t> & g, const std::string & want_think, const std::string & want_text, const char * what) {
+                tqserve::DecodeResult r;
+                tqserve::finish(tok, req, g, r);
+                std::string sr, sc;
+                stream(req, g, sr, sc);
+                check(r.reasoning == want_think && r.text == want_text, what);
+                check(sr == want_think && sc == want_text, what);
+            };
+            both(answers, "", answer, "Gemma 4, no thinking block: the reply is the answer");
+            both(thinks, think, answer, "Gemma 4, thinking block: thoughts without the label, then the answer");
+            both(cut, think, "", "Gemma 4, cut while thinking: no answer");
+        }
+        check(tqserve::drop_think_label("thoughtful start", "thought") == "thoughtful start", "a word that begins with the label stays");
+        check(tqserve::drop_think_label("th", "thought").empty(), "a start that can still become the label is held back");
+        check(tqserve::drop_think_label("thoughts", "") == "thoughts", "no label: unchanged");
+    }
+    {   // thinking without --reasoning follows the template's own default
+        check(!tqserve::template_thinks_by_default("{%- set enable_thinking = enable_thinking | default(false) -%}", false), "Gemma 4: default(false) does not think");
+        check(tqserve::template_thinks_by_default("{%- if enable_thinking is defined and enable_thinking is false %}", false), "Qwen: thinks");
+        check(tqserve::template_thinks_by_default("{{ '<think>' }}", false), "<think>: thinks");
+        check(tqserve::template_thinks_by_default("{{ reasoning_effort }}", true), "effort levels: thinks");
+        check(!tqserve::template_thinks_by_default("{{ messages }}", false), "no thinking in the template");
     }
     std::filesystem::remove_all(dir);
     std::printf(fail ? "inkling2-reasoning-split: FAIL\n" : "inkling2-reasoning-split: PASS\n");
