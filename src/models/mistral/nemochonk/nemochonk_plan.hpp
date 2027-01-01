@@ -568,6 +568,18 @@ inline size_t nemochonk_indexer_shrink_keep(size_t bank_keep_free, size_t min_de
     return std::min(std::max(bank_keep_free, min_decode_reserve), size_t(64) << 20);
 }
 
+// Shrink built MoE banks until `target_free` bytes are available: preserve per-layer full-context floors
+// (`moe_floor_slots`) first, then fall back to the uniform lazy-KV floor if still short.
+template <class FreeBytesFn, class ShrinkFn>
+inline void nemochonk_shrink_banks_to_free(size_t target_free, const std::vector<int> & moe_floor_slots,
+                                           int uniform_floor, FreeBytesFn && free_bytes, ShrinkFn && shrink) {
+    const size_t fr = free_bytes();
+    if (fr >= target_free) return;
+    shrink(target_free - fr, moe_floor_slots, uniform_floor, true);
+    const size_t fr2 = free_bytes();
+    if (fr2 < target_free) shrink(target_free - fr2, uniform_floor, true);
+}
+
 inline constexpr uint64_t nemochonk_mul_div_u64(uint64_t x, uint64_t num, uint64_t den) noexcept {
     return (x / den) * num + ((x % den) * num) / den;
 }

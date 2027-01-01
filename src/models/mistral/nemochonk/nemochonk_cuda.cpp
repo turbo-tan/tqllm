@@ -1389,15 +1389,10 @@ void NemoChonkCuda::ensure_indexer_scores(int n, int seq_len) {
     if (bank && device_free_bytes() < need_b + keep) {
         synchronize();
         trim_cuda_mempool();
-        const size_t fr = device_free_bytes();
-        if (fr < need_b + keep) {
-            (void)banks().shrink((need_b + keep) - fr, moe_floor_slots,
-                                 std::max(cfg.n_expert_used, kv_bank_floor_slots), /*keep_full=*/true);
-            const size_t fr2 = device_free_bytes();
-            if (fr2 < need_b + keep) {
-                (void)banks().shrink((need_b + keep) - fr2, std::max(cfg.n_expert_used, kv_bank_floor_slots), /*keep_full=*/true);
-            }
-        }
+        nemochonk_shrink_banks_to_free(need_b + keep, moe_floor_slots,
+                                       std::max(cfg.n_expert_used, kv_bank_floor_slots),
+                                       [&] { return device_free_bytes(); },
+                                       [&](auto &&... args) { return banks().shrink(args...); });
     }
     require_vram_room(need_b, "NemoChonk's DSA indexer scores");
     void * ptr = nullptr;

@@ -789,6 +789,58 @@ int main() {
         check(nemochonk_indexer_shrink_keep(32 * kMiB, 16 * kMiB) == 32 * kMiB,
               "indexer_shrink_keep: preserves smaller keep_free below 64 MiB");
 
+        // Two-step built-bank shrink: per-layer floor first, uniform lazy-KV floor as fallback.
+        struct ShrinkStep {
+            size_t bytes;
+            bool uniform;
+            int floor;
+            std::vector<int> floors;
+            bool keep_full;
+        };
+        struct ShrinkRecorder {
+            size_t fr;
+            size_t first_gain;
+            bool first_done = false;
+            std::vector<ShrinkStep> steps;
+            int shrink(size_t bytes, const std::vector<int> & floors, int fallback, bool keep_full) {
+                steps.push_back({bytes, false, fallback, floors, keep_full});
+                fr += first_done ? bytes : std::min(bytes, first_gain);
+                first_done = true;
+                return 1;
+            }
+            int shrink(size_t bytes, int floor, bool keep_full) {
+                steps.push_back({bytes, true, floor, {}, keep_full});
+                fr += bytes;
+                return 1;
+            }
+        };
+        auto run_shrink_steps = [&](ShrinkRecorder & rec, size_t target, const std::vector<int> & floors, int uniform) {
+            nemochonk_shrink_banks_to_free(target, floors, uniform,
+                                           [&] { return rec.fr; },
+                                           [&](auto &&... args) { return rec.shrink(args...); });
+        };
+        const std::vector<int> moe_floors{12, 8};
+        {
+            ShrinkRecorder rec{100, 100, false, {}};
+            run_shrink_steps(rec, 100, moe_floors, 4);
+            check(rec.steps.empty(), "shrink_banks_to_free: enough free bytes -> no shrink");
+        }
+        {
+            ShrinkRecorder rec{80, 100, false, {}};
+            run_shrink_steps(rec, 100, moe_floors, 4);
+            check(rec.steps.size() == 1 && !rec.steps[0].uniform && rec.steps[0].bytes == 20 &&
+                  rec.steps[0].floors == moe_floors && rec.steps[0].floor == 4 && rec.steps[0].keep_full,
+                  "shrink_banks_to_free: first step uses per-layer floors and keep_full");
+        }
+        {
+            ShrinkRecorder rec{80, 5, false, {}};
+            run_shrink_steps(rec, 100, moe_floors, 4);
+            check(rec.steps.size() == 2 && !rec.steps[0].uniform && rec.steps[0].bytes == 20 &&
+                  rec.steps[1].uniform && rec.steps[1].bytes == 15 && rec.steps[1].floor == 4 &&
+                  rec.steps[1].keep_full,
+                  "shrink_banks_to_free: second step falls back to uniform floor for remaining bytes");
+        }
+
         // MTP continuation gating across full-RAM (step_prob) and NVMe-spill (cum_prob).
         check(nemochonk_mtp_should_continue(4, 0.01f, 0.01f, /*adaptive_tau=*/false, /*nvme_spill=*/true),
               "mtp_should_continue: fixed depth (!adaptive_tau) always continues");
