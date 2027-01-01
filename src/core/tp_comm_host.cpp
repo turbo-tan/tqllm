@@ -392,10 +392,8 @@ public:
         struct CbGuard {
             HostTransport & t;
             ~CbGuard() {
-                if (t.active_cbs_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-                    std::lock_guard<std::mutex> g(t.teardown_m_);
-                    if (t.torn_down_) t.cb_cv_.notify_all();
-                }
+                std::lock_guard<std::mutex> g(t.teardown_m_);
+                if (t.active_cbs_.fetch_sub(1, std::memory_order_acq_rel) == 1 && t.torn_down_) t.cb_cv_.notify_all();
             }
         } cb_guard{self};
         auto fail = [&](const char * msg) noexcept {
@@ -676,6 +674,7 @@ public:
         }
     }
 
+    // Opposite-direction transfers larger than the bounded receive queue must use group_begin()/group_end() (as in NCCL).
     void send(const void * buf, size_t bytes, int peer, cudaStream_t s) override {
         queue_or_run(true, const_cast<void *>(buf), bytes, peer, s);
     }
