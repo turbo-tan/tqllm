@@ -14,6 +14,7 @@
 #include "nemochonk_cuda.hpp"
 #include "nemochonk_cuda_impl.hpp"
 #include "nemochonk_cuda_test_util.hpp"
+#include "nemochonk_hc_split_tests.hpp"
 #include "nemochonk_hip_fp_tests.hpp"
 #include "nemochonk_kernels.cuh"
 #include "nemochonk_mini_model.hpp"
@@ -1729,6 +1730,7 @@ int main() {
     test_mxfp4_kernels();
     test_gdp_production_shape();
     test_moe_and_gumbel_and_dsa();
+    nemochonk_cuda_test::run_hc_read_rmsnorm_and_split_tests("nemochonk-hip");
     test_lazy_vmm_kv();
     test_end_to_end_engine_parity();
     std::puts("PASS: nemochonk-hip");
