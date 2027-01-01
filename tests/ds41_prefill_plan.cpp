@@ -562,6 +562,49 @@ void test_x3_cublas_and_super_admit_plan() {
           ds41_plan_super_admit_cap(100, 100.0, 0.2, kSlotB, /*local_ranks=*/2) == 0u,
           "ds41_plan_super_admit_cap divides machine disk_gbps by local_ranks when sharing the drive");
 }
+
+void test_host_tier_reserve_env() {
+    using namespace tqllm;
+    constexpr size_t GiB = size_t(1) << 30;
+    check(ds41_parse_host_tier_env("auto", nullptr).reserve_bytes == 0 &&
+          ds41_parse_host_tier_env("auto", "").reserve_bytes == 0 &&
+          ds41_parse_host_tier_env("auto", "  ").reserve_bytes == 0 &&
+          ds41_parse_host_tier_env("auto", "AUTO").reserve_bytes == 0 &&
+          ds41_parse_host_tier_env("auto", "1").reserve_bytes == 1 * GiB &&
+          ds41_parse_host_tier_env("116", " 1.5 ").reserve_bytes == (size_t(1536) << 20) &&
+          ds41_parse_host_tier_env("auto", "64").reserve_bytes == 64 * GiB &&
+          ds41_parse_host_tier_env("auto", "5000").reserve_bytes == 4096 * GiB,
+          "TQLLM_HOST_TIER_RESERVE parser handles auto/empty/whitespace, GiB override, and 4096 GiB clamp");
+    for (const char *bad : {"0", "0.5", "0.99", "-1", "off", "nan", "inf", "1e309", "2garbage", "abc"}) {
+        bool threw = false;
+        try {
+            (void) ds41_parse_host_tier_env("off", bad);
+        } catch (const std::invalid_argument &e) {
+            threw = std::string(e.what()).find("TQLLM_HOST_TIER_RESERVE") != std::string::npos;
+        }
+        check(threw, "TQLLM_HOST_TIER_RESERVE parser rejects < 1.0, overflow, non-finite, and malformed values even with tier=off");
+    }
+    auto plan_ov = [&](const char *tier, const char *res) {
+        return ds41_plan_host_tier(120 * GiB, 125 * GiB, 166 * GiB, 166 * GiB, 1, 1, 4 * GiB,
+                                   ds41_parse_host_tier_env(tier, res), false, 0.0, 0.0, 0, true, true);
+    };
+    const auto p_auto_res = plan_ov("116", "auto");
+    const auto p_low_res = plan_ov("116", "1.0");
+    const auto p_hi_res = plan_ov("auto", "32");
+    const auto p_over_res = plan_ov("116", "128");
+    check(p_low_res.reserve_bytes == 1 * GiB && p_low_res.want_bytes == 116 * GiB &&
+              p_low_res.want_bytes > p_auto_res.want_bytes,
+          "TQLLM_HOST_TIER_RESERVE=1.0 overrides oversized 9% reserve and unlocks full 116 GiB cap");
+    check(p_hi_res.reserve_bytes == 32 * GiB && p_hi_res.want_bytes == 88 * GiB,
+          "TQLLM_HOST_TIER_RESERVE=32 raises reserve in auto mode and leaves 32 GiB free");
+    check(p_over_res.reserve_bytes == 128 * GiB && p_over_res.elastic_chunks == 0 && p_over_res.want_bytes == 0,
+          "TQLLM_HOST_TIER_RESERVE >= host_avail cleanly disables HostTier");
+    const auto p_inram_low = ds41_plan_host_tier(96 * GiB, 128 * GiB, 80 * GiB, 80 * GiB, 1, 1, 4 * GiB,
+                                                 ds41_parse_host_tier_env("auto", "1.5"), false, 0.0, 0.0, 0, true, false);
+    check(p_inram_low.reserve_bytes == (size_t(1536) << 20),
+          "TQLLM_HOST_TIER_RESERVE overrides in-RAM 5% reserve too");
+}
+
 void test_host_tier_idle_reattach_rules() {
     using tqllm::Ds41HostTierBlock;
     using tqllm::ds41_host_tier_reattach_block;
@@ -596,6 +639,7 @@ int main() {
     test_dense_prefill_int8_plan();
     test_yoco_prefill_plan();
     test_x3_cublas_and_super_admit_plan();
+    test_host_tier_reserve_env();
     test_host_tier_idle_reattach_rules();
     if (failures) return 1;
     std::puts("ds41_prefill_plan: ok");

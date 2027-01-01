@@ -31,6 +31,10 @@ namespace tqllm {
 
 static_assert(kMongrelKvSha256Bytes == MK_SHA256_BYTES,
               "kMongrelKvSha256Bytes must match MK_SHA256_BYTES");
+static_assert(MongrelKvGpuCacheLimits{}.max_entries == kMongrelKvGpuCacheMaxEntries &&
+              MongrelKvGpuCacheLimits{}.max_bytes == kMongrelKvGpuCacheMaxBytes &&
+              MongrelKvGpuCacheLimits{}.min_free_bytes == kMongrelKvGpuCacheMinFreeBytes,
+              "MongrelKvGpuCacheLimits defaults must match mongrelkv_cache.hpp constants");
 static_assert(kMongrelKvSha256Bytes == MK_FINGERPRINT_BYTES,
               "kMongrelKvSha256Bytes must match MK_FINGERPRINT_BYTES");
 

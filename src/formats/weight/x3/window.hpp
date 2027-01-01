@@ -109,14 +109,15 @@ struct XwBank {
     int slots = 0;                         // with `at`: its length
     size_t trellis = 0, suh = 0, svh = 0;  // offsets in a slot
     bool padded = false;
-    uint8_t codec_of[16] = {};             // padded: trellis words / 8 -> codec slot, XW_NO_CODEC for a width not in use
+    uint8_t codec_of[X3_MAX_WORDS / 8 + 1] = {};             // padded: trellis words / 8 -> codec slot, XW_NO_CODEC for a width not in use
     int* fault = nullptr;
     static constexpr uint8_t XW_NO_CODEC = 0xff;
+    __host__ __device__ __forceinline__ int codec_at(uint32_t kh) const { return kh < sizeof(codec_of) ? codec_of[kh] : XW_NO_CODEC; }
     __host__ __device__ __forceinline__ int padded_codec(const X3Record& r) const {
         const uint32_t kh = r.words / 8;
         const bool ok = r.magic[0] == 'X' && r.magic[1] == '3' && r.magic[2] == 'R' && r.magic[3] == '2' &&
-                        r.codec == X3_CODEC_MUL1 && r.words % 8 == 0 && kh < 16;
-        return ok ? codec_of[kh] : XW_NO_CODEC;
+                        r.codec == X3_CODEC_MUL1 && r.words % 8 == 0;
+        return ok ? codec_at(kh) : XW_NO_CODEC;
     }
     // the slot at `p`, an address operator[] gave out
     __host__ __device__ __forceinline__ int slot_of(const char* p) const {

@@ -1036,7 +1036,7 @@ int main() {
               cpu_miss_auto_type(23, true) && !cpu_miss_auto_type(23, false) &&
               !cpu_miss_auto_type(306) && !cpu_miss_auto_type(335),
               "GGML_TQT (306) and Volta (!mma) Q8_0/IQ4_NL/IQ4_XS keep adaptive 5 drafts by default");
-        check(!cpu_miss_supports_type(307) && !cpu_miss_supports_type(308) && !cpu_miss_supports_type(330) && !cpu_miss_supports_type(334) && !cpu_miss_supports_type(341) &&
+        check(!cpu_miss_supports_type(307) && !cpu_miss_supports_type(308) && !cpu_miss_supports_type(320) && !cpu_miss_supports_type(330) && !cpu_miss_supports_type(334) && !cpu_miss_supports_type(341) &&
               !cpu_miss_supports_type(342) && !cpu_miss_supports_type(343) && !cpu_miss_supports_type(346) && !cpu_miss_supports_type(380) && !cpu_miss_supports_type(383) && !cpu_miss_supports_type(386) && !cpu_miss_supports_type(1023) && !cpu_miss_supports_type(1024) &&
               !cpu_miss_supports_type(350) && !cpu_miss_supports_type(358) && !cpu_miss_auto_type(350, true) &&
               !cpu_miss_auto_type(361, true) && !cpu_miss_supports_type(-1),
@@ -1086,6 +1086,7 @@ int main() {
         check(!side_branches(false, false, false, false), "host maps (a card that streams experts): none");
         check(!side_branches(true, true, false, false) && !side_branches(true, false, true, false) && !side_branches(true, false, false, true),
               "several sequences, a prefill sink or --split experts: none");
+        check(!side_branches(true, false, false, false, true), "weights whose kernels share one scratch: none");
         // the MTP catch-up after a step only when something drafts
         check(!mtp_after_step(0, false), "drafts=0 without DFlash2: no MTP catch-up per step");
         check(mtp_after_step(1, false) && mtp_after_step(3, false) && mtp_after_step(0, true), "drafting servers keep it");

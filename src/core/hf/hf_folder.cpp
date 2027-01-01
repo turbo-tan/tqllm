@@ -946,7 +946,14 @@ GgufTensor HfFolder::matrix(const std::string & m, const HfBlockOrder & rows, co
         return base;
     }
     if (base.type != GGML_X3) {
-        if (!cols.order.empty()) throw std::runtime_error("hf: column order on a stored matrix is not supported: " + m);
+        if (!cols.order.empty()) {  // stored values: the rows as below, then each row's blocks of columns
+            const uint64_t es = base.type == GGML_F32 ? 4 : base.type == GGML_BF16 || base.type == GGML_F16 ? 2 : 0, n = base.ne[0];
+            if (!es || !has(m + ".weight")) throw std::runtime_error("hf: column order on a packed matrix is not supported: " + m);
+            GgufTensor t = matrix(m, rows, {});
+            if (!t.make) t = values(m + ".weight", base.type, {base.ne[1], n});  // rows first, as stored
+            t.make = hf_reorder_columns(std::move(t.make), cols, n, es);
+            return t;
+        }
         if (base.make) {
             // Reorder materialized rows directly (handles packed GGML_MXFP8 and BF16-fallback MXFP8 matrices).
             const uint64_t rows_n = base.ne[1];
@@ -1191,10 +1198,10 @@ GgufTensor HfFolder::stack(const std::vector<std::string> & modules, bool requir
         }
         t.slot_bytes = x3_padded_slot_bytes(rows, cols, most);
         for (size_t e = 0; e < slices->size(); ++e)
-            if (x3_padded_slot_words(rows, cols, t.slot_bytes) != most || (*slices)[e].rec.words % 8 || (*slices)[e].rec.words < 16)
+            if (x3_padded_slot_words(rows, cols, t.slot_bytes) != most || !x3_mul1_words_ok((*slices)[e].rec.words))
                 throw std::runtime_error("hf: expert " + modules[e] + " has no padded slot (" + std::to_string(rows) + " x " +
                                          std::to_string(cols) + ", " + std::to_string((*slices)[e].rec.words) +
-                                         " trellis words; needs 128-aligned dims and 1.0 to 6.0 bpw)");
+                                         " trellis words; needs 128-aligned dims and 1.0 to 6.0 or 8.0 bpw)");
         t.slice_layouts = std::move(layouts);
     }
     ShardMaps::ShardTable st(shard_maps());
@@ -1593,18 +1600,6 @@ uint16_t bf16_to_f16_exact(uint16_t b, const std::string & what) {
     return uint16_t(sign | r);
 }
 float bf16_f(uint16_t v) { uint32_t u = uint32_t(v) << 16; float f; std::memcpy(&f, &u, 4); return f; }
-uint16_t f_bf16(float f) { uint32_t u; std::memcpy(&u, &f, 4); return uint16_t((u + 0x7fffu + ((u >> 16) & 1u)) >> 16); }
-uint16_t f_f16(float f) {  // round to nearest even (dequantised values; not on the exact path)
-    uint32_t u; std::memcpy(&u, &f, 4);
-    const uint32_t sign = (u >> 16) & 0x8000u; int e = int((u >> 23) & 0xff) - 127; uint32_t m = u & 0x7fffffu;
-    if (e > 15) return uint16_t(sign | 0x7c00u);
-    if (e < -24) return uint16_t(sign);
-    if (e < -14) { m |= 0x800000u; const int sh = -1 - e; uint32_t r = m >> sh; if ((m >> (sh - 1)) & 1u && ((m & ((1u << (sh - 1)) - 1)) || (r & 1u))) ++r; return uint16_t(sign | r); }
-    uint32_t r = uint32_t(e + 15) << 10 | m >> 13; const uint32_t rem = m & 0x1fffu;
-    if (rem > 0x1000u || (rem == 0x1000u && (r & 1u))) ++r;
-    return uint16_t(sign | r);
-}
-
 struct Affine {  // one MLX affine 4-bit matrix (or a bank: [experts][rows][cols / 8])
     SafeTensor w, s, b; uint64_t experts = 1, rows = 0, cols = 0;
 };
@@ -1890,21 +1885,8 @@ GgufTensor HfFolder::q4_rows(const std::vector<std::string> & ms) const {
         }
     };
     t.warm = [as](int threads) {
-        std::vector<const SafeTensor *> parts; for (const auto & a : *as) for (const SafeTensor * p : {&a.w, &a.s, &a.b}) parts.push_back(p);
-        std::atomic<size_t> next{0}, done{0}; std::vector<std::thread> pool;
-        for (int i = 0; i < std::max(1, threads); ++i) pool.emplace_back([&] {
-            std::vector<char> buf(size_t(1) << 24);
-            for (size_t j; (j = next++) < parts.size();) {
-                const SafeTensor & p = *parts[j]; const tqllm::os::ReadFile f(p.file); if (!f.ok()) continue;
-                for (uint64_t at = 0; at < p.bytes; at += buf.size()) {
-                    const int64_t r = f.read_at(buf.data(), size_t(std::min<uint64_t>(buf.size(), p.bytes - at)), p.begin + at);
-                    if (r <= 0) break;
-                    done += size_t(r);
-                }
-            }
-        });
-        for (auto & th : pool) th.join();
-        return size_t(done);
+        std::vector<SafeTensor> parts; for (const auto & a : *as) parts.insert(parts.end(), {a.w, a.s, a.b});
+        return hf_warm(parts, threads);
     };
     t.make = []() -> std::vector<char> { throw std::runtime_error("hf: a row-gathered table is read by row (gather_rows), not whole"); };
     return t;
@@ -1925,7 +1907,7 @@ GgufTensor HfFolder::dequant(const std::string & m, uint32_t type, const BlockOr
             std::vector<char> out(f.size() * es);
             for (size_t i = 0; i < f.size(); ++i) {
                 if (type == GGML_F32) std::memcpy(out.data() + 4 * i, &f[i], 4);
-                else { const uint16_t v = type == GGML_BF16 ? f_bf16(f[i]) : f_f16(f[i]); std::memcpy(out.data() + 2 * i, &v, 2); }
+                else { const uint16_t v = type == GGML_BF16 ? hf_to_bf16(f[i]) : hf_to_f16(f[i]); std::memcpy(out.data() + 2 * i, &v, 2); }
             }
             return reorder(std::move(out), rows, n, a.cols * es);
         };
@@ -1933,8 +1915,14 @@ GgufTensor HfFolder::dequant(const std::string & m, uint32_t type, const BlockOr
     }
     const auto & s = at(m + ".weight");
     if (s.shape.size() != 2) throw std::runtime_error("hf: " + m + ".weight is not a matrix");
-    if (row0 || (nrows && nrows != s.shape[0])) throw std::runtime_error("hf: " + m + ".weight: a range of rows is only read from a 4-bit matrix");
-    return values(m + ".weight", type, {s.shape[0], s.shape[1]}, nullptr, rows);
+    if (row0 >= s.shape[0] || nrows > s.shape[0] - row0)
+        throw std::runtime_error("hf: " + m + ".weight has " + std::to_string(s.shape[0]) + " rows, asked for " + std::to_string(nrows) + " from " + std::to_string(row0));
+    const uint64_t n = nrows ? nrows : s.shape[0] - row0;
+    if (n == s.shape[0]) return values(m + ".weight", type, {s.shape[0], s.shape[1]}, nullptr, rows);
+    SafeTensor part = s;  // the rows are contiguous in the file
+    const uint64_t row = s.bytes / s.shape[0];
+    part.begin += row0 * row; part.bytes = n * row; part.shape[0] = n;
+    return hf_tensor_values(part, m + ".weight", type, {n, s.shape[1]}, nullptr, rows);
 }
 
 GgufTensor HfFolder::values(const std::string & n, uint32_t type, std::vector<uint64_t> ne, float (*f)(float), const BlockOrder & rows) const {
@@ -1967,7 +1955,7 @@ GgufTensor hf_tensor_values(const SafeTensor & s, const std::string & n, uint32_
             else { uint16_t h; std::memcpy(&h, raw.data() + 2 * i, 2); v = s.dtype == "BF16" ? bf16_f(h) : f16_value(h); }
             if (f) v = f(v);
             if (type == GGML_F32) std::memcpy(out.data() + 4 * i, &v, 4);
-            else { const uint16_t o = type == GGML_BF16 ? f_bf16(v) : f_f16(v); std::memcpy(out.data() + 2 * i, &o, 2); }
+            else { const uint16_t o = type == GGML_BF16 ? hf_to_bf16(v) : hf_to_f16(v); std::memcpy(out.data() + 2 * i, &o, 2); }
         }
         return reorder(std::move(out), rows, lines, line * es);
     };
@@ -1983,6 +1971,17 @@ std::string hf_folder_arch(const std::string & path) {
     const std::string a = hf_root_arch(root);
     const HfArch * h = a.empty() ? nullptr : hf_arch(a);
     return h ? h->arch : std::string();
+}
+
+bool hf_folder_exl3(const std::string & path) {
+    std::error_code ec;
+    if (!fs::is_directory(path, ec)) return false;
+    std::string txt;
+    Json root;
+    if (!load_hf_sidecar(fs::path(path), nullptr, txt, root)) return false;
+    const Json * q = root.get("quantization_config");
+    const Json * m = q ? q->get("quant_method") : nullptr;
+    return m && m->str == "exl3";
 }
 
 }  // namespace tqllm

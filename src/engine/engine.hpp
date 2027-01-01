@@ -122,6 +122,13 @@ struct MongrelKvInjector {
     virtual void set_cache_salt(int slot, const std::string & salt) { (void) slot; (void) salt; }
     // Dynamically discovered capabilities (format + attention/recurrent layer indices) for /props.
     virtual MongrelKvCapabilities mongrel_kv_capabilities() const { return {}; }
+    // Read-only GPU hydrated source cache counters (hits, misses, evictions, live entries/bytes).
+    virtual MongrelKvGpuCacheStats mongrel_kv_gpu_cache_stats() const { return {}; }
+    // Override per-engine GPU cache capacity/headroom limits (deterministic eviction/headroom tests).
+    virtual void set_mongrel_kv_gpu_cache_limits(const MongrelKvGpuCacheLimits & limits) { (void) limits; }
+    // One-shot test fault hook: 1 = fail next upload after partial device mutation (F2 rollback),
+    // 2 = fail next GPU-cache hit (hit-failure eviction & fallback). Zero disables.
+    virtual void inject_mongrel_kv_test_fault(int mode) { (void) mode; }
 
 protected:
     ~MongrelKvInjector() = default;

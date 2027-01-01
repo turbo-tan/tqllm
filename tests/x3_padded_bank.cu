@@ -5,6 +5,7 @@
 #include "device_caps.hpp"
 #include "host_expert_tier.hpp"
 #include "host_staging.hpp"
+#include "packed_experts.hpp"
 #include "quant_kernels.cuh"
 #include "tq3_expert_cache.hpp"
 #include "x3_record.hpp"
@@ -51,11 +52,11 @@ template <class T> struct Device {
     std::vector<T> get(size_t n) { std::vector<T> x(n); check(cudaMemcpy(x.data(), p, n * sizeof(T), cudaMemcpyDeviceToHost)); return x; }
 };
 
-int main() try {
-    tqllm::skip_test_without_mma("x3_padded_bank");
+// kh: the four trellis widths (words / 8) the experts take in turn, narrowest first.
+static void padded_bank(const std::array<uint8_t, 4> & kh) {
     const auto * wf = expert_weight_format(GGML_X3);
     constexpr int layers = 2, experts = 12, cap = 5, hidden = 512, ff = 1024, topk = 3;
-    const size_t up_b = x3_padded_slot_bytes(ff, hidden, 40), dn_b = x3_padded_slot_bytes(hidden, ff, 40);
+    const size_t up_b = x3_padded_slot_bytes(ff, hidden, 8u * kh[3]), dn_b = x3_padded_slot_bytes(hidden, ff, 8u * kh[3]);
     std::mt19937 rng(306);
     std::array<std::shared_ptr<std::vector<uint8_t>>, 2 * layers> lay;
     std::vector<std::vector<char>> slot(size_t(2 * layers * experts));  // [layer][up, down][expert]
@@ -65,7 +66,7 @@ int main() try {
             w = std::make_shared<std::vector<uint8_t>>();
             const int rows = p ? hidden : ff, cols = p ? ff : hidden;
             for (int e = 0; e < experts; ++e) {
-                w->push_back(uint8_t(2 + (p ? e * 3 + e / 4 + l + 1 : e + l) % 4));
+                w->push_back(kh[(p ? e * 3 + e / 4 + l + 1 : e + l) % 4]);
                 auto & d = slot[size_t((2 * l + p) * experts + e)];
                 d.assign(p ? dn_b : up_b, 0);
                 for (size_t i = 0; i + 2 <= d.size(); i += 2) {
@@ -85,6 +86,13 @@ int main() try {
         const auto & u = bytes_of(l, 0, e), & d = bytes_of(l, 1, e);
         return {{{0, {nullptr, 0}}, {GGML_X3, {u.data(), u.size()}}, {GGML_X3, {d.data(), d.size()}}}};
     };
+    for (int e = 0; e < experts; ++e) {  // a packed host copy (an engine that keeps every expert in RAM) holds the slots as they are
+        const auto & u = bytes_of(0, 0, e), & d = bytes_of(0, 1, e);
+        const std::array<ExpertPayload, 3> pay{{{GGML_X3, {u.data(), u.size()}}, {GGML_X3, {u.data(), u.size()}}, {GGML_X3, {d.data(), d.size()}}}};
+        const auto parts = repack_expert(pay, hidden, ff, false);
+        require(parts[0] == u && parts[2] == u && parts[4] == d && parts[1].empty() && parts[3].empty() && parts[5].empty(), "packed copy differs from the slot");
+        require(expert_device_formats(pay, hidden, ff)[2] == wf, "packed copy: format of the device slot");
+    }
     auto name_layouts = [&](MixedExpertCache & c) {
         for (int l = 0; l < layers; ++l) for (int p = 0; p < 2; ++p) c.set_expert_layouts(l, 1 + p, lay[size_t(2 * l + p)]);
     };
@@ -660,7 +668,7 @@ int main() try {
             // Mixed variable-width up (named layout) + uniform down (unnamed layout) compact validate_prepacked()
             // regression: plane 2 validation must look at compact offset held_bytes(1, e), not widest up_b.
             {
-                const auto & uniform_dn = bytes_of(0, 1, 7);  // words=40 -> valid dn_b padded slot
+                const auto & uniform_dn = bytes_of(0, 1, 7);  // the widest -> valid dn_b padded slot
                 std::vector<SizedSlots::Size> v_mix(static_cast<size_t>(experts));
                 std::vector<PinnedArray<char>> pinned(static_cast<size_t>(experts));
                 for (int e = 0; e < experts; ++e) {
@@ -873,6 +881,12 @@ int main() try {
     }
     check(cudaStreamDestroy(ms));
     check(cudaStreamDestroy(st));
+}
+
+int main() try {
+    tqllm::skip_test_without_mma("x3_padded_bank");
+    padded_bank({2, 3, 4, 5});
+    padded_bank({2, 5, 12, 16});  // up to K 8.0, which skips the widths between 6.0 and 8.0
     std::puts("X3 padded expert bank (mixed widths: evictions, copy-back, rebuild, transient scratch, grouped prompt) PASS");
     return 0;
 } catch (const std::exception & e) {

@@ -22,12 +22,6 @@ namespace tqllm {
 namespace muse_detail {
 namespace {
 
-uint16_t f32_to_bf16_host(float f) {
-    uint32_t u = 0;
-    std::memcpy(&u, &f, sizeof(u));
-    return uint16_t((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
-}
-
 mk::PrepOut prep_mode_for(const Mat & m) {
     const Basis b = m.fmt->basis();
     if (b == Basis::Plain) {
@@ -405,26 +399,6 @@ const void * MuseEngine::put_raw(const void * h, size_t bytes) {
     return ptr;
 }
 
-void * MuseEngine::alloc_host_embed(size_t bytes) {
-    if (h_embd_) {
-        cudaFreeHost(h_embd_);
-        h_embd_ = nullptr;
-    }
-    if (bytes) {
-        ck(cudaHostAlloc(&h_embd_, bytes, cudaHostAllocMapped | cudaHostAllocPortable));
-    }
-    embd_host_bytes_ = bytes;
-    embd_vram_bytes_ = 0;
-    return h_embd_;
-}
-
-const void * MuseEngine::host_embed_dev_ptr() const {
-    if (!h_embd_) return nullptr;
-    void * d = nullptr;
-    ck(cudaHostGetDevicePointer(&d, h_embd_, 0));
-    return d;
-}
-
 Upload MuseEngine::uploader() {
     return [this](const void * h, size_t bytes) -> const void * {
         return put_raw(h, bytes);
@@ -474,91 +448,6 @@ Mat MuseEngine::load_matrix(const GgufFile & f, const std::string & name, int ro
     const auto & t = f.tensors.at(name);
     const std::vector<char> raw = f.read(t);
     return load_matrix_raw(t.type, raw, rows, cols, name);
-}
-
-void MuseEngine::load_token_embed(const GgufFile & f, bool tp_mode) {
-    const auto & t = f.tensors.at("token_embd.weight");
-    const int rows = int(hp.vocab_size);
-    const int cols = int(hp.n_embd);
-    const std::vector<char> raw = f.read(t);
-    const int n_ranks = tp_mode ? 2 : 1;
-
-    auto bind_host = [&](uint32_t mat_type) {
-        for (int r = 0; r < n_ranks; ++r) {
-            ScopedRank sr(*this, r);
-            const Mat m{host_embed_dev_ptr(), mat_type, rows, cols, nullptr, nullptr};
-            if (tp_mode) {
-                cur().tp_embd = m;
-            } else {
-                embd_ = m;
-            }
-        }
-        if (tp_mode) {
-            embd_ = devs_[0].tp_embd;
-        }
-        std::fprintf(stderr, "muse: token embeddings in host RAM (%.2f GB of VRAM freed%s%s)\n",
-                     double(embd_host_bytes_) / 1e9, tp_mode ? " per GPU" : "",
-                     embed_host_opt_ < 0 ? ", auto" : "");
-    };
-    auto bind_vram = [&](const void * src, size_t bytes, uint32_t mat_type) {
-        embd_vram_bytes_ = bytes;
-        embd_host_bytes_ = 0;
-        for (int r = 0; r < n_ranks; ++r) {
-            ScopedRank sr(*this, r);
-            const Mat m{put_raw(src, bytes), mat_type, rows, cols, nullptr, nullptr};
-            if (tp_mode) {
-                cur().tp_embd = m;
-            } else {
-                embd_ = m;
-            }
-        }
-        if (tp_mode) {
-            embd_ = devs_[0].tp_embd;
-        }
-    };
-
-    if (muse_has_native_embed_type(t.type)) {
-        if (embed_on_host_) {
-            void * dst = alloc_host_embed(raw.size());
-            if (!raw.empty()) std::memcpy(dst, raw.data(), raw.size());
-            bind_host(t.type);
-            return;
-        }
-        bind_vram(raw.data(), raw.size(), t.type);
-        return;
-    }
-
-    const int64_t n = int64_t(rows) * int64_t(cols);
-    const size_t elems = size_t(n);
-    const size_t bytes = elems * sizeof(uint16_t);
-    uint64_t blk_e = 0, blk_b = 0;
-    const bool by_row = gguf_block_layout(t.type, blk_e, blk_b) && blk_e > 0 &&
-                        (uint64_t(cols) % blk_e) == 0 &&
-                        raw.size() == size_t(rows) * size_t((uint64_t(cols) / blk_e) * blk_b);
-    auto fill_bf16 = [&](uint16_t * dst) {
-        if (by_row) {
-            const size_t row_b = size_t((uint64_t(cols) / blk_e) * blk_b);
-            std::vector<float> fl(static_cast<size_t>(cols));
-            for (int r = 0; r < rows; ++r) {
-                dequantize_host(t.type, raw.data() + size_t(r) * row_b, fl.data(), cols);
-                uint16_t * out_r = dst + size_t(r) * size_t(cols);
-                for (int c = 0; c < cols; ++c) out_r[c] = f32_to_bf16_host(fl[size_t(c)]);
-            }
-        } else {
-            std::vector<float> fl(elems);
-            dequantize_host(t.type, raw.data(), fl.data(), n);
-            for (size_t i = 0; i < elems; ++i) dst[i] = f32_to_bf16_host(fl[i]);
-        }
-    };
-    if (embed_on_host_) {
-        auto * dst = static_cast<uint16_t *>(alloc_host_embed(bytes));
-        fill_bf16(dst);
-        bind_host(GGML_BF16);
-        return;
-    }
-    std::vector<uint16_t> b(elems);
-    fill_bf16(b.data());
-    bind_vram(b.data(), bytes, GGML_BF16);
 }
 
 void MuseEngine::load(const GgufFile & f) {

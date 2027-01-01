@@ -369,7 +369,7 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
     host_tier_model_total_b = model_total_b;
     host_tier_dropped_b = 0;
 
-    HostTierEnv ht_env = parse_host_tier_env(std::getenv("TQLLM_HOST_TIER"), "nemochonk");
+    HostTierEnv ht_env = read_host_tier_env("nemochonk");
 
     // Reserve CUDA host-mapping page-table VRAM (~4 MiB/GiB of pinned host tier) + CPU-lane buffers upfront
     // so lazy bank growth and fit_host_tier() never push free VRAM below keep_free (or the process above --vram-budget).
@@ -843,6 +843,7 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
         host_tier_vram_overhead_b = ht_plan.vram_overhead;
         planned_exp += ht_plan.vram_overhead;
         host_tier_reserve_b = unified_memory ? std::max(ht_plan.reserve_bytes, kNemoChonkUnifiedSystemFloor) : ht_plan.reserve_bytes;
+        host_tier_reserve_explicit = (ht_env.reserve_bytes > 0);
         host_tier_target_chunks = ht_plan.elastic_chunks;
 
         // On multi-GPU single-host partial-RAM splits, size HostExpertTier chunk metadata with +50%

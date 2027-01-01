@@ -387,6 +387,24 @@ int main() {
         const auto c_lo = prefill_choice(q4, tune_49k, 49500, r_lo.room, mtp_b, 0, 32768, 2048);
         expect(c_hi.chunk == c_lo.chunk && c_hi.block == c_lo.block,
                "--exact on: 49.5K prompt chooses identical chunk and selection block across transient free_bytes values");
+        {   // MongrelKV GPU cache bytes counted as reclaimable in room_for() keep a 16 GB card's fixed plan_room
+            // invariant (default and --exact on), whereas omitting them drops from_budget=false and shrinks chunk.
+            const size_t budget_16g = 12288 * MB, banks_16g = 11264 * MB, free_clean = 1152 * MB;
+            const size_t mk_cache_b = 512 * MB;
+            const auto r_clean = plan_room(budget_16g, free_clean, banks_16g, 0, 0, 0, false);
+            const auto r_uncounted = plan_room(budget_16g, free_clean - mk_cache_b, banks_16g, 0, 0, 0, false);
+            const auto r_counted = plan_room(budget_16g, free_clean - mk_cache_b, banks_16g, mk_cache_b, 0, 0, false);
+            const auto r_exact = plan_room(budget_16g, free_clean - mk_cache_b, banks_16g, mk_cache_b, 0, 0, true);
+            expect(r_clean.from_budget && !r_uncounted.from_budget && r_uncounted.room < r_clean.room,
+                   "16 GB plan_room: uncounted 512 MiB GPU cache drops from_budget=false and shrinks room");
+            expect(r_counted.from_budget && r_counted.room == r_clean.room && r_counted.have == r_clean.have &&
+                   r_exact.from_budget && r_exact.room == r_clean.room && r_exact.have == r_clean.have,
+                   "16 GB plan_room: counting mk_gpu_cache_bytes as reclaimable keeps room/have/from_budget invariant");
+            const auto ch_clean = prefill_choice(q4, tune_49k, 49500, r_clean.room, mtp_b, 0, 32768, 2048);
+            const auto ch_counted = prefill_choice(q4, tune_49k, 49500, r_counted.room, mtp_b, 0, 32768, 2048);
+            expect(ch_counted.chunk == ch_clean.chunk && ch_counted.block == ch_clean.block,
+                   "16 GB plan_room: populated GPU cache plans identical chunk and selection block");
+        }
         {   // another program took GPU memory after the start: the plan on the fixed room is refused by the ledger, and the
             // plan on what is free then fits (8 GB card, 27.6K prompt: "5222 MB needed, 4797 MB free after releasing 40 banks")
             const auto tune_8g = [&](int chunk, int block) {

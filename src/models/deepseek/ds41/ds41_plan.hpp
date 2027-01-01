@@ -501,22 +501,13 @@ inline constexpr Ds41HostTierPartPlan ds41_host_tier_part_plan(
 
 // ASCII trim + lowercase helper shared by DS41 environment parsers.
 inline std::string ds41_norm_env_ascii(const char *val) {
-    if (!val) return {};
-    std::string s(val);
-    auto is_sp = [](char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r'; };
-    size_t b = 0, e = s.size();
-    while (b < e && is_sp(s[b])) ++b;
-    while (e > b && is_sp(s[e - 1])) --e;
-    s = s.substr(b, e - b);
-    for (char &c : s)
-        if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
-    return s;
+    return host_tier_norm_env_ascii(val);
 }
 
 using Ds41HostTierEnv = HostTierEnv;
 
-inline Ds41HostTierEnv ds41_parse_host_tier_env(const char *val) {
-    return parse_host_tier_env(val, "deepseek41");
+inline Ds41HostTierEnv ds41_parse_host_tier_env(const char *val, const char *reserve_val = nullptr) {
+    return parse_host_tier_env(val, reserve_val, "deepseek41");
 }
 
 // Parse TQLLM_DS41_SUFFIX_DRAFT ("auto"/empty -> default, "off"/"0"/"false"/"no" -> 0, or integer 1..kDs41VerifyMax-1).

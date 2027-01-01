@@ -102,11 +102,26 @@ struct ProjectionParts {
     const WeightFormat * fmt = nullptr;
 };
 
+// Bytes of an X3 expert's bank slot (0: another format). Its slot goes into the bank as stored; load() would build a dense
+// matrix with a descriptor, and refuses a padded slot.
+inline size_t x3_bank_slot(const ExpertPayload & ep, int rows, int cols) {
+    size_t slot = 0;
+    return ep.type == GGML_X3 && expert_weight_format(ep.type)->expert_slot_layout(ep.type, rows, cols, ep.bytes.size, slot) ? slot : 0;
+}
+
 // Load one expert projection into host buffers and match the format's data/aux pointers.
 inline ProjectionParts load_projection_parts(const ExpertPayload & ep, int rows, int cols) {
     const WeightFormat * fmt = expert_weight_format(ep.type);
     need(fmt != nullptr, "missing expert format");
     need(ep.bytes.data != nullptr || ep.bytes.size == 0, "null expert payload");
+    if (const size_t slot = x3_bank_slot(ep, rows, cols)) {
+        ProjectionParts out;
+        out.fmt = fmt;
+        out.data.resize(slot);
+        Mat m;
+        need(fmt->load_into(ep.bytes.data, ep.bytes.size, rows, cols, out.data.data(), slot, nullptr, 0, m), "x3: expert does not fit its slot");
+        return out;
+    }
     std::vector<std::vector<char>> pieces;
     std::vector<const void *> where;
     pieces.reserve(4);
@@ -164,6 +179,7 @@ inline std::array<const WeightFormat *, 3> expert_device_formats(const std::arra
     std::array<const WeightFormat *, 3> f{};
     for (int p = 0; p < 3; ++p) {
         const int cols = p == 2 ? ff : hidden, rows = p == 2 ? hidden : ff;
+        if (packed_detail::x3_bank_slot(payload[size_t(p)], rows, cols)) { f[size_t(p)] = expert_weight_format(GGML_X3); continue; }
         std::vector<std::vector<char>> keep_bytes;
         Upload keep = [&](const void * data, size_t bytes) {
             keep_bytes.emplace_back(static_cast<const char *>(data), static_cast<const char *>(data) + bytes);

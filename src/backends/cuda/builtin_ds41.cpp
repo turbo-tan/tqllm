@@ -102,7 +102,7 @@ std::unique_ptr<LockstepEngine> split_ds41_rank(const GgufFile & ds, uint32_t c,
         const uint64_t my_usable_tier_bytes = my_coherent ? 0u : ds41_effective_host_tier_bytes(
             my_host_avail, uint64_t(host_ram_bytes()), approx_rank_exp, target_vram.routed_expert_bytes,
             local_r, world_r, min_tier_bytes,
-            ds41_parse_host_tier_env(std::getenv("TQLLM_HOST_TIER")), is_wsl(),
+            read_host_tier_env("deepseek41"), is_wsl(),
             HostTierCpuExec::default_threads() > 0, my_engram_b, ds41_os_direct_io_supported(),
             my_model_exceeds_ram);
         struct SplitInit {

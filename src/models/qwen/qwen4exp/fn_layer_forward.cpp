@@ -206,7 +206,7 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
     // (with --dense-min at or below 64 rows such a block runs the dense GEMMs, which stay on the calling stream)
     const bool side = n <= 64 && !tqllm::flashnext::dense_pool_for(1, cp.run.tune.dense_min, n) &&
                       tqllm::has_graph_side_branches() &&
-                      tqllm::flashnext::side_branches(full_slots != nullptr, segs != nullptr, sink != nullptr, ep_on);
+                      tqllm::flashnext::side_branches(full_slots != nullptr, segs != nullptr, sink != nullptr, ep_on, cp.run.one_stream);
     SideBranch * const branch = side ? &SideBranch::get() : nullptr;  // made before a capture starts
     bool capturing = false;
     // several sequences (segs) only when the maps are built on the device: their split path waits on the routed ids per layer

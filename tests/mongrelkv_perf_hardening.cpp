@@ -1260,6 +1260,9 @@ void test_mongrelkv_perf_hardening() {
         const auto k1 = MongrelKvGpuCacheKey::from_verified(p, 8192u, 0xABCDu, 1u);
         const auto k1_same = MongrelKvGpuCacheKey::from_verified(p, 8192u, 0xABCDu, 1u);
         CHECK(k1 == k1_same, "identical GPU cache keys must match");
+        CHECK(k1.cacheable(), "non-zero cache_generation must be GPU-cacheable");
+        CHECK(!MongrelKvGpuCacheKey::from_verified(p, 8192u, 0xABCDu, 0u).cacheable(),
+              "cache_generation == 0 must bypass GPU cache");
 
         MongrelKvVerifiedPage p_other_tenant = p;
         p_other_tenant.isolation_salt = "mongrelkv:bbbb";

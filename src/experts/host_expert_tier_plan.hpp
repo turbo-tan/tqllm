@@ -15,16 +15,19 @@
 
 namespace tqllm {
 
-// Parsed TQLLM_HOST_TIER environment variable shared across MoE engines (DeepSeek-V4.1, NemoChonk).
+// Parsed TQLLM_HOST_TIER and TQLLM_HOST_TIER_RESERVE environment variables shared across MoE engines
+// (DeepSeek-V4.1, NemoChonk).
 struct HostTierEnv {
     enum Mode { Auto, Off, CapGiB };
     Mode mode = Auto;
-    size_t cap_bytes = 0;  // total host-wide cap when mode == CapGiB
+    size_t cap_bytes = 0;      // total host-wide cap when mode == CapGiB
+    size_t reserve_bytes = 0;  // explicit host RAM reserve override (0 = auto)
 };
 
-inline HostTierEnv parse_host_tier_env(const char * val, const char * err_prefix = "tqllm") {
-    HostTierEnv out{};
-    if (!val) return out;
+inline constexpr double kHostTierMaxEnvGiB = 4096.0;
+
+inline std::string host_tier_norm_env_ascii(const char * val) {
+    if (!val) return {};
     std::string s(val);
     size_t b = 0, e = s.size();
     while (b < e && (s[b] == ' ' || s[b] == '\t' || s[b] == '\r' || s[b] == '\n')) ++b;
@@ -32,6 +35,27 @@ inline HostTierEnv parse_host_tier_env(const char * val, const char * err_prefix
     s = s.substr(b, e - b);
     for (char & c : s)
         if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
+    return s;
+}
+
+inline size_t parse_host_tier_reserve_env(const char * val, const char * err_prefix = "tqllm") {
+    const std::string s = host_tier_norm_env_ascii(val);
+    if (s.empty() || s == "auto") return 0;
+    char * end = nullptr;
+    const double gib = std::strtod(s.c_str(), &end);
+    if (end != s.c_str() && *end == '\0' && std::isfinite(gib) && gib >= 1.0) {
+        const double clamped = std::min(gib, kHostTierMaxEnvGiB);
+        return static_cast<size_t>(std::ldexp(clamped, 30));
+    }
+    throw std::invalid_argument(std::string(err_prefix) + ": invalid TQLLM_HOST_TIER_RESERVE='" + std::string(val) +
+                                "' (expected auto or GiB >= 1.0)");
+}
+
+inline HostTierEnv parse_host_tier_env(const char * val, const char * reserve_val = nullptr,
+                                       const char * err_prefix = "tqllm") {
+    HostTierEnv out{};
+    out.reserve_bytes = parse_host_tier_reserve_env(reserve_val, err_prefix);
+    const std::string s = host_tier_norm_env_ascii(val);
     if (s.empty() || s == "auto") return out;
     if (s == "off" || s == "0" || s == "false" || s == "no") {
         out.mode = HostTierEnv::Off;
@@ -45,12 +69,16 @@ inline HostTierEnv parse_host_tier_env(const char * val, const char * err_prefix
             return out;
         }
         out.mode = HostTierEnv::CapGiB;
-        const double clamped = std::min(gib, 4096.0);
+        const double clamped = std::min(gib, kHostTierMaxEnvGiB);
         out.cap_bytes = static_cast<size_t>(std::ldexp(clamped, 30));
         return out;
     }
     throw std::invalid_argument(std::string(err_prefix) + ": invalid TQLLM_HOST_TIER='" + std::string(val) +
                                 "' (expected auto, off, 0, or positive GiB)");
+}
+
+inline HostTierEnv read_host_tier_env(const char * err_prefix = "tqllm") {
+    return parse_host_tier_env(std::getenv("TQLLM_HOST_TIER"), std::getenv("TQLLM_HOST_TIER_RESERVE"), err_prefix);
 }
 
 struct HostTierPlan {
@@ -126,10 +154,10 @@ inline int host_tier_attach_chunks(int attached_now, int max_chunks, int min_via
 
 // Shared elastic pinned host expert-tier sizing policy (DeepSeek-V4.1, NemoChonk):
 // - Disabled when TQLLM_HOST_TIER=off or in auto mode under WSL2.
-// - Reserves clamp(host_total / 20, min_reserve, max_reserve) on in-RAM models, or clamp(9% of host_total,
-//   min_reserve, max_reserve * 3) on oversized models (> host_total) with direct I/O when
-//   oversized_memguard_reserve is true so post-load + lazy runtime allocations keep >= 14 GiB MemAvailable
-//   safely above OS / memguard floors.
+// - Reserves env.reserve_bytes when explicitly set (TQLLM_HOST_TIER_RESERVE), else clamp(host_total / 20,
+//   min_reserve, max_reserve) on in-RAM models, or clamp(9% of host_total, min_reserve, max_reserve * 3)
+//   on oversized models (> host_total) with direct I/O when oversized_memguard_reserve is true so post-load +
+//   lazy runtime allocations keep >= 14 GiB MemAvailable safely above OS / memguard floors.
 // - Caps host-wide pinned RAM in auto mode at <= 60 % (or <= oversized_dio_cap_pct % with direct I/O / 75 %
 //   without when model tensors or routed experts exceed host_total).
 // - Splits usable RAM proportionally to each rank's expert bytes/weight on single-node multi-GPU.
@@ -149,7 +177,9 @@ inline HostTierPlan plan_host_tier(size_t host_avail, size_t host_total,
     plan.chunk_bytes = chunk_bytes;
     if (!chunk_bytes || env.mode == HostTierEnv::Off || (env.mode == HostTierEnv::Auto && wsl)) return plan;
     const bool oversized = host_total > 0 && (model_exceeds_ram || model_experts_bytes > host_total);
-    if (oversized && direct_io_supported && oversized_memguard_reserve) {
+    if (env.reserve_bytes > 0) {
+        plan.reserve_bytes = env.reserve_bytes;
+    } else if (oversized && direct_io_supported && oversized_memguard_reserve) {
         const size_t pct9 = (host_total / 100u) * 9u + ((host_total % 100u) * 9u) / 100u;
         const size_t hi_res = max_reserve <= std::numeric_limits<size_t>::max() / 3u
                                   ? max_reserve * 3u

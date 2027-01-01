@@ -119,7 +119,8 @@ struct MongrelKvImmutablePathEntry {
     uint64_t generation = 0;
 };
 
-// Tenant-isolated, policy-bound GPU hydrated source cache key shared across engines.
+// Tenant-isolated, generation-bound GPU hydrated source cache key shared across engines.
+// Pages with cache_generation == 0 (no owning host-cache generation) bypass GPU cache lookup & insert.
 struct MongrelKvGpuCacheKey {
     std::string isolation_salt;
     std::string pinned_sha256;
@@ -130,6 +131,8 @@ struct MongrelKvGpuCacheKey {
     uint32_t context_length = 0;
     uint64_t model_geometry_hash = 0;
     uint64_t cache_generation = 0;
+
+    bool cacheable() const noexcept { return cache_generation != 0u; }
 
     bool operator==(const MongrelKvGpuCacheKey & o) const noexcept {
         return pinned_crc32 == o.pinned_crc32 &&

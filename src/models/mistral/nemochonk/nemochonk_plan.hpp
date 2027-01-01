@@ -650,10 +650,23 @@ inline constexpr bool nemochonk_should_use_thp(uint64_t chunk_bytes, uint64_t re
                                      sync_defrag, free_thp_bytes, thp_bytes);
 }
 
+// Split-time estimate of usable HostTier bytes for NemoChonk multi-GPU spill classification,
+// honoring TQLLM_HOST_TIER and TQLLM_HOST_TIER_RESERVE before layer bounds are chosen.
+inline size_t nemochonk_est_host_tier_bytes(size_t host_avail, double cap_frac, HostTierEnv env = {}) noexcept {
+    if (env.mode == HostTierEnv::Off || !host_avail) return 0u;
+    const size_t after_res = env.reserve_bytes > 0
+                                 ? (host_avail > env.reserve_bytes ? (host_avail - env.reserve_bytes) : 0u)
+                                 : host_avail;
+    if (env.mode == HostTierEnv::CapGiB) return std::min(after_res, env.cap_bytes);
+    return std::min(after_res, size_t(double(host_avail) * cap_frac));
+}
+
 // Available-RAM reserve floor used when attaching elastic HostTier chunks:
-// - Multi-rank hosts (`local_ranks > 1`) enforce at least 2.5 GiB per local rank so post-startup prompt
-//   buffers (`avail_host = host_avail / local_ranks`) keep super-window headroom on 3-4 GPU 64 GiB hosts
-//   without raising the floor on 2-GPU 128 GiB hosts where `reserve_bytes` already exceeds 5 GiB.
+// - Multi-rank hosts (`local_ranks > 1`) enforce at least 2.5 GiB per local rank in auto reserve mode so
+//   post-startup prompt buffers (`avail_host = host_avail / local_ranks`) keep super-window headroom on
+//   3-4 GPU 64 GiB hosts without raising the floor on 2-GPU 128 GiB hosts where `reserve_bytes` already
+//   exceeds 5 GiB. When `explicit_reserve` is true (`TQLLM_HOST_TIER_RESERVE`), the requested `reserve_bytes`
+//   is used directly without the 2.5 GiB/rank floor while downstream-rank headroom and hysteresis stay intact.
 // - Post-startup (drain_idle): 1-chunk hysteresis above the floor to prevent oscillation.
 // - First fit on upstream multi-GPU ranks (`rem_downstream > 0`): leaves each downstream local rank its
 //   minimum viable chunk floor plus 1 chunk of headroom.
@@ -661,12 +674,13 @@ inline constexpr bool nemochonk_should_use_thp(uint64_t chunk_bytes, uint64_t re
 //   (attach loop itself still checks `avail >= floor + chunk_bytes`).
 inline constexpr size_t nemochonk_host_tier_attach_reserve(
     size_t reserve_bytes, size_t chunk_bytes, bool fitted_once,
-    size_t rem_downstream, int min_viable_chunks, size_t local_ranks = 1u) noexcept {
+    size_t rem_downstream, int min_viable_chunks, size_t local_ranks = 1u,
+    bool explicit_reserve = false) noexcept {
     if (chunk_bytes == 0u) return reserve_bytes;
     constexpr size_t kMax = std::numeric_limits<size_t>::max();
     constexpr size_t kPromptHeadroomPerRank = size_t(2560) << 20;  // 2.5 GiB per local rank
     size_t floor_bytes = reserve_bytes;
-    if (local_ranks > 1u) {
+    if (!explicit_reserve && local_ranks > 1u) {
         const size_t rank_floor = (local_ranks > kMax / kPromptHeadroomPerRank)
                                       ? kMax
                                       : (local_ranks * kPromptHeadroomPerRank);

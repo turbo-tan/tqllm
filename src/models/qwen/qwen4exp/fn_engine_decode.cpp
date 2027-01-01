@@ -780,6 +780,10 @@ int FlashNextEngine::lend_device_memory(size_t bytes) {
     ck(cudaDeviceSynchronize());
     trim_default_mempool();
     size_t fr = tqllm::device_free_bytes();
+    if (fr < bytes && mk_gpu_cache_bytes() > 0u) {
+        (void) reclaim_mk_gpu_cache(bytes - fr);
+        fr = tqllm::device_free_bytes();
+    }
     if (fr < bytes && f_.cp->gpu_embd_bytes() > 0) {
         (void) release_gpu_embd_if_loaded("image encode room");
         fr = tqllm::device_free_bytes();
