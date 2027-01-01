@@ -162,6 +162,7 @@ std::string hf_folder_arch(const std::string & path);
 bool hf_folder_exl3(const std::string & path);
 // Where a Qwen4-MoE folder keeps its text tensors ("model.language_model." and the like).
 std::string hf_qwen4_exp_prefix(const HfFolder & h);
+uint64_t hf_qwen4_exp_vocab(const HfFolder & h, const std::string & prefix);  // vocab_size, else the token table's rows
 // True when `path` is a checkpoint folder of an architecture hf_arch.cpp maps.
 inline bool hf_folder(const std::string & path) { return !hf_folder_arch(path).empty(); }
 

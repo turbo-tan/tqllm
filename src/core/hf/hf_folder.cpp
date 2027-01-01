@@ -950,7 +950,7 @@ GgufTensor HfFolder::matrix(const std::string & m, const HfBlockOrder & rows, co
             const uint64_t es = base.type == GGML_F32 ? 4 : base.type == GGML_BF16 || base.type == GGML_F16 ? 2 : 0, n = base.ne[0];
             if (!es || !has(m + ".weight")) throw std::runtime_error("hf: column order on a packed matrix is not supported: " + m);
             GgufTensor t = matrix(m, rows, {});
-            if (!t.make) t = values(m + ".weight", base.type, {n, base.ne[1]});
+            if (!t.make) t = values(m + ".weight", base.type, {base.ne[1], n});  // rows first, as stored
             t.make = hf_reorder_columns(std::move(t.make), cols, n, es);
             return t;
         }

@@ -189,6 +189,7 @@ void exl3_parts(const fs::path & dir) {
         return hf_folder_exl3((dir / "named").string());
     };
     check(hf_qwen4_exp_prefix(h) == "model.language_model.", "the name prefix of a folder whose token table is EXL3");
+    check(hf_qwen4_exp_vocab(h, "model.language_model.") == 3, "without vocab_size the vocabulary is the rows of the EXL3 token table");
     check(named("exl3") && !named("mlx"), "only the exl3 quantisation names an exl3 folder");
 
     for (uint32_t w : widths) {
@@ -222,6 +223,12 @@ void exl3_parts(const fs::path & dir) {
     for (size_t r = 0; exact && r < 6; ++r) for (size_t c = 0; c < 8; ++c)
         exact &= bf(mb, r * 8 + c) == pv[(ro.order[r / 2] * 2 + r % 2) * 8 + (c < 4 ? c : 4 + co.order[(c - 4) / 2] * 2 + c % 2)];
     check(exact, "a plain matrix with rows and columns in a new order");
+    const GgufTensor only = h.matrix("p", {}, co);  // not square: the GDN output projection of a folder that keeps it BF16
+    const auto cb = only.make();
+    exact = only.ne == std::vector<uint64_t>({8, 6}) && cb.size() == 96;
+    for (size_t r = 0; exact && r < 6; ++r) for (size_t c = 0; c < 8; ++c)
+        exact &= bf(cb, r * 8 + c) == pv[r * 8 + (c < 4 ? c : 4 + co.order[(c - 4) / 2] * 2 + c % 2)];
+    check(exact, "a plain matrix with only its columns in a new order keeps its shape");
 
     const GgufTensor e = h.rotated_table("e");
     std::vector<float> er(2 * 512); e.gather({2, 1}, er.data());
@@ -243,7 +250,10 @@ void exl3_parts(const fs::path & dir) {
 
     // Independent bit-by-bit reference across K in 1..8 (including 2D and 1D signs, Ora-style K=4 multi-group,
     // padded last-group trimming with guard sentinels, and refusal of invalid layouts).
-    auto refused = [](auto && fn) { try { fn(); } catch (const std::exception &) { return true; } return false; };
+    auto refused = [](auto && fn, const std::string & why) {  // with a message that holds `why`
+        try { fn(); } catch (const std::exception & e) { return std::string(e.what()).find(why) != std::string::npos; }
+        return false;
+    };
     auto ref_rot_group = [&](const uint16_t * row, const uint16_t * sg, int k, std::vector<double> & out) {
         const int nbits = 256 * k;
         std::vector<uint8_t> bytes(size_t(nbits / 8));
@@ -344,13 +354,13 @@ void exl3_parts(const fs::path & dir) {
                 }
             }
             check(ok, "rotated K=4 trims padded last group without writing past cols");
-            check(refused([&] { float tmp[600]; rk.gather({rrows}, tmp); }), "rotated table refuses row out of range");
+            check(refused([&] { float tmp[600]; rk.gather({rrows}, tmp); }, "row out of range"), "rotated table refuses row out of range");
         }
-        check(refused([&] { (void) rh.rotated_table("bad_w"); }), "rotated table refuses non-K trellis width");
-        check(refused([&] { (void) rh.rotated_table("bad_k9"); }), "rotated table refuses K=9");
-        check(refused([&] { (void) rh.rotated_table("bad_sg"); }), "rotated table refuses bad signs shape");
-        check(refused([&] { (void) rh.rotated_table("rk4", 512); }), "rotated table refuses cols shorter than groups-1");
-        check(refused([&] { (void) rh.rotated_table("rk4", 769); }), "rotated table refuses cols wider than groups");
+        check(refused([&] { (void) rh.rotated_table("bad_w"); }, "not a K 1..8"), "rotated table refuses non-K trellis width");
+        check(refused([&] { (void) rh.rotated_table("bad_k9"); }, "not a K 1..8"), "rotated table refuses K=9");
+        check(refused([&] { (void) rh.rotated_table("bad_sg"); }, "signs shape"), "rotated table refuses bad signs shape");
+        check(refused([&] { (void) rh.rotated_table("rk4", 512); }, "requested cols"), "rotated table refuses cols shorter than groups-1");
+        check(refused([&] { (void) rh.rotated_table("rk4", 769); }, "requested cols"), "rotated table refuses cols wider than groups");
         fs::create_directories(dir / "cut_only");
         std::map<std::string, T> cut_ts;
         cut_ts["rk4.signs"] = rt["rk4.signs"];
@@ -358,7 +368,7 @@ void exl3_parts(const fs::path & dir) {
         write_safetensors(dir / "cut_only" / "model.safetensors", cut_ts);
         fs::resize_file(dir / "cut_only" / "model.safetensors", fs::file_size(dir / "cut_only" / "model.safetensors") - 32);
         std::ofstream(dir / "cut_only" / "config.json") << "{\"architectures\":[\"none\"]}";
-        check(refused([&] { const HfFolder rcut_only((dir / "cut_only").string()); (void) rcut_only.rotated_table("rk4"); }), "rotated table refuses truncated file");
+        check(refused([&] { const HfFolder rcut_only((dir / "cut_only").string()); (void) rcut_only.rotated_table("rk4"); }, "out of shard bounds"), "truncated file is refused by the index reader");
     }
 
     const GgufTensor t = h.ng8_table("ngram.safetensors", "n.");
@@ -376,17 +386,27 @@ void exl3_parts(const fs::path & dir) {
         }
     }
     check(exact, "the 8-bit table read by row, across shards and heads");
-    check(refused([&] { t.gather({6}, got.data()); }), "a row beyond the 8-bit table is refused");
-    auto broken = [&](const std::string & name, T value) {
-        auto bad = ng; bad["n." + name] = std::move(value);
+    check(refused([&] { t.gather({6}, got.data()); }, "ngram.safetensors row"), "a row beyond the 8-bit table is refused");
+    auto broken = [&](const std::map<std::string, T> & parts, const std::string & why) {
+        auto bad = ng; for (const auto & [name, value] : parts) bad["n." + name] = value;
         write_safetensors(dir / "bad.safetensors", bad);
-        return refused([&] { (void) h.ng8_table("bad.safetensors", "n."); });
+        return refused([&] { (void) h.ng8_table("bad.safetensors", "n."); }, "bad.safetensors" + why);
     };
-    check(broken("head_offsets", {"I64", {2}, bytes_of(std::vector<int64_t>{1, 4})}), "head offsets that do not start at 0 are refused");
-    check(broken("head_bias", {"F16", {0, 128}, {}}), "a table without heads is refused");
+    auto heads = [&](const std::vector<int64_t> & o) {
+        return std::map<std::string, T>{{"head_offsets", {"I64", {o.size()}, bytes_of(o)}},
+                                        {"head_bias", {"F16", {o.size(), 128}, bytes_of(std::vector<uint16_t>(o.size() * 128))}}};
+    };
+    check(!broken(heads({0, 4, 5}), ""), "three heads inside the table are read");
+    for (const auto & o : std::vector<std::vector<int64_t>>{{1, 4}, {0, 4, 2}, {0, 0, 4}, {0, 100}, {0, 6}, {0, -1}})
+        check(broken(heads(o), " head_offsets"), "head offsets that are not inside the table in rising order are refused");
+    check(broken(heads({}), " head_bias"), "a table without heads is refused");
+    check(broken({{"head_bias", {"F16", {2, 128}, std::vector<char>(2 * 128 * 2 - 2)}}}, " head_bias"), "a bias shorter than its shape is refused");
+    const std::vector<char> three(3 * 130);  // the data of three rows
+    check(broken({{"shard_0.trellis", {"I16", {4, 65}, three}}, {"shard_1.trellis", {"I16", {4, 65}, three}}}, " is not"), "shards that name more rows than they hold are refused");
+    check(broken({{"shard_0.trellis", {"I16", {0, 65}, {}}}, {"shard_1.trellis", {"I16", {0, 65}, {}}}}, " is not"), "shards without rows are refused");
     fs::copy_file(dir / "ngram.safetensors", dir / "cut.safetensors", fs::copy_options::overwrite_existing);
     fs::resize_file(dir / "cut.safetensors", fs::file_size(dir / "cut.safetensors") - 64);
-    check(refused([&] { (void) h.ng8_table("cut.safetensors", "n."); }), "a file that ends before its data is refused");
+    check(refused([&] { (void) h.ng8_table("cut.safetensors", "n."); }, "cut.safetensors"), "a file that ends before its data is refused by name");
 }
 }  // namespace
 
