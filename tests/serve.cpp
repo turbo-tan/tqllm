@@ -1405,6 +1405,9 @@ int main(int argc, char ** argv) {
                   "ThinkingBudgetGuard: thinking_budget=2 waits past PendingHeader and cuts at OpenBody token 3");
         }
 
+        check(tqllm::muse_keeps_chats(false, false) && !tqllm::muse_keeps_chats(true, false) && !tqllm::muse_keeps_chats(false, true),
+              "muse: chats are kept without --prompt-cache on one card, with any number of slots; not with more cards or --exact strict");
+
         // #383: a follow-up turn whose template dropped the reasoning. Window 2048 in a ring of 3136; drafter 2048 in 2240.
         {
             std::vector<uint32_t> kept(9000);

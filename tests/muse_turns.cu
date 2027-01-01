@@ -100,6 +100,31 @@ int run_muse15_turn_reuse_case(const std::filesystem::path & dir, int gpu_count)
         test("layers", drafter, true, false);
         test("tp", drafter, false, true);
     }
+    // Two chats in turn, each in its slot: a long answer in one leaves the kept prompt of the other as it is
+    {
+        auto make = [&](int slots) {
+            auto e = make_muse_engine_gguf(target, "", kContext, drafter, "bf16", false, {}, {}, false, slots);
+            e->set_prompt_cache(true);
+            return e;
+        };
+        std::vector<uint32_t> other(first.rbegin(), first.rend()), other_next = other;
+        other_next.insert(other_next.end(), {3u, 5u, 7u});
+        auto alone = [&](const std::vector<uint32_t> & p, const std::vector<uint32_t> & next) {
+            auto e = make(1);
+            run(*e, p, kLong);
+            return run(*e, next, 64);
+        };
+        const auto want = alone(first, second), want_other = alone(other, other_next);
+        auto e = make(2);
+        run(*e, first, kLong);
+        e->select_slot(1);
+        run(*e, other, kLong);
+        check(e->prefix_reuse(0, second) == first.size() && e->prefix_reuse(1, other_next) == other.size(), "two chats", "both prompts are kept");
+        e->select_slot(0);
+        check(run(*e, second, 64) == want, "two chats", "the first chat goes on as it does alone");
+        e->select_slot(1);
+        check(run(*e, other_next, 64) == want_other, "two chats", "the second chat goes on as it does alone");
+    }
     // Three slots on a card with room for one slot's K/V: a finished slot's kept K/V makes room for the next request, a running
     // slot's does not (16 GB, three users: "out of memory growing VMM KV cache to 128 tokens" with nothing running)
     if (muse_detail::MuseVmmBuffer::vmm_supported(0)) {

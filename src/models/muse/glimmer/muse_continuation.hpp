@@ -39,6 +39,9 @@ inline uint32_t muse_continuation_prefix_reuse(const std::vector<uint32_t> & hel
     return static_cast<uint32_t>(i);
 }
 
+// Without --prompt-cache: every slot keeps its chat on one card. A resumed prompt can round differently, so not with strict.
+inline bool muse_keeps_chats(bool many_cards, bool exact_strict) { return !many_cards && !exact_strict; }
+
 // A K/V ring holds the last `ring` of `written` positions. It can continue after position `keep` when the `window`
 // positions before `keep` are still in it. ring <= 0: no ring, every position is kept. `floor`: the lowest position still in
 // the ring from before the kept tokens were last shortened; their length alone does not show what was overwritten.
