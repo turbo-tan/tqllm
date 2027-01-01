@@ -4,7 +4,9 @@ json,trie,unicode}.{h,cpp}.
 Local changes: unicode.{h,cpp} are named gbnf_unicode.{h,cpp} (third_party/jinja has a unicode.h); json.cpp keeps nlohmann's own
 assertion; a grammar that does not parse reports its error to the caller instead of stderr;
 the left-recursion check visits a rule once; a call that needs too much work throws (gbnf_work_left); a token rule takes a special
-token, which has no text here; an integer bound outside int64 is clamped. shim/ replaces llama.h, llama-impl.h,
+token, which has no text here; integer bounds outside int64
+are handled, a bound on one side alone admits no shorter number ("minimum": 100 took 10 to 19), and both kinds of bound count together;
+optional properties are converted without recursion; the elements that repetitions make are limited over the whole grammar. shim/ replaces llama.h, llama-impl.h,
 llama-vocab.h, llama-sampler.h and common.h.
 nlohmann_json.hpp is JSON for Modern C++ (https://github.com/nlohmann/json), MIT licence, Copyright (c) 2013-2026 Niels Lohmann,
 as llama.cpp vendors it; only json.cpp and tests/grammar.cpp include it.

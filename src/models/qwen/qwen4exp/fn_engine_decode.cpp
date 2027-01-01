@@ -48,17 +48,9 @@ const tqllm::TokenConstraint * FlashNextEngine::constraint_now() {
 void FlashNextEngine::constrain_greedy(std::vector<int> & v, const float * rows, const int * block, const int * parents) {
     const auto * now = constraint_now();
     if (!now) return;
-    tqllm::ConstraintRows states(*now, block, parents, int(v.size()));
-    for (int i = 0; i < int(v.size()); ++i) {
-        if (i > 0 && v[size_t(parents ? parents[i] : i - 1)] != block[i]) continue;  // off the drawn path: never read
-        const auto * st = states.row(i);
-        uint8_t ok = 0;
-        if (st) st->allowed(&v[size_t(i)], 1, &ok);
-        if (!st || ok) continue;
-        const auto top = tqllm::allowed_top(*st, f_.cp->head_logits_device(rows + size_t(i) * size_t(f_.cp->config.hidden), 1), 0.f);
-        if (top.empty()) throw tqllm::ConstraintError("the grammar allows no token here");
-        v[size_t(i)] = top[0].second;
-    }
+    tqllm::constrain_greedy_rows(v, *now, block, parents, [&](int i) {
+        return f_.cp->head_logits_device(rows + size_t(i) * size_t(f_.cp->config.hidden), 1);
+    });
 }
 
 std::vector<int> FlashNextEngine::pick(const float * rows, int n, const int * block, int64_t pos0, const std::vector<int> * drafts,
@@ -711,7 +703,10 @@ void FlashNextEngine::spec_step(const int * ids, int n, bool * done) {
     const bool spec_loaded = bool(f_.mtp_cache) || bool(f_.drafter);
     if (any_mk_no_spec || !tqllm::flashnext::batched_spec_step(int(act.size()), drafts, images, spec_loaded) || f_.cp->run.self_spec) {
         serial_steps_ += act.size() > 1;
-        for (int i : act) { select_slot(ids[i]); done[i] = !spec_advance(); }
+        for (int i : act) {
+            select_slot(ids[i]);
+            done[i] = tqllm::step_alone(S().con_error_, [&] { return spec_advance(); });  // spec_finish throws con_error_
+        }
         return;
     }
     ++batched_steps_;
@@ -776,7 +771,7 @@ void FlashNextEngine::spec_step(const int * ids, int n, bool * done) {
         std::vector<int> v;
         try {
             v = greedy ? std::vector<int>(all.begin() + long(off), all.begin() + long(off + blocks[a].size()))
-                       : pick(slot_rows, int(blocks[a].size()), blocks[a].data());
+                       : pick(slot_rows, int(blocks[a].size()), blocks[a].data(), -1, &drs[a]);
             if (greedy) constrain_greedy(v, slot_rows, blocks[a].data(), nullptr);
         } catch (const tqllm::ConstraintError & e) {  // this slot ends here and spec_finish throws; its neighbours go on
             sl.con_error_ = e.what(); v.assign(blocks[a].size(), kEndOfTurn);

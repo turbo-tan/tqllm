@@ -12,6 +12,7 @@
 #include <stdexcept>
 
 #define MAX_REPETITION_THRESHOLD 2000
+#define MAX_GRAMMAR_ELEMENTS (1u << 22) // all rules together: 32 MB
 #define GRAMMAR_RECURSIVE_LIMIT 256
 //
 // helpers
@@ -506,6 +507,13 @@ const char * llama_grammar_parser::parse_sequence(
             throw std::runtime_error("number of rules that are going to be repeated multiplied by the new repetition exceeds sane defaults, please reduce the number of repetitions or rule complexity");
         }
 
+        // the limit above is per repetition, this one over the whole grammar
+        const uint64_t n_rec = no_max ? 1 : max_times - min_times;
+        n_elements += prev_rule.size() * (min_times > 1 ? min_times - 1 : 0) + (prev_rule.size() + 3) * n_rec;
+        if (n_elements > MAX_GRAMMAR_ELEMENTS) {
+            throw std::runtime_error("the repetitions make the grammar too large, please reduce their number");
+        }
+
         if (min_times == 0) {
             rule.resize(last_sym_start);
         } else {
@@ -516,7 +524,7 @@ const char * llama_grammar_parser::parse_sequence(
         }
 
         uint32_t last_rec_rule_id = 0;
-        auto n_opt = no_max ? 1 : max_times - min_times;
+        auto n_opt = n_rec;
 
         llama_grammar_rule rec_rule(prev_rule);
         for (uint64_t i = 0; i < n_opt; i++) {

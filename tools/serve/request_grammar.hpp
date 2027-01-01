@@ -26,7 +26,7 @@ inline std::string read_request_grammar(const tqllm::Json & root, const std::str
     const auto * grammar = given(root, "grammar"), * schema = given(root, "json_schema"), * format = given(root, "response_format");
     if (grammar && grammar->kind != Json::String) return "\"grammar\" must be a string (GBNF)";
     if (grammar && grammar->str.empty()) grammar = nullptr;
-    if (const auto * lazy = given(root, "grammar_lazy"); grammar && lazy && lazy->num != 0) return "\"grammar_lazy\" is not supported";
+    if (const auto * lazy = given(root, "grammar_lazy"); grammar && lazy && !((lazy->kind == Json::Bool || lazy->kind == Json::Number) && lazy->num == 0)) return "\"grammar_lazy\" is not supported";
     std::string text;  // the schema as JSON
     auto source = [&](const Json & v) { return body.substr(v.src_begin, v.src_end - v.src_begin); };
     if (schema) {
@@ -36,19 +36,20 @@ inline std::string read_request_grammar(const tqllm::Json & root, const std::str
     if (format) {
         if (format->kind != Json::Object) return "\"response_format\" must be an object";
         const auto * type = format->get("type");
-        const std::string t = type && type->kind == Json::String ? type->str : "";
+        if (!type || type->kind != Json::String) return "response_format needs a \"type\": \"text\", \"json_object\" or \"json_schema\"";
+        const std::string & t = type->str;
         const Json * s = nullptr;
         if (t == "json_object") s = given(*format, "schema");
         else if (t == "json_schema") {
             const auto * wrap = given(*format, "json_schema");  // chat completions nest it; the Responses API does not
             s = wrap && wrap->kind == Json::Object ? given(*wrap, "schema") : given(*format, "schema");
             if (!s) return "response_format json_schema needs a \"schema\"";
-        } else if (!t.empty() && t != "text") {
+        } else if (t != "text") {
             return "response_format type must be one of \"text\", \"json_object\" or \"json_schema\", but got: " + t;
         }
         if (s && s->kind != Json::Object) return "the response_format schema must be an object";
         if (s) text = source(*s);
-        else if (t == "json_object" && text.empty()) text = "{}";
+        if (t == "json_object" && (s ? s->obj.empty() : text.empty())) text = R"({"type":"object"})";  // {} alone allows any value
     }
     if (grammar && !text.empty()) return "give a grammar or a JSON schema, not both";
     if (!grammar && text.empty()) return {};
@@ -60,7 +61,7 @@ inline std::string read_request_grammar(const tqllm::Json & root, const std::str
     if (grammar && has_tools) return "a custom grammar cannot be used with tools";
     out.or_tool_call = has_tools;
     if (grammar) { out.gbnf = grammar->str; return {}; }
-    try { out.gbnf = tqllm::json_schema_to_gbnf(tqllm::parse_json(text).obj.empty() ? "{\"type\":\"object\"}" : text); }
+    try { out.gbnf = tqllm::json_schema_to_gbnf(text); }
     catch (const std::exception & e) { return std::string("JSON schema: ") + e.what(); }
     return {};
 }

@@ -3,6 +3,7 @@
 #include "tqllm/token_constraint.hpp"
 #include <algorithm>
 #include <numeric>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -56,4 +57,34 @@ private:
     std::vector<std::unique_ptr<TokenConstraint>> own_;
     std::vector<uint8_t> made_;
 };
+
+// Greedy picks v of a verify block held to the constraint; logits(i): row i's. Only the rows the picks reach are asked and
+// read: behind a draft that was not the pick nothing is checked, even where a later pick and draft agree again.
+template <class Logits>
+void constrain_greedy_rows(std::vector<int> & v, const TokenConstraint & after_output, const int * block, const int * parents, Logits && logits) {
+    ConstraintRows states(after_output, block, parents, int(v.size()));
+    std::vector<uint8_t> reached(v.size(), 1);
+    for (int i = 0; i < int(v.size()); ++i) {
+        if (i > 0) {
+            const size_t p = size_t(parents ? parents[i] : i - 1);
+            reached[size_t(i)] = reached[p] && v[p] == block[i];
+        }
+        if (!reached[size_t(i)]) continue;
+        const auto * st = states.row(i);
+        uint8_t ok = 0;
+        if (st) st->allowed(&v[size_t(i)], 1, &ok);
+        if (!st || ok) continue;
+        const auto top = allowed_top(*st, logits(i), 0.f);
+        if (top.empty()) throw ConstraintError("the grammar allows no token here");
+        v[size_t(i)] = top[0].second;
+    }
+}
+
+// One slot's step in a loop over several (step: false at the end of its reply); true when the slot is done. A constraint
+// that fails ends this slot, with the reason in `error`, and no other.
+template <class Step>
+bool step_alone(std::string & error, Step && step) {
+    try { return !step(); }
+    catch (const ConstraintError & e) { error = e.what(); return true; }
+}
 }  // namespace tqllm

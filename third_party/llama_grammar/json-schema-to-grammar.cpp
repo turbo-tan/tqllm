@@ -42,7 +42,7 @@ static std::string build_repetition(const std::string & item_rule, int min_items
     return result;
 }
 
-static void build_min_max_int(int64_t min_value, int64_t max_value, std::stringstream & out, int decimals_left = 16, bool top_level = true) {
+static void build_min_max_int(int64_t min_value, int64_t max_value, std::stringstream & out, int decimals_left = 16) {
     auto has_min = min_value != std::numeric_limits<int64_t>::min();
     auto has_max = max_value != std::numeric_limits<int64_t>::max();
 
@@ -129,14 +129,14 @@ static void build_min_max_int(int64_t min_value, int64_t max_value, std::strings
     if (has_min && has_max) {
         if (min_value < 0 && max_value < 0) {
             out << "\"-\" (";
-            build_min_max_int(-max_value, -min_value, out, decimals_left, /* top_level= */ true);
+            build_min_max_int(-max_value, -min_value, out, decimals_left);
             out << ")";
             return;
         }
 
         if (min_value < 0) {
             out << "\"-\" (";
-            build_min_max_int(0, -min_value, out, decimals_left, /* top_level= */ true);
+            build_min_max_int(0, -min_value, out, decimals_left);
             out << ") | ";
             min_value = 0;
         }
@@ -155,69 +155,36 @@ static void build_min_max_int(int64_t min_value, int64_t max_value, std::strings
         return;
     }
 
-    auto less_decimals = std::max(decimals_left - 1, 1);
-
     if (has_min) {
         if (min_value < 0) {
             out << "\"-\" (";
-            build_min_max_int(std::numeric_limits<int64_t>::min(), -min_value, out, decimals_left, /* top_level= */ false);
+            build_min_max_int(0, -min_value, out, decimals_left);
             out << ") | [0] | [1-9] ";
             more_digits(0, decimals_left - 1);
         } else if (min_value == 0) {
-            if (top_level) {
-                out << "[0] | [1-9] ";
-                more_digits(0, less_decimals);
-            } else {
-                more_digits(1, decimals_left);
-            }
-        } else if (min_value <= 9) {
-            char c = '0' + min_value;
-            auto range_start = top_level ? '1' : '0';
-            if (c > range_start) {
-                digit_range(range_start, c - 1);
-                out << " ";
-                more_digits(1, less_decimals);
-                out << " | ";
-            }
-            digit_range(c, '9');
-            out << " ";
-            more_digits(0, less_decimals);
+            out << "[0] | [1-9] ";
+            more_digits(0, decimals_left - 1);
         } else {
+            // as many digits as the bound, then every longer number
             auto min_s = std::to_string(min_value);
-            auto len = min_s.length();
-            auto c = min_s[0];
-
-            if (c > '1') {
-                digit_range(top_level ? '1' : '0', c - 1);
-                out << " ";
-                more_digits(len, less_decimals);
-                out << " | ";
-            }
-            digit_range(c, c);
-            out << " (";
-            build_min_max_int(std::stoll(min_s.substr(1)), std::numeric_limits<int64_t>::max(), out, less_decimals, /* top_level= */ false);
-            out << ")";
-            if (c < '9') {
-                out << " | ";
-                digit_range(c + 1, '9');
-                out << " ";
-                more_digits(len - 1, less_decimals);
-            }
+            int len = min_s.length();
+            uniform_range(min_s, string_repeat("9", len));
+            out << " | [1-9] ";
+            more_digits(len, std::max(len, decimals_left - 1));
         }
         return;
     }
 
     if (has_max) {
+        out << "\"-\" ";
         if (max_value >= 0) {
-            if (top_level) {
-                out << "\"-\" [1-9] ";
-                more_digits(0, less_decimals);
-                out << " | ";
-            }
-            build_min_max_int(0, max_value, out, decimals_left, /* top_level= */ true);
+            out << "[1-9] ";
+            more_digits(0, decimals_left - 1);
+            out << " | ";
+            build_min_max_int(0, max_value, out, decimals_left);
         } else {
-            out << "\"-\" (";
-            build_min_max_int(-max_value, std::numeric_limits<int64_t>::max(), out, decimals_left, /* top_level= */ false);
+            out << "(";
+            build_min_max_int(-max_value, std::numeric_limits<int64_t>::max(), out, decimals_left);
             out << ")";
         }
         return;
@@ -781,33 +748,21 @@ private:
                 rule += " \",\" space ( ";
             }
 
-            std::function<std::string(const std::vector<std::string> &, bool)> get_recursive_refs = [&](const std::vector<std::string> & ks, bool first_is_optional) {
-                std::string res;
-                if (ks.empty()) {
-                    return res;
-                }
-                const std::string& k = ks[0];
-                std::string kv_rule_name = prop_kv_rule_names[k];
-                std::string comma_ref = "( \",\" space " + kv_rule_name + " )";
-                if (first_is_optional) {
-                    res = comma_ref + (k == "*" ? "*" : "?");
-                } else {
-                    res = kv_rule_name + (k == "*" ? " " + comma_ref + "*" : "");
-                }
-                if (ks.size() > 1) {
-                    res += " " + _add_rule(
-                        name + (name.empty() ? "" : "-") + k + "-rest",
-                        get_recursive_refs(std::vector<std::string>(ks.begin() + 1, ks.end()), true)
-                    );
-                }
-                return res;
-            };
-
-            for (size_t i = 0; i < optional_props.size(); i++) {
+            // from the last one back: alts[i] starts at property i, rest is the rule of what may follow it
+            std::vector<std::string> alts(optional_props.size());
+            std::string rest;
+            for (size_t i = optional_props.size(); i-- > 0;) {
+                const std::string & k = optional_props[i];
+                const std::string & kv_rule_name = prop_kv_rule_names[k];
+                const std::string comma_ref = "( \",\" space " + kv_rule_name + " )";
+                const std::string tail = rest.empty() ? "" : " " + rest;
+                alts[i] = kv_rule_name + (k == "*" ? " " + comma_ref + "*" : "") + tail;
                 if (i > 0) {
-                    rule += " | ";
+                    rest = _add_rule(name + (name.empty() ? "" : "-") + optional_props[i - 1] + "-rest", comma_ref + (k == "*" ? "*" : "?") + tail);
                 }
-                rule += get_recursive_refs(std::vector<std::string>(optional_props.begin() + i, optional_props.end()), false);
+            }
+            for (size_t i = 0; i < alts.size(); i++) {
+                rule += (i > 0 ? " | " : "") + alts[i];
             }
             if (!required_props.empty()) {
                 rule += " )";

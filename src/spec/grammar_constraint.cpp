@@ -7,7 +7,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <mutex>
 #include <thread>
 
 std::string & gbnf_last_error() { static thread_local std::string e; return e; }
@@ -23,15 +22,9 @@ template <class F> void limited(F && f) {
     catch (const std::exception & e) { throw ConstraintError(std::string("grammar: ") + e.what()); }
 }
 
-// the vocabulary in bytes: read once per tokenizer (a decode per id), shared by every grammar after that
+// the vocabulary in bytes (a decode per id)
 std::shared_ptr<const llama_vocab> read_vocab(const Tokenizer & tok) {
-    static std::mutex mu;
-    static const Tokenizer * of = nullptr;
-    static size_t of_size = 0;
-    static std::shared_ptr<const llama_vocab> kept;
-    std::lock_guard<std::mutex> lk(mu);
     const size_t n = tok.vocab_size();
-    if (kept && of == &tok && of_size == n) return kept;
     auto v = std::make_shared<llama_vocab>();
     v->pieces.resize(n); v->eog.assign(n, 0);
     const size_t workers = std::clamp<size_t>(std::thread::hardware_concurrency(), 1, 8);
@@ -47,8 +40,7 @@ std::shared_ptr<const llama_vocab> read_vocab(const Tokenizer & tok) {
         // the engine ends a reply on both, whichever of them the file names as its end tokens
         if ((text == "<|im_end|>" || text == "<|endoftext|>") && size_t(id) < n) v->eog[size_t(id)] = 1;
     }
-    kept = v; of = &tok; of_size = n;
-    return kept;
+    return v;
 }
 
 struct FreeGrammar { void operator()(llama_grammar * g) const { llama_grammar_free_impl(g); } };
@@ -109,7 +101,7 @@ std::string json_schema_to_gbnf(const std::string & schema_json) {
 }
 
 std::shared_ptr<const TokenConstraint> make_grammar(const Tokenizer & tokenizer, const std::string & gbnf, const GrammarOptions & o) {
-    auto vocab = read_vocab(tokenizer);
+    auto vocab = std::static_pointer_cast<const llama_vocab>(tokenizer.grammar_vocab([&] { return read_vocab(tokenizer); }));
     gbnf_last_error().clear(); gbnf_work_left = kGrammarWork;
     Grammar g(llama_grammar_init_impl(vocab.get(), gbnf.c_str(), "root", false, nullptr, 0, nullptr, 0));
     if (!g) {

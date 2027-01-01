@@ -381,6 +381,7 @@ The schema converter is llama.cpp's and leaves out what it cannot express: the r
 `"pattern"` without `^` and `$`, and a `maxLength` or `maxItems` above 2,000. Check these in the answer. In a grammar, `<name>` and
 `<[id]>` take a special token; text in quotes never does. A reply whose grammar leaves no token to write, or is so ambiguous that
 checking it costs too much, ends in an error; other requests go on.
+An integer bound that leaves no 64-bit integer, and repetitions that make more than four million grammar elements, are HTTP 400.
 A schema or grammar that does not parse is HTTP 400, as is any of these fields on an engine without grammar support: today Qwen4 / Flash-Next
 on CUDA has it, without `--split`.
 

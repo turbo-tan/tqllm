@@ -76,8 +76,10 @@ int main() {
     for (const char * bad : {R"({"grammar":7})", R"({"json_schema":"x"})", R"({"response_format":"json"})", R"({"response_format":{"type":"xml"}})",
                              R"({"response_format":{"type":"json_schema"}})", R"({"grammar":"root ::= \"a\"","json_schema":{"type":"object"}})",
                              R"({"json_schema":{"type":"nonsense"}})", R"({"json_schema":{"$ref":"#/nowhere"}})",
-                             R"({"grammar":"root ::= \"a\"","grammar_lazy":true})", R"({"grammar":"root ::= \"a\"","tools":[{}]})"})
+                             R"({"grammar":"root ::= \"a\"","grammar_lazy":true})", R"({"grammar":"root ::= \"a\"","grammar_lazy":"true"})",
+                             R"({"response_format":{}})", R"({"response_format":{"schema":{"type":"object"}}})", R"({"response_format":{"type":5,"json_schema":{"schema":{"type":"object"}}}})", R"({"grammar":"root ::= \"a\"","tools":[{}]})"})
         if (field_error(bad, g).empty()) { std::printf("FAIL accepted: %s\n", bad); ++failed; }
+    CHECK(field_error(R"({"grammar":"root ::= \"a\"","grammar_lazy":false})", g).empty() && field_error(R"({"grammar":"root ::= \"a\"","grammar_lazy":0})", g).empty());
     CHECK(!field_error(R"({"json_schema":{"type":"object"}})", g, true).empty());  // ignore_eos
     CHECK(field_error(R"({"json_schema":{"type":"object"},"tools":[{}]})", g).empty() && g.or_tool_call);
     CHECK(field_error(R"({"grammar":"root ::= \"a\"","tools":[{}],"tool_choice":"none"})", g).empty() && !g.or_tool_call);
@@ -162,6 +164,27 @@ int main() {
         CHECK(c->accept(brace) && !takes(*c, int(call)));
     }
 
+    {   // a schema of {} allows any value, json_object an object
+        const auto seven = tok.encode("7")[0];
+        for (const char * any : {R"({"json_schema":{}})", R"({"response_format":{"type":"json_schema","json_schema":{"schema":{}}}})"}) {
+            const auto r = make(any, false);
+            CHECK(takes(*r.grammar.constraint, int(seven)) && takes(*r.grammar.constraint, int(brace)));
+        }
+        for (const char * object : {R"({"response_format":{"type":"json_object"}})", R"({"response_format":{"type":"json_object","schema":{}}})"}) {
+            const auto r = make(object, false);
+            CHECK(!takes(*r.grammar.constraint, int(seven)) && takes(*r.grammar.constraint, int(brace)));
+        }
+    }
+    {   // another tokenizer at the same address, of the same size: its grammars read its own text
+        auto swapped = std::make_unique<TinyTokenizer>();
+        const auto first = tqllm::make_grammar(swapped->tok, "root ::= \"a\"");
+        const auto * kept = swapped->tok.grammar_vocab([] { return std::shared_ptr<const void>(); }).get();
+        const tqllm::Tokenizer copy = swapped->tok;
+        CHECK(kept && copy.grammar_vocab([] { return std::shared_ptr<const void>(); }).get() == kept);
+        swapped->tok = TinyTokenizer().tok;
+        CHECK(!swapped->tok.grammar_vocab([] { return std::shared_ptr<const void>(); }) && takes(*first, int(a)));
+    }
+
     // ---- verify blocks: a chain and a tree, forbidden drafts included -------------------------------------------------
     {
         const auto r = make(R"({"grammar":"root ::= \"ab\" [cd] \"e\""})", false);
@@ -173,6 +196,36 @@ int main() {
         const int tree[6] = {id("a"), id("x"), id("b"), id("c"), id("d"), id("e")}, parents[6] = {-1, 0, 0, 2, 2, 4};
         tqllm::ConstraintRows t(*c, tree, parents, 6);
         CHECK(!t.row(1) && t.row(5) && takes(*t.row(5), int(eos)) && t.row(3) && takes(*t.row(3), id("e")) && !takes(*t.row(3), int(eos)));
+    }
+    {   // rows behind a draft that was not the pick are not checked, also where a later pick meets its draft again
+        auto id = [&](const char * s) { return int(tok.encode(s)[0]); };
+        const auto r = make(R"({"grammar":"root ::= \"a\" \"b\" <[999999]> | \"c\""})", false);
+        const int block[3] = {id("x"), id("a"), id("b")};
+        const std::vector<float> flat(size_t(V), 1.f);
+        int read = 0;
+        auto logits = [&](int) { ++read; return flat; };
+        std::vector<int> v{id("c"), id("b"), id("x")};
+        tqllm::constrain_greedy_rows(v, *r.grammar.constraint, block, nullptr, logits);
+        CHECK(v == (std::vector<int>{id("c"), id("b"), id("x")}) && read == 0);
+        v = {id("a"), id("b"), id("x")};
+        bool dead = false;
+        try { tqllm::constrain_greedy_rows(v, *r.grammar.constraint, block, nullptr, logits); } catch (const tqllm::ConstraintError &) { dead = true; }
+        CHECK(dead && read == 1);
+        v = {id("x"), id("x"), id("x")};  // the pick moves to an allowed token, here the draft: the next row counts
+        CHECK(tqllm::allowed_top(*r.grammar.constraint, flat, 0.f)[0].second == id("a"));
+        const int tree[4] = {id("x"), id("c"), id("a"), id("b")}, parents[4] = {-1, 0, 0, 2};
+        v = {id("c"), int(eos), id("b"), id("x")};
+        tqllm::constrain_greedy_rows(v, *r.grammar.constraint, tree, parents, logits);
+        CHECK(v[1] == int(eos) && v[2] == id("b") && v[3] == id("x"));
+    }
+    {   // slots that step one by one: a grammar that fails ends its own slot
+        std::string why[3]; bool done[3]; int steps = 0;
+        for (int i = 0; i < 3; ++i)
+            done[i] = tqllm::step_alone(why[i], [&]() -> bool { ++steps; if (i == 1) throw tqllm::ConstraintError("no token"); return i == 0; });
+        CHECK(steps == 3 && !done[0] && done[1] && done[2] && why[0].empty() && why[1] == "no token" && why[2].empty());
+        bool passed = false;
+        try { tqllm::step_alone(why[0], []() -> bool { throw std::runtime_error("lost card"); }); } catch (const std::runtime_error &) { passed = true; }
+        CHECK(passed && why[0].empty());
     }
     // ---- hostile and ambiguous grammars end in an error, in bounded time -------------------------------------------------
     {
@@ -191,6 +244,21 @@ int main() {
         bool stopped = false;
         try { for (int i = 0; i < 200; ++i) c->accept(a); } catch (const tqllm::ConstraintError &) { stopped = true; }
         CHECK(stopped);
+        CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(60));
+    }
+    {   // large requests: an error, not a crash and not gigabytes
+        const auto t0 = std::chrono::steady_clock::now();
+        std::string many = R"({"json_schema":{"type":"object","properties":{)";
+        for (int i = 0; i < 20000; ++i) many += (i ? ",\"p" : "\"p") + std::to_string(i) + R"(":{"type":"boolean"})";
+        Req wide;
+        CHECK(field_error(many + "}}}", wide.grammar).empty());
+        CHECK(!tqserve::attach_grammar(wide, tok, true, "</think>").empty());
+        Req longer; longer.grammar.gbnf = "root ::=";
+        for (int i = 0; i < 80000; ++i) longer.grammar.gbnf += " \"a\"{2000}";
+        CHECK(tqserve::attach_grammar(longer, tok, true, "</think>").find("too large") != std::string::npos);
+        longer.grammar.gbnf = "root ::=";
+        for (int i = 0; i < 80000; ++i) longer.grammar.gbnf += " \"a\"{0,2000}";
+        CHECK(tqserve::attach_grammar(longer, tok, true, "</think>").find("too large") != std::string::npos);
         CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(60));
     }
     {   // a large ordinary schema stays inside the limit
@@ -218,6 +286,35 @@ int main() {
             const auto r = make(std::string(R"({"json_schema":{"type":"integer","minimum":0,"maximum":)") + top + "}}", false);
             CHECK(!takes(*r.grammar.constraint, int(tok.encode("-")[0])) && takes(*r.grammar.constraint, int(tok.encode("7")[0])));
         }
+    }
+    {   // integer bounds: what the grammar takes is what they admit
+        auto admits = [&](const std::string & bounds, const std::string & n) {
+            auto c = tqllm::make_grammar(tok, tqllm::json_schema_to_gbnf(R"({"type":"integer",)" + bounds + "}"))->clone();
+            for (const uint32_t t : tok.encode(n)) if (!c->accept(t)) return false;
+            return takes(*c, int(eos));
+        };
+        const long long at[] = {0, 1, 5, 9, 10, 11, 19, 20, 99, 100, 101, 150, 199, 999, 1000, 2000, 54321};
+        for (const long long size : at) for (const long long bound : {size, -size}) {
+            const auto b = std::to_string(bound);
+            for (const long long m : at) for (const long long n : {m, -m, m + 1, -m - 1}) {
+                const auto t = std::to_string(n);
+                const bool good = admits("\"minimum\":" + b, t) == (n >= bound) && admits("\"maximum\":" + b, t) == (n <= bound) &&
+                                  admits("\"exclusiveMinimum\":" + b, t) == (n > bound) && admits("\"exclusiveMaximum\":" + b, t) == (n < bound) &&
+                                  admits("\"minimum\":" + b + ",\"maximum\":60000", t) == (n >= bound && n <= 60000);
+                if (!good) { std::printf("FAIL %s at bound %s\n", t.c_str(), b.c_str()); ++failed; }
+            }
+        }
+        struct Case { const char * bounds, * in, * out; };
+        for (const Case & c : {Case{R"("minimum":2000000000000000000)", "2000000000000000000", "1999999999999999999"}, {R"("minimum":2000000000000000000)", "10000000000000000000", "20"},
+                               {R"("maximum":-2000000000000000000)", "-2000000000000000000", "-1999999999999999999"}, {R"("minimum":9223372036854775807)", "9223372036854775807", "9223372036854775806"},
+                               {R"("exclusiveMinimum":9223372036854775806)", "9223372036854775807", "9223372036854775806"}, {R"("exclusiveMaximum":-9223372036854775806)", "-9223372036854775807", "-9223372036854775806"},
+                               {R"("minimum":-1e30,"maximum":5)", "-7", "6"}, {R"("minimum":3,"maximum":1e30)", "7", "2"}, {R"("exclusiveMinimum":-1e30,"maximum":5)", "5", "6"},
+                               {R"("minimum":3,"exclusiveMaximum":1e30)", "3", "2"}, {R"("minimum":3,"exclusiveMinimum":7)", "8", "7"}, {R"("exclusiveMinimum":1.5,"exclusiveMaximum":3.5)", "2", "1"},
+                               {R"("minimum":-1e30)", "-7", "x"}, {R"("maximum":1e30)", "7", "x"}, {R"("minimum":-9223372036854775808)", "-7", "x"}})
+            if (!admits(c.bounds, c.in) || admits(c.bounds, c.out)) { std::printf("FAIL %s\n", c.bounds); ++failed; }
+        for (const char * none : {R"("exclusiveMinimum":9223372036854775807)", R"("exclusiveMaximum":-9223372036854775808)", R"("maximum":-9223372036854775808)",
+                                  R"("minimum":1e30)", R"("maximum":-1e30)", R"("minimum":5,"maximum":4)", R"("exclusiveMinimum":5,"exclusiveMaximum":6)"})
+            if (field_error(std::string(R"({"json_schema":{"type":"integer",)") + none + "}}", g).empty()) { std::printf("FAIL accepted: %s\n", none); ++failed; }
     }
     std::printf(failed ? "%d checks failed\n" : "grammar: all checks passed\n", failed);
     return failed != 0;
