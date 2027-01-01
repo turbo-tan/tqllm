@@ -582,6 +582,10 @@ public:
         const auto name = "blk." + std::to_string(layer) + "." + expert_suffixes[proj];
         return file(name).file().tensors.at(name).slice_layouts;
     }
+    bool has_type(uint32_t type) const {
+        for (const auto & f : files_) for (const auto & [name, t] : f->file().tensors) if (t.type == type) return true;
+        return false;
+    }
     uint32_t expert_type(int layer, int proj) const {
         const auto name = "blk." + std::to_string(layer) + "." + expert_suffixes[proj];
         const auto & t = file(name).file().tensors.at(name);

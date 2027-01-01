@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <fstream>
 #include <functional>
+#include <mutex>
 #include <random>
 #include <stdexcept>
 #include <thread>
@@ -86,16 +87,17 @@ int main(int argc, char ** argv) {
             continue;
         }
         const int cols = int(t.ne[0]);
-        if (t.ne.size() == 3) {  // experts, in padded slots
-            const int rows = int(t.ne[1]), E = int(t.ne[2]); const size_t n = size_t(rows) * cols, slot = t.slot_bytes ? size_t(t.slot_bytes) : 0;
-            if (!slot) { std::printf("UNIFORM %s\n", name.c_str()); ++bad; continue; }
+        if (t.ne.size() == 3) {  // experts, in padded slots; of one width: bodies without a record
+            const int rows = int(t.ne[1]), E = int(t.ne[2]); const size_t n = size_t(rows) * cols;
+            if (!t.slot_bytes && !t.uniform_slices) { std::printf("WIDTHS %s\n", name.c_str()); ++bad; continue; }
+            const size_t slot = t.slot_bytes ? size_t(t.slot_bytes) : size_t(t.bytes) / E - sizeof(X3Record);
             std::vector<char> bank(slot * E); std::vector<float> W(n * E); std::vector<Err> err(E); std::vector<double> dis(E), gpu(E); std::vector<float> K(E);
             parallel(E, [&](int e) {
                 char * s = bank.data() + slot * e; t.read_slice_body(uint64_t(e), s, slot, false);
-                X3Record r; std::memcpy(&r, s, sizeof r); K[e] = float(r.words) / 16;
                 cpu::X3BodyView v; if (!cpu::x3_body_parse(s, slot, rows, cols, v)) throw std::runtime_error("slot " + name);
+                K[e] = float(v.kh) / 2;
                 float * w = W.data() + n * e; cpu::x3_dequant_f32(v, w);
-                std::vector<float> w2(n); for (int k = 0; k < rows / 128; ++k) x3dec::rows128(v.trellis, v.suh, v.svh, rows, cols, int(r.words), k, w2.data() + size_t(k) * 128 * cols);
+                std::vector<float> w2(n); for (int k = 0; k < rows / 128; ++k) x3dec::rows128(v.trellis, v.suh, v.svh, rows, cols, 8 * v.kh, k, w2.data() + size_t(k) * 128 * cols);
                 dis[e] = differ(w, w2.data(), n); err[e] = error(w, read_f32(ref_path, o, n * e, n).data(), n);
             });
             const auto * fmt = expert_weight_format(GGML_X3); const int T = E / 8;
@@ -104,7 +106,7 @@ int main(int argc, char ** argv) {
             std::vector<int> ids(E); for (int e = 0; e < E; ++e) ids[e] = e; std::shuffle(ids.begin(), ids.end(), rng);
             void * db, * dx, * dy, * di; ck(cudaMalloc(&db, bank.size())); ck(cudaMalloc(&dx, xh.size() * 2)); ck(cudaMalloc(&dy, size_t(E) * rows * 2)); ck(cudaMalloc(&di, E * 4));
             ck(cudaMemcpy(db, bank.data(), bank.size(), cudaMemcpyHostToDevice)); ck(cudaMemcpy(dx, xh.data(), xh.size() * 2, cudaMemcpyHostToDevice)); ck(cudaMemcpy(di, ids.data(), E * 4, cudaMemcpyHostToDevice));
-            Mat m; m.p = db; m.type = GGML_X3; m.rows = rows * E; m.cols = cols; m.fmt = fmt; m.layout = uint32_t(slot); m.slot_layouts = t.slice_layouts->data();
+            Mat m; m.p = db; m.type = GGML_X3; m.rows = rows * E; m.cols = cols; m.fmt = fmt; m.layout = uint32_t(slot); if (t.slice_layouts) m.slot_layouts = t.slice_layouts->data();
             fmt->warm_expert_bank(rows, cols, slot);
             fmt->expert_matvec(m, static_cast<__half *>(dx), static_cast<__nv_bfloat16 *>(dy), rows, static_cast<int *>(di), T, 8, false, nullptr);
             std::vector<uint16_t> y(size_t(E) * rows); ck(cudaDeviceSynchronize()); ck(cudaMemcpy(y.data(), dy, y.size() * 2, cudaMemcpyDeviceToHost)); fmt->check_expert_slots();
