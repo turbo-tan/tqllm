@@ -1389,8 +1389,10 @@ void NemoChonkCuda::ensure_indexer_scores(int n, int seq_len) {
     if (bank && device_free_bytes() < need_b + keep) {
         synchronize();
         trim_cuda_mempool();
-        const size_t fr = device_free_bytes();
-        if (fr < need_b + keep) (void)banks().shrink((need_b + keep) - fr, std::max(cfg.n_expert_used, kv_bank_floor_slots), /*keep_full=*/true);
+        nemochonk_shrink_banks_to_free(need_b + keep, moe_floor_slots,
+                                       std::max(cfg.n_expert_used, kv_bank_floor_slots),
+                                       [&] { return device_free_bytes(); },
+                                       [&](auto &&... args) { return banks().shrink(args...); });
     }
     require_vram_room(need_b, "NemoChonk's DSA indexer scores");
     void * ptr = nullptr;
@@ -1408,11 +1410,12 @@ std::unique_ptr<Engine> make_nemochonk_engine(const GgufFile & g, NemoChonkConfi
                                               int prefill_int8,
                                               NemoChonkDenseQuant dense_quant,
                                               SplitFitHint * fit_hint,
-                                              int chunk_override, int super_max_override) {
+                                              int chunk_override, int super_max_override,
+                                              std::optional<size_t> host_tier_rank_budget) {
     return std::make_unique<NemoChonkCuda>(g, std::move(cfg), context, range, std::move(comm),
                                            expert_budget, keep_free, planned_experts, host_avail,
                                            enable_mtp, prompt_cache, prefill_int8, dense_quant, fit_hint,
-                                           chunk_override, super_max_override);
+                                           chunk_override, super_max_override, host_tier_rank_budget);
 }
 
 void nemochonk_calibrate_cpu_lane(Engine & engine) {

@@ -6,11 +6,14 @@
 #include "device_caps.hpp"
 #include "hf_folder.hpp"
 #include "host_expert_tier_plan.hpp"
+#include "host_tier_cpu_exec.hpp"
 #include "int8_gemm.cuh"
 #include "nemochonk_config.hpp"
 #include "nemochonk_cuda.hpp"
+#include "nemochonk_host_tier_split.hpp"
 #include "nemochonk_plan.hpp"
 #include "rate_group_slots.hpp"
+#include "stacked_experts.hpp"
 
 #include <algorithm>
 #include <array>
@@ -33,7 +36,7 @@ bool nemochonk_use_mtp(const NemoChonkConfig & cfg, const EngineOptions & o) {
 }
 
 void check_nemochonk_split(TpComm & comm, const GgufFile & g, const NemoChonkConfig & cfg, uint32_t context,
-                           const EngineOptions & o, uint64_t margin) {
+                           const EngineOptions & o, uint64_t margin, uint64_t host_policy_digest = 0) {
     uint64_t layout = 14695981039346656037ull;
     auto add_u32 = [&](uint32_t v) { layout = (layout ^ v) * 1099511628211ull; };
     auto add_f32 = [&](float f) {
@@ -86,12 +89,16 @@ void check_nemochonk_split(TpComm & comm, const GgufFile & g, const NemoChonkCon
     add_u32(uint32_t(dq_hash >> 32));
     add_u32(uint32_t(nemochonk_resolve_chunk(o.nemo_chunk, nemochonk_default_chunk(cfg.hidden), cfg.n_expert_used)));
     add_u32(uint32_t(nemochonk_resolve_super_max(o.nemo_super_max, kNemoChonkSuperMaxPartialRam)));
+    if (comm.local_ranks() == comm.world() && comm.world() > 1) {
+        add_u32(uint32_t(host_policy_digest & 0xffffffffu));
+        add_u32(uint32_t(host_policy_digest >> 32));
+    }
     const std::array<uint64_t, 5> mine{context, o.fit, o.fit_min_ctx, margin, layout};
     std::vector<uint64_t> ranks(mine.size() * size_t(comm.world()));
     comm.ctl_all_gather(mine.data(), ranks.data(), sizeof mine);
     for (int r = 0; r < comm.world(); ++r) {
         if (!std::equal(mine.begin(), mine.end(), ranks.begin() + ptrdiff_t(size_t(r) * mine.size()))) {
-            throw std::invalid_argument("nemochonk: all layer-split ranks need the same context, fit settings, and model");
+            throw std::invalid_argument("nemochonk: all layer-split ranks need the same context, fit settings, host-tier policy, and model");
         }
     }
 }
@@ -101,10 +108,50 @@ std::unique_ptr<LockstepEngine> split_nemochonk_engine_rank(const GgufFile & g, 
                                                             std::shared_ptr<TpComm> comm) {
     try {
         const uint64_t margin = fit_margin(o.fit, o.fit_target_mb, false);
-        check_nemochonk_split(*comm, g, cfg, c, o, margin);
+        const bool use_mtp = nemochonk_use_mtp(cfg, o);
+        const bool coord_local_tier = (comm->local_ranks() == comm->world() && comm->world() > 1);
+        const HostTierEnv ht_env = read_host_tier_env("nemochonk");
+        const size_t host_total = host_ram_bytes();
+        const bool wsl = is_wsl();
+        const bool cpu_lane_on = coord_local_tier && (HostTierCpuExec::default_threads() > 0);
+        const NemoChonkSplitMoeMeta moe_meta = coord_local_tier
+            ? nemochonk_inspect_split_moe(
+                  g, cfg, use_mtp,
+                  [](const GgufTensor & t) -> bool {
+                      const WeightFormat * wf = nullptr;
+                      size_t st = 0, ax = 0;
+                      return expert_proj_layout(t, wf, st, ax) && ax > 0;
+                  },
+                  [&](const GgufTensor & tu, const GgufTensor & td) -> uint8_t {
+                      const WeightFormat * wfu = nullptr;
+                      const WeightFormat * wfd = nullptr;
+                      size_t stu = 0, axu = 0, std_ = 0, axd = 0;
+                      if (!expert_proj_layout(tu, wfu, stu, axu) || !expert_proj_layout(td, wfd, std_, axd)) return 0u;
+                      const int rows_d = int(td.ne.size() > 1 ? td.ne[1] : 0u);
+                      const int cols_d = int(td.ne.size() > 0 ? td.ne[0] : 0u);
+                      if (td.type != GGML_MXFP4 || axd == 0 || (rows_d & 31) != 0 || (cols_d & 31) != 0) return 0u;
+                      if (!cpu_lane_on) return 1u;
+                      const int ff = (tu.ne.size() > 1 && tu.ne[1] > 0) ? int(tu.ne[1]) : cfg.ff_exp_default;
+                      HostTierCpuLayerDesc d{};
+                      d.up_type = tu.type;
+                      d.down_type = td.type;
+                      d.piece[2] = stu;
+                      d.piece[3] = axu;
+                      d.piece[4] = std_;
+                      d.piece[5] = axd;
+                      d.activation = HostTierMoeAct::ClampedReluSqr;
+                      d.relu_clamp = cfg.relu_clamp;
+                      d.down_col_major = true;
+                      return HostTierCpuExec::supports_layer(d, cfg.moe_latent_dim, ff) ? 2u : 1u;
+                  })
+            : NemoChonkSplitMoeMeta{};
+        const uint64_t host_policy_digest = coord_local_tier
+            ? nemochonk_split_host_policy_hash(
+                  uint64_t(host_total), ht_env, wsl, moe_meta.direct_io_ok, moe_meta.layout_digest, cpu_lane_on)
+            : 0u;
+        check_nemochonk_split(*comm, g, cfg, c, o, margin, host_policy_digest);
 
         const size_t fr = device_free_bytes();
-        const bool use_mtp = nemochonk_use_mtp(cfg, o);
         const bool use_i8_pf = nemochonk_use_prefill_int8(
             o.prefill_int8, tqllm_cuda::Int8Gemm::supported(), tqllm_cuda::Int8Gemm::default_on());
         const bool mxfp8_native = tqllm_cuda::Fp8Gemm::mxfp8_supported();
@@ -124,6 +171,8 @@ std::unique_ptr<LockstepEngine> split_nemochonk_engine_rank(const GgufFile & g, 
         comm->ctl_all_gather(&my_mem, rank_mem.data(), sizeof my_mem);
         // Every rank must plan the same layer costs, and a layer can land on any of the cards.
         const bool all_mma = nemochonk_split_mma(rank_mem);
+        const bool all_mxfp8_native = std::all_of(rank_mem.begin(), rank_mem.end(),
+                                                  [](const NemoChonkRankMemory & m) { return m.mxfp8_native != 0u; });
         const NemoChonkVramPlan plan_off = plan_with(NemoChonkDenseQuant::Off, all_mma);
         const NemoChonkDenseQuant dense_quant = nemochonk_resolve_split_dense_quant(
             o.dense_quant, rank_mem, plan_off.non_expert_bytes + plan_off.routed_expert_bytes + plan_off.head_bytes);
@@ -153,32 +202,48 @@ std::unique_ptr<LockstepEngine> split_nemochonk_engine_rank(const GgufFile & g, 
 
         uint64_t total_budget = 0;
         uint64_t min_host_avail = my_host_avail;
-        for (const auto & r : all_init) {
-            total_budget += r.vram_budget;
-            if (r.host_avail && (!min_host_avail || r.host_avail < min_host_avail)) min_host_avail = r.host_avail;
+        std::vector<uint64_t> rank_vram_budgets(all_init.size(), 0u);
+        for (size_t r = 0; r < all_init.size(); ++r) {
+            rank_vram_budgets[r] = all_init[r].vram_budget;
+            total_budget += all_init[r].vram_budget;
+            if (all_init[r].host_avail && (!min_host_avail || all_init[r].host_avail < min_host_avail)) {
+                min_host_avail = all_init[r].host_avail;
+            }
         }
-        const size_t shared_host_avail = (comm->local_ranks() == comm->world()) ? size_t(min_host_avail) : size_t(my_host_avail);
+        const size_t shared_host_avail = coord_local_tier ? size_t(min_host_avail) : size_t(my_host_avail);
 
-        const size_t est_vram_exp = total_budget > plan.non_expert_bytes ? size_t(total_budget - plan.non_expert_bytes) : 0u;
-        const uint64_t est_model_total =
-            plan.non_expert_bytes + plan.host_expert_bytes + plan.head_bytes + plan.tok_embd_bytes;
-        const bool high_cap =
-            nemochonk_host_tier_high_cap(plan.host_expert_bytes, est_model_total, uint64_t(host_ram_bytes()));
-        const double ht_cap_frac = high_cap ? (host_tier_os_direct_io_supported() ? 0.88 : 0.75) : 0.60;
-        const size_t est_host_tier =
-            nemochonk_est_host_tier_bytes(shared_host_avail, ht_cap_frac, read_host_tier_env("nemochonk"));
-        const bool expect_nvme_spill =
-            plan.routed_expert_bytes > 0 && est_vram_exp < size_t(plan.routed_expert_bytes) &&
-            (est_host_tier > 0
-                 ? host_tier_partial_ram(est_host_tier, size_t(plan.host_expert_bytes),
-                                         size_t(nemochonk_vram_in_host_bytes(est_vram_exp, plan.routed_expert_bytes, plan.host_expert_bytes)))
-                 : (size_t(plan.host_expert_bytes) > shared_host_avail));
-        const bool fitq2_experts = std::any_of(g.tensors.begin(), g.tensors.end(),
-                                               [](const auto & kv) { return kv.second.type == GGML_FITQ2_EXPS; });
+        auto spill_for = [&](const NemoChonkVramPlan & vp, uint64_t tot_bud) -> bool {
+            const size_t est_vram_exp = tot_bud > vp.non_expert_bytes ? size_t(tot_bud - vp.non_expert_bytes) : 0u;
+            const uint64_t est_model_total =
+                vp.non_expert_bytes + vp.host_expert_bytes + vp.head_bytes + vp.tok_embd_bytes;
+            const bool high_cap =
+                nemochonk_host_tier_high_cap(vp.host_expert_bytes, est_model_total, uint64_t(host_total));
+            const double ht_cap_frac = high_cap ? (host_tier_os_direct_io_supported() ? 0.88 : 0.75) : 0.60;
+            const size_t est_host_tier = nemochonk_est_host_tier_bytes(shared_host_avail, ht_cap_frac, ht_env);
+            return vp.routed_expert_bytes > 0 && est_vram_exp < size_t(vp.routed_expert_bytes) &&
+                   (est_host_tier > 0
+                        ? host_tier_partial_ram(
+                              est_host_tier, size_t(vp.host_expert_bytes),
+                              size_t(nemochonk_vram_in_host_bytes(est_vram_exp, vp.routed_expert_bytes, vp.host_expert_bytes)))
+                        : (size_t(vp.host_expert_bytes) > shared_host_avail));
+        };
+        const bool expect_nvme_spill = spill_for(plan, total_budget);
+        const bool fitq2_experts = coord_local_tier
+            ? moe_meta.any_fitq2
+            : std::any_of(g.tensors.begin(), g.tensors.end(),
+                          [](const auto & kv) { return kv.second.type == GGML_FITQ2_EXPS; });
         const std::vector<uint64_t> cost =
             nemochonk_split_costs(plan, total_budget, nemochonk_mtp_vram_spread(expect_nvme_spill, fitq2_experts));
         const auto ranges = agree_split(*comm, cost, my_fixed, fr, o.split_at);
         const LayerRange range = ranges[size_t(comm->rank())];
+
+        // Rank-independent VRAM plan for single-host coordinated HostTier sizing so every rank computes
+        // bit-identical budgets on both initial load and `--fit` retries regardless of per-GPU INT8/FP8 caps.
+        std::optional<NemoChonkVramPlan> coord_plan_c;
+        if (coord_local_tier) {
+            coord_plan_c = nemochonk_plan_vram(g, cfg, c, use_mtp, /*use_prefill_int8=*/false, 0,
+                                               dense_quant, o.nemo_chunk, all_mma, all_mxfp8_native);
+        }
 
         size_t expert_bytes = 0;
         SplitFitHint fit_hint{};
@@ -186,9 +251,47 @@ std::unique_ptr<LockstepEngine> split_nemochonk_engine_rank(const GgufFile & g, 
         auto load = [&](uint32_t ctx) {
             expert_bytes = 0;
             fit_hint = {};
+            std::optional<size_t> rank_ht_budget;
+            if (coord_local_tier) {
+                std::optional<NemoChonkVramPlan> retry_plan;
+                if (ctx != c) {
+                    retry_plan = nemochonk_plan_vram(g, cfg, ctx, use_mtp, /*use_prefill_int8=*/false, 0,
+                                                     dense_quant, o.nemo_chunk, all_mma, all_mxfp8_native);
+                }
+                const NemoChonkVramPlan & plan_ctx = retry_plan ? *retry_plan : *coord_plan_c;
+                const std::vector<uint64_t> ctx_budgets = retry_plan
+                    ? nemochonk_adjust_split_vram_budgets_for_retry(
+                          rank_vram_budgets, eff_margin,
+                          coord_plan_c->scratch_per_rank_bytes, plan_ctx.scratch_per_rank_bytes)
+                    : rank_vram_budgets;
+                uint64_t ctx_total_budget = 0;
+                for (uint64_t b : ctx_budgets) ctx_total_budget += b;
+                const int eff_chunk = nemochonk_resolve_chunk(
+                    o.nemo_chunk, nemochonk_default_chunk(cfg.hidden), cfg.n_expert_used);
+                NemoChonkSplitHostTierOpts ht_opts{};
+                ht_opts.host_avail = shared_host_avail;
+                ht_opts.host_total = host_total;
+                ht_opts.expect_nvme_spill = spill_for(plan_ctx, ctx_total_budget);
+                ht_opts.env = ht_env;
+                ht_opts.wsl = wsl;
+                ht_opts.direct_io_ok = moe_meta.direct_io_ok;
+                ht_opts.model_total_bytes = moe_meta.model_total_bytes;
+                ht_opts.pf_chunk = int(std::min<uint32_t>(ctx, uint32_t(std::max(0, eff_chunk))));
+                ht_opts.cpu_lane_enabled = cpu_lane_on;
+                ht_opts.moe_banked = moe_meta.banked;
+                ht_opts.moe_bank_sized = moe_meta.bank_sized;
+                ht_opts.moe_compact_sized = moe_meta.compact_sized;
+                ht_opts.moe_fitq2 = moe_meta.fitq2;
+                ht_opts.moe_x3 = moe_meta.x3;
+                ht_opts.moe_down_col = moe_meta.down_col;
+                const auto budgets = nemochonk_plan_split_host_tier(cfg, plan_ctx, ranges, ctx_budgets, ht_opts);
+                if (budgets.size() == size_t(comm->world())) {
+                    rank_ht_budget = budgets[size_t(comm->rank())];
+                }
+            }
             return make_nemochonk_engine(g, cfg, ctx, range, comm, 0, margin, &expert_bytes, shared_host_avail,
                                          use_mtp, reuse, o.prefill_int8, dense_quant, &fit_hint,
-                                         o.nemo_chunk, o.nemo_super_max);
+                                         o.nemo_chunk, o.nemo_super_max, rank_ht_budget);
         };
         auto finish_rank_tier = [&](Engine & e) {
             int32_t ready = 1;

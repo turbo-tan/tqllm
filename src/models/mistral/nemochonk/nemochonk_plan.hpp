@@ -39,6 +39,7 @@ inline constexpr int kNemoChonkLazyKvInitRows = 16384;  // initial VMM-mapped KV
 inline constexpr int kNemoChonkLazyKvStepRows = 16384;  // VMM KV growth quantum above initial rows
 inline constexpr int kNemoChonkPrefillWindow = 4352;  // 1-pass layer-major prefill window (sub-tiled by kNemoChonkChunk)
 inline constexpr int kNemoChonkIdleDrainMs = 250;  // drain_idle refill time budget between requests (matches DS41)
+inline constexpr size_t kNemoChonkHostTierChunk = size_t(512) << 20;  // 512 MiB elastic HostExpertTier chunks
 inline constexpr uint64_t kNemoChonkHostEmbdVramThreshold = uint64_t(10) << 30;  // <= 10 GiB VRAM -> token_embd on host
 inline constexpr uint64_t kNemoChonkLowVramContextThreshold = uint64_t(8) << 30; // <= 8 GiB VRAM -> right-size default context
 inline constexpr uint64_t kNemoChonkCudaCtxFloorBytes = uint64_t(416) << 20;     // CUDA primary ctx + cuBLAS handle + fatbins
@@ -567,6 +568,18 @@ inline size_t nemochonk_indexer_shrink_keep(size_t bank_keep_free, size_t min_de
     return std::min(std::max(bank_keep_free, min_decode_reserve), size_t(64) << 20);
 }
 
+// Shrink built MoE banks until `target_free` bytes are available: preserve per-layer full-context floors
+// (`moe_floor_slots`) first, then fall back to the uniform lazy-KV floor if still short.
+template <class FreeBytesFn, class ShrinkFn>
+inline void nemochonk_shrink_banks_to_free(size_t target_free, const std::vector<int> & moe_floor_slots,
+                                           int uniform_floor, FreeBytesFn && free_bytes, ShrinkFn && shrink) {
+    const size_t fr = free_bytes();
+    if (fr >= target_free) return;
+    shrink(target_free - fr, moe_floor_slots, uniform_floor, true);
+    const size_t fr2 = free_bytes();
+    if (fr2 < target_free) shrink(target_free - fr2, uniform_floor, true);
+}
+
 inline constexpr uint64_t nemochonk_mul_div_u64(uint64_t x, uint64_t num, uint64_t den) noexcept {
     return (x / den) * num + ((x % den) * num) / den;
 }
@@ -611,17 +624,24 @@ inline uint64_t nemochonk_park_budget(uint64_t held, uint64_t free_bytes, uint64
 // uses it. For models larger than RAM (high_cap) the reserve is computed from host RAM (9 %) and the auto cap is 84 %,
 // so MemAvailable after load stays above OS / memguard floors; the earlier 88 % cap with a 7.85 GiB reserve pinned
 // 110 GiB on a 125 GiB host and left < 10 GiB (Flash 422B MXFP4_MOE on .11, killed by the host memguard, 12-21).
+inline std::pair<size_t, size_t> nemochonk_host_tier_reserve_bounds(size_t host_total, bool high_cap) noexcept {
+    const size_t max_reserve = high_cap ? (size_t(8) << 30) : (size_t(5) << 30);
+    const size_t min_reserve = high_cap ? std::clamp(host_total / 16u, size_t(4) << 30, max_reserve) : (size_t(4) << 30);
+    return {min_reserve, max_reserve};
+}
+
 inline HostTierPlan nemochonk_plan_host_tier(size_t host_avail, size_t host_total, size_t rank_experts_bytes,
                                              size_t model_experts_bytes, int local_ranks, int world_ranks,
                                              size_t min_bytes, size_t chunk_bytes, size_t pt_bytes_per_gib,
                                              bool high_cap, HostTierEnv env = {}, bool wsl = false,
                                              double rank_tier_weight = 0.0, double total_tier_weight = 0.0,
-                                             bool direct_io_supported = true) {
-    const size_t max_reserve = high_cap ? (size_t(8) << 30) : (size_t(5) << 30);
-    const size_t min_reserve = high_cap ? std::clamp(host_total / 16u, size_t(4) << 30, max_reserve) : (size_t(4) << 30);
+                                             bool direct_io_supported = true,
+                                             std::optional<size_t> rank_budget_override = std::nullopt) {
+    const auto [min_reserve, max_reserve] = nemochonk_host_tier_reserve_bounds(host_total, high_cap);
     return plan_host_tier(host_avail, host_total, rank_experts_bytes, model_experts_bytes, local_ranks, world_ranks,
                           min_bytes, chunk_bytes, min_reserve, max_reserve, pt_bytes_per_gib, env, wsl,
-                          rank_tier_weight, total_tier_weight, 0, direct_io_supported, high_cap);
+                          rank_tier_weight, total_tier_weight, 0, direct_io_supported, high_cap,
+                          84u, true, rank_budget_override);
 }
 
 // Shared Linux THP defrag/buddyinfo policy aliases (canonical definitions in host_pinned_chunk.hpp).
@@ -1065,62 +1085,62 @@ inline std::vector<int> nemochonk_plan_host_tier_rebalance(const std::vector<Nem
         return std::max(std::max(1, int(r.min_viable)), int(r.attached / 3));
     };
 
-    // Pass 1: select the most miss-heavy eligible receiver with >= 2 chunks of metadata and VRAM PT headroom.
-    int hot = -1;
-    double hot_gap = 0.0;
-    for (size_t i = 0; i < ranks.size(); ++i) {
-        const auto & r = ranks[i];
-        const double miss_share = double(r.decode_misses) / double(total_misses);
-        const double ram_share = double(uint64_t(r.attached) * r.chunk_bytes) / double(total_ram);
-        const double gap = miss_share - ram_share;
-        if (r.chunk_bytes > 0 && (r.max_chunks - r.attached) >= 2 && vram_pt_cap(r) >= 2 && gap > hot_gap) {
-            hot_gap = gap;
-            hot = int(i);
+    auto plan_with_min = [&](int min_ch) -> std::vector<int> {
+        std::vector<int> res(ranks.size(), 0);
+        std::vector<std::pair<double, int>> hot_order;
+        for (size_t i = 0; i < ranks.size(); ++i) {
+            const auto & r = ranks[i];
+            const double gap = double(r.decode_misses) / double(total_misses) -
+                               double(uint64_t(r.attached) * r.chunk_bytes) / double(total_ram);
+            if (r.chunk_bytes > 0 && (r.max_chunks - r.attached) >= min_ch && vram_pt_cap(r) >= min_ch && gap >= 0.08 - 1e-9) {
+                hot_order.push_back({gap, int(i)});
+            }
         }
-    }
-    if (hot < 0 || hot_gap < 0.08 - 1e-9) return out;
-    const auto & rh = ranks[size_t(hot)];
+        std::stable_sort(hot_order.begin(), hot_order.end(),
+                         [](const auto & a, const auto & b) { return a.first > b.first; });
+        for (const auto & [hot_gap, hot] : hot_order) {
+            const auto & rh = ranks[size_t(hot)];
+            const int recv_cap = std::min({max_shift_chunks, int(rh.max_chunks - rh.attached), vram_pt_cap(rh)});
+            int cold = -1;
+            double cold_surplus = 0.0;
+            uint64_t cold_max_recv = 0;
+            for (size_t i = 0; i < ranks.size(); ++i) {
+                if (int(i) == hot) continue;
+                const auto & r = ranks[i];
+                const double surplus = double(uint64_t(r.attached) * r.chunk_bytes) / double(total_ram) -
+                                       double(r.decode_misses) / double(total_misses);
+                const int slack = std::min(max_shift_chunks, int(r.attached) - donor_floor(r));
+                if (r.chunk_bytes == 0 || slack < 1) continue;
+                const uint64_t max_recv_by_d = (uint64_t(slack) * r.chunk_bytes) / rh.chunk_bytes;
+                if (max_recv_by_d < uint64_t(min_ch)) continue;
+                // In the 1-chunk fallback pass, only accept boundary-eligible pairs (receiver room == 1 or
+                // donor supplies == 1) so normal >= 2 multi-chunk damping is preserved away from boundaries.
+                if (min_ch == 1 && recv_cap != 1 && max_recv_by_d != 1u) continue;
+                if (surplus > cold_surplus) {
+                    cold_surplus = surplus;
+                    cold = int(i);
+                    cold_max_recv = max_recv_by_d;
+                }
+            }
+            if (cold < 0 || cold_surplus < 0.06 - 1e-9) continue;
 
-    // Pass 2: select the most over-provisioned eligible donor that can supply >= 2 receiver chunks.
-    int cold = -1;
-    double cold_surplus = 0.0;
-    for (size_t i = 0; i < ranks.size(); ++i) {
-        if (int(i) == hot) continue;
-        const auto & r = ranks[i];
-        const double miss_share = double(r.decode_misses) / double(total_misses);
-        const double ram_share = double(uint64_t(r.attached) * r.chunk_bytes) / double(total_ram);
-        const double surplus = ram_share - miss_share;
-        const int slack = std::min(max_shift_chunks, int(r.attached) - donor_floor(r));
-        if (r.chunk_bytes > 0 && slack >= 1 &&
-            (uint64_t(slack) * r.chunk_bytes) / rh.chunk_bytes >= 2u &&
-            surplus > cold_surplus) {
-            cold_surplus = surplus;
-            cold = int(i);
+            const auto & rc = ranks[size_t(cold)];
+            const double raw_recv = std::floor(
+                (0.35 * std::min(hot_gap, cold_surplus) * double(total_ram)) / double(rh.chunk_bytes) + 1e-9);
+            if (raw_recv < double(min_ch)) continue;
+            int d_recv = (raw_recv >= double(recv_cap)) ? recv_cap : int(raw_recv);
+            if (uint64_t(d_recv) > cold_max_recv) d_recv = int(cold_max_recv);
+            if (d_recv < min_ch) continue;
+
+            const uint64_t recv_bytes = uint64_t(d_recv) * rh.chunk_bytes;
+            res[size_t(cold)] = -int(recv_bytes / rc.chunk_bytes + ((recv_bytes % rc.chunk_bytes) != 0u ? 1u : 0u));
+            res[size_t(hot)] = d_recv;
+            return res;
         }
-    }
-    if (cold < 0 || cold_surplus < 0.06 - 1e-9) return out;
-
-    const auto & rc = ranks[size_t(cold)];
-    const int recv_cap = std::min({max_shift_chunks, int(rh.max_chunks - rh.attached), vram_pt_cap(rh)});
-    const int donor_cap = std::min(max_shift_chunks, int(rc.attached) - donor_floor(rc));
-
-    const double shift_frac = 0.35 * std::min(hot_gap, cold_surplus);
-    const double raw_recv = std::floor((shift_frac * double(total_ram)) / double(rh.chunk_bytes) + 1e-9);
-    int d_recv = (raw_recv >= double(recv_cap)) ? recv_cap : int(std::max(0.0, raw_recv));
-    if (d_recv < 2) return out;
-
-    const uint64_t max_donor_bytes = uint64_t(donor_cap) * rc.chunk_bytes;
-    const uint64_t max_recv_by_donor = max_donor_bytes / rh.chunk_bytes;
-    if (uint64_t(d_recv) > max_recv_by_donor) {
-        d_recv = int(max_recv_by_donor);
-    }
-    if (d_recv < 2) return out;
-
-    const uint64_t recv_bytes = uint64_t(d_recv) * rh.chunk_bytes;
-    const int d_donor = int(recv_bytes / rc.chunk_bytes + ((recv_bytes % rc.chunk_bytes) != 0u ? 1u : 0u));
-
-    out[size_t(cold)] = -d_donor;
-    out[size_t(hot)] = d_recv;
+        return res;
+    };
+    out = plan_with_min(2);
+    if (std::all_of(out.begin(), out.end(), [](int d) { return d == 0; })) out = plan_with_min(1);
     return out;
 }
 
@@ -1263,7 +1283,7 @@ inline int nemochonk_tier_need_chunks(const std::vector<int> & per_class,
     return int(std::min(need, size_t(std::numeric_limits<int>::max())));
 }
 
-// The RAM tier of one GPU for a file whose experts need more than 60 % of the RAM (#382). It was planned for all of the
+// The RAM tier of a GPU for a file whose experts need more than 60 % of the RAM (#382). It was planned for all of the
 // experts, so those in VRAM were pinned again. It is cut to the chunks the missing experts need plus one, and at least the
 // tier's minimum. `splits`: ways to split a chunk between the expert sizes, first the one in use; the one that needs the
 // fewest chunks is taken. When the missing experts do not fit in `chunks`, nothing changes.

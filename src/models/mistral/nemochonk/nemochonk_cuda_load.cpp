@@ -264,7 +264,8 @@ NemoChonkCuda::NemoChonkCuda(const GgufFile & g, NemoChonkConfig config, uint32_
                              bool prompt_cache, int prefill_int8,
                              NemoChonkDenseQuant dense_quant,
                              SplitFitHint * fit_hint,
-                             int chunk_override, int super_max_override)
+                             int chunk_override, int super_max_override,
+                             std::optional<size_t> host_tier_rank_budget)
     : cfg(std::move(config)), capacity(ctx), lo(int(range.lo)), hi(int(range.hi)),
       tp(std::move(comm)),
       chunk(resolve_and_log_chunk(ctx, chunk_override, cfg.hidden, cfg.n_expert_used)),
@@ -342,7 +343,8 @@ NemoChonkCuda::NemoChonkCuda(const GgufFile & g, NemoChonkConfig config, uint32_
     const auto t_state0 = std::chrono::steady_clock::now();
     bank_keep_free = std::max(keep_free, kNemoChonkMinDecodeReserve);
     allocate_state();
-    const size_t planned_exp = setup_experts(g, expert_budget, bank_keep_free, host_avail, fit_hint);
+    const size_t planned_exp = setup_experts(g, expert_budget, bank_keep_free, host_avail, fit_hint,
+                                             host_tier_rank_budget);
     if (planned_experts) *planned_experts = planned_exp;
     synchronize();
     load_timings.graph_setup_ms = init_ctx_ms +

@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 
 namespace tqllm {
 
@@ -28,7 +29,8 @@ std::unique_ptr<Engine> make_nemochonk_engine(const GgufFile & g, NemoChonkConfi
                                               int prefill_int8 = -1,
                                               NemoChonkDenseQuant dense_quant = NemoChonkDenseQuant::Off,
                                               SplitFitHint * fit_hint = nullptr,
-                                              int chunk_override = 0, int super_max_override = 0);
+                                              int chunk_override = 0, int super_max_override = 0,
+                                              std::optional<size_t> host_tier_rank_budget = std::nullopt);
 
 // Calibrate CPU-lane / DDR / PCIe speeds once before any local rank pins HostTier RAM chunks.
 void nemochonk_calibrate_cpu_lane(Engine & engine);

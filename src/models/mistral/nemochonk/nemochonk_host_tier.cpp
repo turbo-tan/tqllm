@@ -1,6 +1,7 @@
 // HostExpertTier lifecycle, Linux 2 MiB THP chunk allocation, CPU-lane calibration, and
 // cross-rank elastic rebalancing for NemoChonk.
 #include "nemochonk_cuda_impl.hpp"
+#include "nemochonk_host_tier_split.hpp"
 
 #include "auto_drafter.hpp"
 
@@ -124,6 +125,7 @@ void NemoChonkCuda::detach_host_tier_from_bank(const char * what) {
         host_tier_enabled_in_bank = false;
         host_tier_partial_ram = false;
         host_tier_scan_bypass = false;
+        host_tier_near_full = false;
         host_tier_copy_back = false;
         host_tier_discard_pages->store(false, std::memory_order_relaxed);
         bank->set_host_tier(nullptr);
@@ -140,6 +142,7 @@ bool NemoChonkCuda::apply_host_tier_bank_policy(int attached, int before) {
         host_tier_detach_all(*host_tier, host_tier_chunks);
         host_tier_partial_ram = false;
         host_tier_scan_bypass = false;
+        host_tier_near_full = false;
         host_tier_copy_back = false;
         host_tier_discard_pages->store(false, std::memory_order_relaxed);
         if (before > 0) {
@@ -157,10 +160,10 @@ bool NemoChonkCuda::apply_host_tier_bank_policy(int attached, int before) {
     const bool true_partial_ram = tqllm::host_tier_partial_ram(attached_bytes, eff_total_b,
                                                                cb ? eff_vram_b : 0u);
     const bool full_disjoint = nemochonk_host_tier_full_disjoint(attached_bytes, eff_total_b, true_partial_ram);
+    const bool scan_guard_98 = nemochonk_host_tier_scan_guard(attached_bytes, eff_total_b,
+                                                              eff_vram_b, true_partial_ram);
     // The wider guard (up to 98 % coverage) is for FITQ 2.0 / EXL3 files; the others keep the 85 % limit.
-    const bool scan_guard = fitq2_or_x3_experts() ? nemochonk_host_tier_scan_guard(attached_bytes, eff_total_b,
-                                                                                   eff_vram_b, true_partial_ram)
-                                                  : true_partial_ram;
+    const bool scan_guard = fitq2_or_x3_experts() ? scan_guard_98 : true_partial_ram;
     const bool eff_cb = cb || full_disjoint;
     const bool eff_decode_excl = full_disjoint || (true_partial_ram && !cb);
     const bool partial_ram = disjoint_cb || true_partial_ram;
@@ -177,6 +180,7 @@ bool NemoChonkCuda::apply_host_tier_bank_policy(int attached, int before) {
                         /*scan_bypass=*/scan_guard, /*decode_exclusive=*/eff_decode_excl);
     host_tier_partial_ram = partial_ram;
     host_tier_scan_bypass = scan_guard;
+    host_tier_near_full = !scan_guard_98;
     host_tier_copy_back = eff_cb;
     host_tier_discard_pages->store(discard_pages, std::memory_order_relaxed);
     host_tier_enabled_in_bank = true;
@@ -609,6 +613,17 @@ void NemoChonkCuda::rebalance_host_tier_across_ranks() {
     mine.attached = has_tier ? int32_t(host_tier->attached_chunks()) : 0;
     mine.max_chunks = has_tier ? int32_t(host_tier->chunks()) : 0;
     mine.min_viable = has_tier ? int32_t(host_tier_min_viable_chunks) : 0;
+    if (has_tier) {
+        std::vector<int> cur_slots(size_t(n_local_moe), 0);
+        for (int mi = 0; mi < n_local_moe; ++mi) {
+            const bool lent_mi = bank_owner && bank_owner->lent().count(mi) != 0;
+            cur_slots[size_t(mi)] = lent_mi ? 0 : bank->slots(mi);
+        }
+        const bool floor_ok = nemochonk_banks_meet_floor(moe_slot_bytes, cur_slots, moe_floor_slots);
+        nemochonk_apply_rebalance_full_guard(mine, floor_ok ? host_tier_holds_all_chunks : 0,
+                                             floor_ok && host_tier_near_full,
+                                             host_tier_multi_class_estimated);
+    }
     mine.decode_misses = decode_disk_misses;
     mine.chunk_bytes = has_tier ? uint64_t(host_tier->chunk_bytes()) : 0u;
     trim_cuda_mempool();

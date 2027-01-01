@@ -1515,22 +1515,7 @@ private:
                                        const std::vector<size_t> & expert_counts,
                                        bool has_deficit,
                                        int target_chunks) {
-        // Caps only redistribute surplus blocks into peer classes when >= 2 classes exist.
-        // Floor effective deficit at min(32, class_expert_count) blocks so tiny-deficit classes do not cap to
-        // 1 block/chunk and fail downstream minimum-block checks without inflating small outlier classes beyond
-        // their total expert population.
-        if (target_chunks <= 0 || !has_deficit || def_weights.size() <= 1) return {};
-        constexpr size_t kMinClassBlocksFloor = 32u;
-        std::vector<int> caps(def_weights.size(), 0);
-        for (size_t k = 0; k < def_weights.size(); ++k) {
-            if (!def_weights[k]) continue;
-            const size_t pop = (k < expert_counts.size()) ? expert_counts[k] : 0u;
-            const size_t floor_k = (pop > 0u) ? std::min(kMinClassBlocksFloor, pop) : kMinClassBlocksFloor;
-            const size_t eff_def = std::max(def_weights[k], floor_k);
-            const size_t c = 1u + (eff_def - 1u) / size_t(target_chunks);
-            caps[k] = int(std::min<size_t>(c, size_t(std::numeric_limits<int>::max())));
-        }
-        return caps;
+        return host_tier_deficit_class_caps(def_weights, expert_counts, has_deficit, target_chunks);
     }
     // blocks [0, base_blocks) in the base memory, then per_chunk blocks per elastic chunk (at chunk_at inside each chunk)
     struct Class { HostTierIndex index; size_t bytes; char * base; int base_blocks, per_chunk; size_t chunk_at; int layer_count = 0; int expert_count = 0; };

@@ -13,6 +13,7 @@ namespace tqllm {
 struct BankOwnerOps {
     BankLoanOps loan;  // how a bank is released, sized and loaded
     std::function<int(size_t bytes, int floor, bool keep_full)> shrink;  // banks that gave slots back, none below `floor` slots
+    std::function<int(size_t bytes, const std::vector<int> & floor, bool keep_full)> shrink_layers;  // optional per-layer floor shrink
     std::function<int(size_t keep_free)> regrow;                         // banks that grew back towards their plan
     std::function<int(size_t keep_free, const std::vector<int> & skip_layers)> regrow_skip;  // optional regrow skipping lent layers
     std::function<uint64_t()> drops;  // banks freed so far, by any call: loading one bank can push another out
@@ -24,6 +25,9 @@ BankOwnerOps bank_owner_ops(Cache & bank) {
     BankOwnerOps ops;
     ops.loan = bank_loan_ops(bank);
     ops.shrink = [&bank](size_t bytes, int floor, bool keep_full) { return bank.shrink_to_free(bytes, floor, keep_full); };
+    ops.shrink_layers = [&bank](size_t bytes, const std::vector<int> & floor, bool keep_full) {
+        return bank.shrink_to_free(bytes, floor, keep_full);
+    };
     ops.regrow = [&bank](size_t keep_free) { return bank.regrow(keep_free); };
     ops.regrow_skip = [&bank](size_t keep_free, const std::vector<int> & skip) { return bank.regrow(keep_free, skip); };
     ops.drops = [&bank] { return uint64_t(bank.stats().bank_drops); };
@@ -44,6 +48,12 @@ public:
     }
     int shrink(size_t bytes, int floor, bool keep_full = false) {
         return changing([&] { return ops_.shrink(bytes, floor, keep_full); }, [](int n) { return n > 0; });
+    }
+    int shrink(size_t bytes, const std::vector<int> & floor, int fallback_floor, bool keep_full = false) {
+        if (ops_.shrink_layers && !floor.empty()) {
+            return changing([&] { return ops_.shrink_layers(bytes, floor, keep_full); }, [](int n) { return n > 0; });
+        }
+        return shrink(bytes, fallback_floor, keep_full);
     }
     int regrow(size_t keep_free, const std::vector<int> & extra_skip = {}) {
         if (ops_.regrow_skip && (!lent_.empty() || !extra_skip.empty())) {

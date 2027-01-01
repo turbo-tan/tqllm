@@ -17,6 +17,7 @@
 #include "kv_store.hpp"
 #include "moe_dump.hpp"
 #include "nemochonk_cuda.hpp"
+#include "nemochonk_host_tier_split.hpp"
 #include "nemochonk_plan.hpp"
 #include "os_file.hpp"
 #include "spec_runner.hpp"
@@ -48,7 +49,6 @@ namespace tqllm {
 
 inline constexpr int kNemoChonkIdxChunk = 32;  // max rows in dsa_idx_scores (caps 400K scratch to 51 MiB)
 inline constexpr int kNemoChonkVerifyMax = 8;
-inline constexpr size_t kNemoChonkHostTierChunk = size_t(512) << 20;  // 512 MiB elastic chunks
 inline constexpr size_t kNemoChonkMinDecodeReserve = size_t(384) << 20;
 
 void nemochonk_check(cudaError_t status, const char * what);
@@ -172,15 +172,7 @@ struct NemoChonkPinnedDoubleBuffer {
 };
 
 inline size_t gdp_verify_snapshot_bytes_per_layer(const NemoChonkConfig & cfg) {
-    const size_t conv_elems = size_t(cfg.gdp_conv_channels()) * size_t(cfg.gdp_conv_k - 1);
-    const size_t s_elems = size_t(cfg.gdp_n_head) * size_t(cfg.gdp_dk) * size_t(cfg.gdp_dv);
-    const size_t V = size_t(kNemoChonkVerifyMax);
-    const size_t qd = size_t(cfg.gdp_n_head) * size_t(cfg.gdp_dk);
-    const size_t kd = size_t(cfg.gdp_r) * qd;
-    const size_t vd = size_t(cfg.gdp_r) * size_t(cfg.gdp_inner);
-    return (conv_elems + s_elems +
-            V * (qd + kd + vd + size_t(cfg.gdp_n_head) + size_t(cfg.gdp_r) * size_t(cfg.gdp_n_head))) *
-           sizeof(float);
+    return nemochonk_gdp_verify_snapshot_bytes(cfg, kNemoChonkVerifyMax);
 }
 
 struct NemoChonkKv {
@@ -372,7 +364,8 @@ struct NemoChonkCuda final : Engine, MemoryLoans, ChunkedPrefill {
                   bool prompt_cache = true, int prefill_int8 = -1,
                   NemoChonkDenseQuant dense_quant = NemoChonkDenseQuant::Off,
                   SplitFitHint * fit_hint = nullptr,
-                  int chunk_override = 0, int super_max_override = 0);
+                  int chunk_override = 0, int super_max_override = 0,
+                  std::optional<size_t> host_tier_rank_budget = std::nullopt);
     ~NemoChonkCuda() override;
 
     // Engine interface
@@ -792,6 +785,8 @@ struct NemoChonkCuda final : Engine, MemoryLoans, ChunkedPrefill {
     bool host_tier_enabled_in_bank = false;
     bool host_tier_partial_ram = false;
     bool host_tier_scan_bypass = false;
+    bool host_tier_near_full = false;
+    bool host_tier_multi_class_estimated = false;
     bool host_tier_copy_back = false;
     // 0=VRAM-heavy (>=60% VRAM), 1=full-RAM heavy CPU-lane (<60% VRAM), 2=light partial-RAM (>=75% cov), 3=deep NVMe spill
     int cluster_nvme_spill_tier = 0;
@@ -1192,7 +1187,8 @@ struct NemoChonkCuda final : Engine, MemoryLoans, ChunkedPrefill {
     // Setup helpers
     void load_weights(const GgufFile & g);
     size_t setup_experts(const GgufFile & g, size_t budget, size_t keep_free, size_t host_avail,
-                         SplitFitHint * fit_hint = nullptr);
+                         SplitFitHint * fit_hint = nullptr,
+                         std::optional<size_t> host_tier_rank_budget = std::nullopt);
     void detach_host_tier_from_bank(const char * what);
     bool apply_host_tier_bank_policy(int attached, int before);
     void rebalance_host_tier_across_ranks();
