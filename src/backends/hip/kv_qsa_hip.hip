@@ -785,18 +785,23 @@ __global__ void __launch_bounds__(256) volta_prefill_bf16_wmma_k(
     const int n_tile = int(warp & 1u);
     const int k0_base = k_split * 64;
     const int d_warp = int(warp) * 32;
-    const uint4 zero4 = make_uint4(0u, 0u, 0u, 0u);
 
     for (int base = 0; base < key_end; base += kTk) {
-        for (int i = tid; i < kTk * (kD / 8); i += 256) {
-            const int r = i >> 5;
-            const int c8 = (i & 31) << 3;
-            const int pos = base + r;
-            const uint4 v = (pos < key_end)
-                                ? *reinterpret_cast<const uint4 *>(kc + (int64_t(pos) * kv_heads + kv_head) * kD + c8)
-                                : zero4;
-            *reinterpret_cast<uint4 *>(&sKV[r][c8]) = v;
-        }
+        // Keep the guarded zero-initialized load (not a ternary `?: zero4`) so LLVM does not
+        // materialize a private-stack zero vector (`priv=32` / `scratch_store_b128`).
+        auto stage_tile = [&](const __nv_bfloat16 * src) {
+            for (int i = tid; i < kTk * (kD / 8); i += 256) {
+                const int r = i >> 5;
+                const int c8 = (i & 31) << 3;
+                const int pos = base + r;
+                uint4 v = make_uint4(0u, 0u, 0u, 0u);
+                if (pos < key_end) {
+                    v = *reinterpret_cast<const uint4 *>(src + (int64_t(pos) * kv_heads + kv_head) * kD + c8);
+                }
+                *reinterpret_cast<uint4 *>(&sKV[r][c8]) = v;
+            }
+        };
+        stage_tile(kc);
         __syncthreads();
 
         wmma::F32Acc s_acc = wmma::zero_f32();
@@ -836,15 +841,7 @@ __global__ void __launch_bounds__(256) volta_prefill_bf16_wmma_k(
         do_soft(int(warp));
         do_soft(int(warp) + 8);
 
-        for (int i = tid; i < kTk * (kD / 8); i += 256) {
-            const int r = i >> 5;
-            const int c8 = (i & 31) << 3;
-            const int pos = base + r;
-            const uint4 v = (pos < key_end)
-                                ? *reinterpret_cast<const uint4 *>(vc + (int64_t(pos) * kv_heads + kv_head) * kD + c8)
-                                : zero4;
-            *reinterpret_cast<uint4 *>(&sKV[r][c8]) = v;
-        }
+        stage_tile(vc);
         __syncthreads();
 
 #pragma unroll

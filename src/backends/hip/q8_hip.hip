@@ -74,28 +74,13 @@ __global__ void __launch_bounds__(256) dense_requant_q8e_row_k(
 __global__ void __launch_bounds__(256) q8e_dequant_h_k(
     const int8_t * __restrict__ w8, const __half * __restrict__ sc, __half * __restrict__ out, int64_t ngroups
 ) {
-    const bool vec16 = ((reinterpret_cast<uintptr_t>(w8) | reinterpret_cast<uintptr_t>(out)) & 15u) == 0u;
     for (int64_t g = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; g < ngroups;
          g += int64_t(gridDim.x) * blockDim.x) {
         const float s = __half2float(sc[g >> 1]);
-        if (vec16) {
-            const uint4 raw = reinterpret_cast<const uint4 *>(w8)[g];
-            int8_t q[16];
-            std::memcpy(q, &raw, sizeof(q));
-            __align__(16) __half v[16];
+        const int8_t * q = w8 + g * 16;
+        __half * dst = out + g * 16;
 #pragma unroll
-            for (int e = 0; e < 16; ++e) v[e] = __float2half_rn(float(q[e]) * s);
-            uint4 o0, o1;
-            std::memcpy(&o0, v, sizeof(o0));
-            std::memcpy(&o1, v + 8, sizeof(o1));
-            reinterpret_cast<uint4 *>(out)[g * 2] = o0;
-            reinterpret_cast<uint4 *>(out)[g * 2 + 1] = o1;
-        } else {
-            const int8_t * q = w8 + g * 16;
-            __half * dst = out + g * 16;
-#pragma unroll
-            for (int e = 0; e < 16; ++e) dst[e] = __float2half_rn(float(q[e]) * s);
-        }
+        for (int e = 0; e < 16; ++e) dst[e] = __float2half_rn(float(q[e]) * s);
     }
 }
 

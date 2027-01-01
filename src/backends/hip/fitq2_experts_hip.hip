@@ -213,6 +213,7 @@ __global__ void __launch_bounds__(128) fitq2_expert_act_k(
 struct V2ExpertDedupSmem {
     alignas(16) float acc[kDedupCols][kV2SmemStride];
     V2WarpSxBlock sx[8][kDedupCols];
+    int x_tok[kDedupCols];
 };
 
 template<int FixedCode>
@@ -249,7 +250,7 @@ __device__ __forceinline__ void v2_expert_dot_flat_impl(
 template<int FixedCode>
 __device__ __forceinline__ void v2_expert_dot_dedup_impl(
     uint8_t code, const uint32_t * __restrict__ w_base, int rows, int cols_dim, const A8Act & act,
-    const int (&x_tok)[kDedupCols], int cols, int row0, int b0, int b1, uint32_t warp, uint32_t lane,
+    int cols, int row0, int b0, int b1, uint32_t warp, uint32_t lane,
     V2ExpertDedupSmem & smem) {
     const V2TileDecoder<FixedCode> dec(code, lane);
     const uint32_t tw = dec.tile_words();
@@ -270,7 +271,7 @@ __device__ __forceinline__ void v2_expert_dot_dedup_impl(
 #pragma unroll
         for (int c = 0; c < kDedupCols; ++c) {
             if (c >= cols) break;
-            xv[c] = __ldg(x_base + size_t(x_tok[c]) * size_t(words) + b_off);
+            xv[c] = __ldg(x_base + size_t(smem.x_tok[c]) * size_t(words) + b_off);
         }
 #pragma unroll
         for (int c = 0; c < kDedupCols; ++c) {
@@ -302,7 +303,7 @@ __device__ __forceinline__ void v2_expert_dot_dedup_impl(
             if (t == 0u) {
                 float alo = smem.acc[c][r_lo];
                 float ahi = smem.acc[c][r_lo + 8u];
-                dec.fold_pair(alo, ahi, d_lo[c], d_hi[c], act, size_t(x_tok[c]) * size_t(nb) + size_t(b));
+                dec.fold_pair(alo, ahi, d_lo[c], d_hi[c], act, size_t(smem.x_tok[c]) * size_t(nb) + size_t(b));
                 smem.acc[c][r_lo] = alo;
                 smem.acc[c][r_lo + 8u] = ahi;
             }
@@ -416,15 +417,12 @@ __global__ void __launch_bounds__(256) fitq2_expert_dedup_k(
     const int nb = m.cols >> 7;
     const int blk0 = fused ? 0 : int((uint32_t(nb) * uint32_t(split)) >> split_shift);
     const int blk1 = fused ? nb : int((uint32_t(nb) * uint32_t(split + 1)) >> split_shift);
-    const int idx_off = shared ? 2 : (2 + kDedupCols);
-    int x_tok[kDedupCols];
-#pragma unroll
-    for (int c = 0; c < kDedupCols; ++c) {
-        if (c >= cols) break;
-        x_tok[c] = e[idx_off + c];
-    }
-
+    // Stage active token IDs once in LDS so they stay off the SGPR budget across the codec switch
+    // without forcing global reloads inside the K-loop.
     __shared__ V2ExpertDedupSmem smem;
+    if (int(threadIdx.x) < cols) {
+        smem.x_tok[threadIdx.x] = e[(shared ? 2 : (2 + kDedupCols)) + int(threadIdx.x)];
+    }
     if ((lane & 3u) == 0u) {
         const uint32_t r_lo = warp * 16u + (lane >> 2);
 #pragma unroll
@@ -434,11 +432,12 @@ __global__ void __launch_bounds__(256) fitq2_expert_dedup_k(
             smem.acc[c][r_lo + 8u] = 0.f;
         }
     }
+    __syncthreads();
 
     // Hoist the empty-split guard outside the codec switch so blk0/blk1 stay off the SGPR budget across branches.
     if (blk0 < blk1) {
         v2_dispatch_expert_code(hp->code, [&]<int FixedCode>() {
-            v2_expert_dot_dedup_impl<FixedCode>(hp->code, w_base, rows, m.cols, act, x_tok, cols, row0,
+            v2_expert_dot_dedup_impl<FixedCode>(hp->code, w_base, rows, m.cols, act, cols, row0,
                                                 blk0, blk1, warp, lane, smem);
         });
     }
