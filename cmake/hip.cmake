@@ -359,7 +359,12 @@ if(BUILD_TESTING)
   add_test(NAME graph_ownership COMMAND test-graph-ownership)
 
   # Device / runtime tests compiled for all configured HIP targets (run locally on RDNA3/RDNA4 hardware).
-  set_source_files_properties(tests/kv_mem_count.cu tests/graph_runner.cu PROPERTIES LANGUAGE HIP)
+  set_source_files_properties(tests/kv_mem_count.cu tests/graph_runner.cu tests/gumbel_gpu.cu PROPERTIES LANGUAGE HIP)
+
+  add_executable(test-gumbel-gpu tests/gumbel_gpu.cu)
+  target_include_directories(test-gumbel-gpu BEFORE PRIVATE ${TQ_HIP_SHIM})
+  target_link_libraries(test-gumbel-gpu PRIVATE tqllm)
+  add_test(NAME gumbel_gpu COMMAND test-gumbel-gpu)
 
   add_executable(test-kv-mem-count tests/kv_mem_count.cu)
   target_include_directories(test-kv-mem-count BEFORE PRIVATE ${TQ_HIP_SHIM})
@@ -487,7 +492,7 @@ if(BUILD_TESTING)
   add_test(NAME scheduler-vision-release COMMAND test-scheduler-vision release)
 
   list(APPEND TQLLM_BACKEND_GPU_TESTS
-    kv_mem_count graph_runner tp-comm-host tp-comm-inproc hip-device kv-vmm-hip nemochonk-hip q8-hip mxfp8-hip nvfp4-hip
+    gumbel_gpu kv_mem_count graph_runner tp-comm-host tp-comm-inproc hip-device kv-vmm-hip nemochonk-hip q8-hip mxfp8-hip nvfp4-hip
     kquant-hip fitq2-hip ds41-hip kv-qsa-hip flashnext-hip head-fast-hip
     scheduler-vision-encode-failure scheduler-vision-embeddings-failure direct-vision-encode-failure
     direct-stream-vision-encode-failure direct-vision-attachment-failure direct-stream-vision-attachment-failure
