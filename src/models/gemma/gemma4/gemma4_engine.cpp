@@ -174,6 +174,10 @@ struct Gemma4Engine final : OneTokenEngine, MongrelKvInjector {
     };
     std::list<MkGpuCacheEntry> mk_gpu_cache_;
     size_t mk_gpu_cache_bytes_ = 0;
+    MongrelKvGpuCacheLimits mk_gpu_cache_limits_{
+        kMongrelKvGpuCacheMaxEntries, kMongrelKvGpuCacheMaxBytes, kMongrelKvGpuCacheMinFreeBytes};
+    MongrelKvGpuCacheStats mk_gpu_cache_stats_{};
+    int mk_test_fault_ = 0;
 #endif
 
     // Workspace buffers
@@ -1040,6 +1044,47 @@ struct Gemma4Engine final : OneTokenEngine, MongrelKvInjector {
         return caps;
     }
 
+    MongrelKvGpuCacheStats mongrel_kv_gpu_cache_stats() const override {
+#if TQLLM_ENABLE_MONGRELKV
+        MongrelKvGpuCacheStats st = mk_gpu_cache_stats_;
+        st.entries = mk_gpu_cache_.size();
+        st.bytes = mk_gpu_cache_bytes_;
+        return st;
+#else
+        return {};
+#endif
+    }
+
+    void set_mongrel_kv_gpu_cache_limits(const MongrelKvGpuCacheLimits & limits) override {
+#if TQLLM_ENABLE_MONGRELKV
+        mk_gpu_cache_limits_ = limits;
+        if (!mk_gpu_cache_.empty() &&
+            (mk_gpu_cache_.size() > mk_gpu_cache_limits_.max_entries ||
+             mk_gpu_cache_bytes_ > mk_gpu_cache_limits_.max_bytes)) {
+            (void) cudaStreamSynchronize(stream_);
+            (void) cudaGetLastError();
+            while (!mk_gpu_cache_.empty() &&
+                   (mk_gpu_cache_.size() > mk_gpu_cache_limits_.max_entries ||
+                    mk_gpu_cache_bytes_ > mk_gpu_cache_limits_.max_bytes)) {
+                mk_gpu_cache_bytes_ -= mk_gpu_cache_.back().total_bytes;
+                mk_gpu_cache_.pop_back();
+                ++mk_gpu_cache_stats_.evictions;
+            }
+            if (mk_gpu_cache_.empty()) mk_gpu_cache_bytes_ = 0u;
+        }
+#else
+        (void) limits;
+#endif
+    }
+
+    void inject_mongrel_kv_test_fault(int mode) override {
+#if TQLLM_ENABLE_MONGRELKV
+        mk_test_fault_ = mode;
+#else
+        (void) mode;
+#endif
+    }
+
     std::string inject_mongrel_kv(int slot, const MongrelKvVerifiedPage & page) override {
 #if !TQLLM_ENABLE_MONGRELKV
         (void) slot; (void) page;
@@ -1064,6 +1109,7 @@ struct Gemma4Engine final : OneTokenEngine, MongrelKvInjector {
             if (it->key.cache_generation != cur_gen) {
                 mk_gpu_cache_bytes_ -= it->total_bytes;
                 it = mk_gpu_cache_.erase(it);
+                ++mk_gpu_cache_stats_.evictions;
             } else {
                 ++it;
             }
@@ -1103,9 +1149,11 @@ struct Gemma4Engine final : OneTokenEngine, MongrelKvInjector {
             swa_skip_hi_ = 0;
             swa_skip_layer_.clear();
             mk_guard_.disarm();
+            ++mk_gpu_cache_stats_.rollbacks;
         };
 
         // Fast path: hydrated GPU source cache hit (D2D only, zero CPU decode / PCIe H2D).
+        // On hit failure, rollback touched state, evict the failing entry, and fall back to normal hydration.
         for (auto it = mk_gpu_cache_.begin(); it != mk_gpu_cache_.end(); ++it) {
             if (!(it->key == cache_key)) continue;
             if (auto verr = page.verify_pinned_integrity(); !verr.ok()) {
@@ -1115,6 +1163,7 @@ struct Gemma4Engine final : OneTokenEngine, MongrelKvInjector {
             const auto & hit = mk_gpu_cache_.front();
             std::vector<std::tuple<uint16_t, size_t, size_t, size_t>> touched;
             touched.reserve(hit.layers.size());
+            bool hit_ok = false;
             try {
                 for (const auto & sl : hit.layers) {
                     if (sl.layer_id >= kc_.size() || sl.layer_id >= vc_.size()) {
@@ -1130,26 +1179,36 @@ struct Gemma4Engine final : OneTokenEngine, MongrelKvInjector {
                                            sl.v_bytes, cudaMemcpyDeviceToDevice, stream_));
                     }
                 }
+                if (mk_test_fault_ == 2) {
+                    mk_test_fault_ = 0;
+                    throw std::runtime_error("injected Gemma4 GPU cache hit fault");
+                }
                 apply_swa_table(hit.skipped_swa_layers, hit.swa_skip_lo, hit.swa_skip_hi);
                 ck(cudaStreamSynchronize(stream_));
-            } catch (const std::exception & e) {
-                rollback_device_state(touched);
-                return std::string("mongrel_kv_io_error: Gemma4 GPU cache hydrate failed: ") + e.what();
+                cached_.clear();
+                first_ok_ = false;
+                swa_skip_lo_ = hit.swa_skip_lo;
+                swa_skip_hi_ = hit.swa_skip_hi;
+                swa_skip_layer_.assign(hp_.n_layer, 0u);
+                for (uint16_t skipped_id : hit.skipped_swa_layers) {
+                    if (skipped_id < swa_skip_layer_.size()) swa_skip_layer_[skipped_id] = 1u;
+                }
+                mk_guard_.arm(hit.new_position, page.pinned_sha256);
+                ++mk_gpu_cache_stats_.hits;
+                hit_ok = true;
             } catch (...) {
                 rollback_device_state(touched);
-                return "mongrel_kv_io_error: Gemma4 GPU cache hydrate failed";
+                if (!mk_gpu_cache_.empty()) {
+                    mk_gpu_cache_bytes_ -= mk_gpu_cache_.front().total_bytes;
+                    mk_gpu_cache_.pop_front();
+                    ++mk_gpu_cache_stats_.evictions;
+                }
+                ++mk_gpu_cache_stats_.hit_fallbacks;
             }
-            cached_.clear();
-            first_ok_ = false;
-            swa_skip_lo_ = hit.swa_skip_lo;
-            swa_skip_hi_ = hit.swa_skip_hi;
-            swa_skip_layer_.assign(hp_.n_layer, 0u);
-            for (uint16_t skipped_id : hit.skipped_swa_layers) {
-                if (skipped_id < swa_skip_layer_.size()) swa_skip_layer_[skipped_id] = 1u;
-            }
-            mk_guard_.arm(hit.new_position, page.pinned_sha256);
-            return {};
+            if (hit_ok) return {};
+            break;
         }
+        ++mk_gpu_cache_stats_.misses;
 
         MkkvTargetContract contract;
         contract.context_length = context_;
@@ -1211,6 +1270,10 @@ struct Gemma4Engine final : OneTokenEngine, MongrelKvInjector {
                     ck(cudaMemcpyAsync(v_dst, sl.v_bf16_raw(), v_bytes, cudaMemcpyHostToDevice, stream_));
                 }
             }
+            if (mk_test_fault_ == 1) {
+                mk_test_fault_ = 0;
+                throw std::runtime_error("injected Gemma4 device upload fault");
+            }
             apply_swa_table(plan.skipped_swa_layers, plan.swa_skip_lo, plan.swa_skip_hi);
             ck(cudaStreamSynchronize(stream_));
         } catch (const std::exception & e) {
@@ -1223,50 +1286,58 @@ struct Gemma4Engine final : OneTokenEngine, MongrelKvInjector {
 
         // Best-effort populate bounded GPU hydrated source cache via D2D copy when VRAM headroom permits.
         // Keep `ce` declared outside try so any in-flight D2D copies on `stream_` drain before destruction on throw.
-        if (total_upload_bytes > 0u && total_upload_bytes <= kMongrelKvGpuCacheMaxBytes &&
-            tqllm::device_free_bytes() > total_upload_bytes + kMongrelKvGpuCacheMinFreeBytes) {
-            MkGpuCacheEntry ce;
-            try {
-                while (!mk_gpu_cache_.empty() &&
-                       (mk_gpu_cache_.size() >= kMongrelKvGpuCacheMaxEntries ||
-                        mk_gpu_cache_bytes_ + total_upload_bytes > kMongrelKvGpuCacheMaxBytes)) {
-                    mk_gpu_cache_bytes_ -= mk_gpu_cache_.back().total_bytes;
-                    mk_gpu_cache_.pop_back();
-                }
-                ce.key = cache_key;
-                ce.new_position = plan.new_position;
-                ce.swa_skip_lo = plan.swa_skip_lo;
-                ce.swa_skip_hi = plan.swa_skip_hi;
-                ce.skipped_swa_layers = plan.skipped_swa_layers;
-                ce.total_bytes = total_upload_bytes;
-                ce.layers.reserve(plan.layers.size());
-                for (const auto & sl : plan.layers) {
-                    const size_t row_elems = static_cast<size_t>(sl.n_kv_heads) * static_cast<size_t>(sl.head_dim);
-                    const size_t offset_elems = static_cast<size_t>(plan.pos_offset) * row_elems;
-                    MkGpuLayerSlab slab;
-                    slab.layer_id = sl.layer_id;
-                    slab.offset_elems = offset_elems;
-                    slab.k_bytes = sl.k_bf16_bytes();
-                    slab.v_bytes = sl.v_bf16_bytes();
-                    slab.k = DevBuf(slab.k_bytes);
-                    slab.v = DevBuf(slab.v_bytes);
-                    ce.layers.push_back(std::move(slab));
-                    auto & dst = ce.layers.back();
-                    if (dst.k_bytes > 0u) {
-                        ck(cudaMemcpyAsync(dst.k.p, kc_[sl.layer_id].as<uint16_t>() + offset_elems,
-                                           dst.k_bytes, cudaMemcpyDeviceToDevice, stream_));
+        if (total_upload_bytes > 0u && mk_gpu_cache_limits_.max_entries > 0u &&
+            total_upload_bytes <= mk_gpu_cache_limits_.max_bytes) {
+            const size_t free_b = tqllm::device_free_bytes();
+            const bool has_headroom =
+                free_b > total_upload_bytes && (free_b - total_upload_bytes) > mk_gpu_cache_limits_.min_free_bytes;
+            if (!has_headroom) {
+                ++mk_gpu_cache_stats_.headroom_skips;
+            } else {
+                MkGpuCacheEntry ce;
+                try {
+                    while (!mk_gpu_cache_.empty() &&
+                           (mk_gpu_cache_.size() >= mk_gpu_cache_limits_.max_entries ||
+                            mk_gpu_cache_bytes_ + total_upload_bytes > mk_gpu_cache_limits_.max_bytes)) {
+                        mk_gpu_cache_bytes_ -= mk_gpu_cache_.back().total_bytes;
+                        mk_gpu_cache_.pop_back();
+                        ++mk_gpu_cache_stats_.evictions;
                     }
-                    if (dst.v_bytes > 0u) {
-                        ck(cudaMemcpyAsync(dst.v.p, vc_[sl.layer_id].as<uint16_t>() + offset_elems,
-                                           dst.v_bytes, cudaMemcpyDeviceToDevice, stream_));
+                    ce.key = cache_key;
+                    ce.new_position = plan.new_position;
+                    ce.swa_skip_lo = plan.swa_skip_lo;
+                    ce.swa_skip_hi = plan.swa_skip_hi;
+                    ce.skipped_swa_layers = plan.skipped_swa_layers;
+                    ce.total_bytes = total_upload_bytes;
+                    ce.layers.reserve(plan.layers.size());
+                    for (const auto & sl : plan.layers) {
+                        const size_t row_elems = static_cast<size_t>(sl.n_kv_heads) * static_cast<size_t>(sl.head_dim);
+                        const size_t offset_elems = static_cast<size_t>(plan.pos_offset) * row_elems;
+                        MkGpuLayerSlab slab;
+                        slab.layer_id = sl.layer_id;
+                        slab.offset_elems = offset_elems;
+                        slab.k_bytes = sl.k_bf16_bytes();
+                        slab.v_bytes = sl.v_bf16_bytes();
+                        slab.k = DevBuf(slab.k_bytes);
+                        slab.v = DevBuf(slab.v_bytes);
+                        ce.layers.push_back(std::move(slab));
+                        auto & dst = ce.layers.back();
+                        if (dst.k_bytes > 0u) {
+                            ck(cudaMemcpyAsync(dst.k.p, kc_[sl.layer_id].as<uint16_t>() + offset_elems,
+                                               dst.k_bytes, cudaMemcpyDeviceToDevice, stream_));
+                        }
+                        if (dst.v_bytes > 0u) {
+                            ck(cudaMemcpyAsync(dst.v.p, vc_[sl.layer_id].as<uint16_t>() + offset_elems,
+                                               dst.v_bytes, cudaMemcpyDeviceToDevice, stream_));
+                        }
                     }
+                    ck(cudaStreamSynchronize(stream_));
+                    mk_gpu_cache_.push_front(std::move(ce));
+                    mk_gpu_cache_bytes_ += mk_gpu_cache_.front().total_bytes;
+                } catch (...) {
+                    (void) cudaStreamSynchronize(stream_);
+                    (void) cudaGetLastError();
                 }
-                ck(cudaStreamSynchronize(stream_));
-                mk_gpu_cache_.push_front(std::move(ce));
-                mk_gpu_cache_bytes_ += mk_gpu_cache_.front().total_bytes;
-            } catch (...) {
-                (void) cudaStreamSynchronize(stream_);
-                (void) cudaGetLastError();
             }
         }
 
@@ -1339,38 +1410,31 @@ struct Gemma4Engine final : OneTokenEngine, MongrelKvInjector {
             return f;
         };
 
-        // Pre-allocate host D2H buffers before queueing async copies, and drain `stream_`
-        // before unwinding if any transfer fails so in-flight DMA never writes to freed vectors.
-        std::vector<std::vector<uint16_t>> h_k_all(selected_layers.size());
-        std::vector<std::vector<uint16_t>> h_v_all(selected_layers.size());
-        for (size_t idx = 0; idx < selected_layers.size(); ++idx) {
-            const uint32_t il = selected_layers[idx];
-            const auto & L = layers_[il];
-            const size_t n_elems = static_cast<size_t>(n_tokens) * L.n_head_kv * L.head_dim;
-            h_k_all[idx].resize(n_elems);
-            h_v_all[idx].resize(n_elems);
-        }
-        try {
-            for (size_t idx = 0; idx < selected_layers.size(); ++idx) {
-                const uint32_t il = selected_layers[idx];
-                const size_t n_elems = h_k_all[idx].size();
-                if (n_elems == 0u) continue;
-                ck(cudaMemcpyAsync(h_k_all[idx].data(), kc_[il].as<uint16_t>(), n_elems * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream_));
-                ck(cudaMemcpyAsync(h_v_all[idx].data(), vc_[il].as<uint16_t>(), n_elems * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream_));
-            }
-            ck(cudaStreamSynchronize(stream_));
-        } catch (...) {
-            (void) cudaStreamSynchronize(stream_);
-            (void) cudaGetLastError();
-            throw;
-        }
-
+        // Reuse a single per-layer BF16 host staging pair to keep host RAM O(1 layer),
+        // with an RAII stream drain guard declared after `h_k`/`h_v` so any in-flight D2H
+        // transfer completes before host buffers unwind on exception.
         std::vector<MkkvExportLayer> export_layers;
         export_layers.reserve(selected_layers.size());
-        for (size_t idx = 0; idx < selected_layers.size(); ++idx) {
-            const uint32_t il = selected_layers[idx];
+        std::vector<uint16_t> h_k, h_v;
+        struct StreamDrainGuard {
+            cudaStream_t s;
+            ~StreamDrainGuard() noexcept {
+                if (s) {
+                    (void) cudaStreamSynchronize(s);
+                    (void) cudaGetLastError();
+                }
+            }
+        } drain{stream_};
+        for (uint32_t il : selected_layers) {
             const auto & L = layers_[il];
-            const size_t n_elems = h_k_all[idx].size();
+            const size_t n_elems = static_cast<size_t>(n_tokens) * L.n_head_kv * L.head_dim;
+            h_k.resize(n_elems);
+            h_v.resize(n_elems);
+            if (n_elems > 0u) {
+                ck(cudaMemcpyAsync(h_k.data(), kc_[il].as<uint16_t>(), n_elems * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream_));
+                ck(cudaMemcpyAsync(h_v.data(), vc_[il].as<uint16_t>(), n_elems * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream_));
+                ck(cudaStreamSynchronize(stream_));
+            }
             MkkvExportLayer el;
             el.layer_id = static_cast<uint16_t>(il);
             el.is_global = !L.is_swa;
@@ -1379,8 +1443,8 @@ struct Gemma4Engine final : OneTokenEngine, MongrelKvInjector {
             el.k_f32.resize(n_elems);
             el.v_f32.resize(n_elems);
             for (size_t i = 0; i < n_elems; ++i) {
-                el.k_f32[i] = bf16_to_f32(h_k_all[idx][i]);
-                el.v_f32[i] = bf16_to_f32(h_v_all[idx][i]);
+                el.k_f32[i] = bf16_to_f32(h_k[i]);
+                el.v_f32[i] = bf16_to_f32(h_v[i]);
             }
             export_layers.push_back(std::move(el));
         }

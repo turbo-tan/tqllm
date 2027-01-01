@@ -81,7 +81,20 @@ struct FnServe {
     tqllm::StripedCopy mk_upload_;
     std::list<MkGpuCacheEntry> mk_gpu_cache_;
     size_t mk_gpu_cache_bytes_ = 0;
+    tqllm::MongrelKvGpuCacheLimits mk_gpu_cache_limits_{
+        tqllm::kMongrelKvGpuCacheMaxEntries, tqllm::kMongrelKvGpuCacheMaxBytes, tqllm::kMongrelKvGpuCacheMinFreeBytes};
+    tqllm::MongrelKvGpuCacheStats mk_gpu_cache_stats_{};
+    int mk_test_fault_ = 0;
 #endif
+    struct LastPlanDiag {
+        bool planned = false;
+        bool from_budget = false;
+        size_t room = 0;
+        size_t have = 0;
+        int chunk = 0;
+        int block = 0;
+    };
+    LastPlanDiag last_plan_diag_{};
     ~FnServe() {
 #if TQLLM_ENABLE_MONGRELKV
         mk_gpu_cache_.clear();
@@ -271,11 +284,20 @@ class FlashNextEngine final : public tqllm::Engine, public tqllm::ConversationSt
     bool park_out(bool consume_slot = false) { return park_out(S(), consume_slot); }
     // Park or release idle done_ slots LRU-first while short_now(fr) > 0; returns updated device_free_bytes().
     size_t reclaim_idle_cached_slots(size_t fr, const std::function<size_t(size_t)> & short_now);
+    size_t mk_gpu_cache_bytes() const noexcept;
+    size_t reclaim_mk_gpu_cache(size_t target_bytes = SIZE_MAX);
+    void reclaim_mk_gpu_cache_for_plan(size_t plan_need, size_t headroom, size_t extra_free);
+    void make_prefill_room(size_t short_bytes);
     void park_note(const char * what, tqllm::ConversationStateStore::Put put) const;
 public:
+    FnServe::LastPlanDiag last_plan_diag() const noexcept { return f_.last_plan_diag_; }
+    size_t plan_budget() const noexcept { return f_.plan_budget; }
     tqllm::ConversationStates * conversation_states() override { return this; }
     tqllm::MongrelKvInjector * mongrel_kv_injector() override;
     tqllm::MongrelKvCapabilities mongrel_kv_capabilities() const override;
+    tqllm::MongrelKvGpuCacheStats mongrel_kv_gpu_cache_stats() const override;
+    void set_mongrel_kv_gpu_cache_limits(const tqllm::MongrelKvGpuCacheLimits & limits) override;
+    void inject_mongrel_kv_test_fault(int mode) override;
     std::string inject_mongrel_kv(int slot, const tqllm::MongrelKvVerifiedPage & page) override;
     void clear_mongrel_kv(int slot) noexcept override;
     void set_cache_salt(int slot, const std::string & salt) override;

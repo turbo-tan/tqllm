@@ -647,6 +647,25 @@ struct MongrelKvCapabilities {
     std::vector<uint32_t> recr_layers;
 };
 
+// Read-only per-engine GPU hydrated source cache counters (identical layout regardless of TQLLM_ENABLE_MONGRELKV).
+struct MongrelKvGpuCacheStats {
+    uint64_t hits = 0;
+    uint64_t misses = 0;
+    uint64_t evictions = 0;
+    uint64_t headroom_skips = 0;
+    uint64_t hit_fallbacks = 0;
+    uint64_t rollbacks = 0;
+    size_t entries = 0;
+    size_t bytes = 0;
+};
+
+// Bounded GPU hydrated source cache capacity & VRAM headroom policy (defaults match mongrelkv_cache.hpp constants).
+struct MongrelKvGpuCacheLimits {
+    size_t max_entries = 8u;
+    size_t max_bytes = 512u * 1024u * 1024u;
+    size_t min_free_bytes = 1024u * 1024u * 1024u;
+};
+
 // Permute Qwen4 GDN V-heads between HF grouped (`qh * (nv/nk) + v`) and GGUF tiled (`v * nk + qh`)
 // ordering for both recurrent state `[nv, dv, dk]` and conv1d state `[dconv-1, 2*nk*dk + nv*dv]`.
 MongrelKvError permute_gdn_state_v_heads(

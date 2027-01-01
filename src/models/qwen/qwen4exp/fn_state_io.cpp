@@ -11,6 +11,7 @@
 #include "conversation_state.hpp"
 #include "device_free_cuda.hpp"
 #include "memory_plan.hpp"
+#include "prefill_plan.hpp"
 #include "qsa_host_pool.hpp"
 
 #include <cstdlib>
@@ -533,6 +534,134 @@ tqllm::MongrelKvCapabilities FlashNextEngine::mongrel_kv_capabilities() const {
     return caps;
 }
 
+tqllm::MongrelKvGpuCacheStats FlashNextEngine::mongrel_kv_gpu_cache_stats() const {
+#if TQLLM_ENABLE_MONGRELKV
+    tqllm::MongrelKvGpuCacheStats st = f_.mk_gpu_cache_stats_;
+    st.entries = f_.mk_gpu_cache_.size();
+    st.bytes = f_.mk_gpu_cache_bytes_;
+    return st;
+#else
+    return {};
+#endif
+}
+
+void FlashNextEngine::set_mongrel_kv_gpu_cache_limits(const tqllm::MongrelKvGpuCacheLimits & limits) {
+#if TQLLM_ENABLE_MONGRELKV
+    const auto lk = ep_lock();
+    f_.mk_gpu_cache_limits_ = limits;
+    if (!f_.mk_gpu_cache_.empty() &&
+        (f_.mk_gpu_cache_.size() > f_.mk_gpu_cache_limits_.max_entries ||
+         f_.mk_gpu_cache_bytes_ > f_.mk_gpu_cache_limits_.max_bytes)) {
+        (void) cudaDeviceSynchronize();
+        while (!f_.mk_gpu_cache_.empty() &&
+               (f_.mk_gpu_cache_.size() > f_.mk_gpu_cache_limits_.max_entries ||
+                f_.mk_gpu_cache_bytes_ > f_.mk_gpu_cache_limits_.max_bytes)) {
+            f_.mk_gpu_cache_bytes_ -= f_.mk_gpu_cache_.back().total_device_bytes;
+            f_.mk_gpu_cache_.pop_back();
+            ++f_.mk_gpu_cache_stats_.evictions;
+        }
+        if (f_.mk_gpu_cache_.empty()) f_.mk_gpu_cache_bytes_ = 0u;
+        (void) cudaDeviceSynchronize();
+        (void) tqllm::trim_device_pool();
+        (void) cudaGetLastError();
+    }
+#else
+    (void) limits;
+#endif
+}
+
+void FlashNextEngine::inject_mongrel_kv_test_fault(int mode) {
+#if TQLLM_ENABLE_MONGRELKV
+    const auto lk = ep_lock();
+    f_.mk_test_fault_ = mode;
+#else
+    (void) mode;
+#endif
+}
+
+size_t FlashNextEngine::mk_gpu_cache_bytes() const noexcept {
+#if TQLLM_ENABLE_MONGRELKV
+    return f_.mk_gpu_cache_bytes_;
+#else
+    return 0u;
+#endif
+}
+
+size_t FlashNextEngine::reclaim_mk_gpu_cache(size_t target_bytes) {
+#if !TQLLM_ENABLE_MONGRELKV
+    (void) target_bytes;
+    return 0u;
+#else
+    if (f_.mk_gpu_cache_.empty() || target_bytes == 0u) return 0u;
+    size_t freed = 0u;
+    ck(cudaDeviceSynchronize());
+    while (!f_.mk_gpu_cache_.empty() && freed < target_bytes) {
+        const size_t entry_bytes = f_.mk_gpu_cache_.back().total_device_bytes;
+        f_.mk_gpu_cache_bytes_ -= entry_bytes;
+        freed += entry_bytes;
+        ++f_.mk_gpu_cache_stats_.evictions;
+        f_.mk_gpu_cache_.pop_back();
+    }
+    if (f_.mk_gpu_cache_.empty()) f_.mk_gpu_cache_bytes_ = 0u;
+    ck(cudaDeviceSynchronize());
+    ck(tqllm::trim_device_pool());
+    return freed;
+#endif
+}
+
+void FlashNextEngine::reclaim_mk_gpu_cache_for_plan(size_t plan_need, size_t headroom, size_t extra_free) {
+#if !TQLLM_ENABLE_MONGRELKV
+    (void) plan_need; (void) headroom; (void) extra_free;
+#else
+    if (f_.mk_gpu_cache_.empty()) return;
+    const size_t fr = tqllm::device_free_bytes();
+    const size_t avail = tqllm::prefill_add_sat(fr, extra_free);
+    const size_t want_need = tqllm::prefill_add_sat(plan_need, headroom);
+    if (avail < want_need) {
+        (void) reclaim_mk_gpu_cache(want_need - avail);
+    }
+#endif
+}
+
+void FlashNextEngine::make_prefill_room(size_t short_bytes) {
+    const auto free_now = [] { return tqllm::device_free_bytes(); };
+    const size_t before = free_now();
+    if (mk_gpu_cache_bytes() > 0u) {
+        (void) reclaim_mk_gpu_cache(SIZE_MAX);
+        if (free_now() >= before + short_bytes) return;
+    }
+    if (f_.cp->gpu_embd_bytes() > 0u) {
+        (void) release_gpu_embd_if_loaded("prefill plan room");
+        if (free_now() >= before + short_bytes) return;
+    }
+    size_t moved = 0;
+    for (auto & sl : slots_)
+        if (&sl != &S() && sl.done_ && sl.model_) moved += sl.model_->kv_to_host(tqllm::flashnext::kKeptKvKeepRows);
+    if (free_now() < before + short_bytes && f_.cp->fp8_device_bytes() > 0u) {
+        ck(cudaDeviceSynchronize());
+        if (f_.cp->release_fp8_all() > 0u) ++f_.cp->rt.kv_epoch;
+        f_.cp->rt.fp8_plan = {};
+        ck(tqllm::trim_device_pool());
+    }
+    if (free_now() < before + short_bytes) {
+        const size_t g0 = free_now();
+        const bool had = release_host_gathers();
+        if (had) {
+            ++f_.cp->rt.bank_epoch; ++f_.cp->rt.kv_epoch;
+            ck(tqllm::trim_device_pool());
+            std::fprintf(stderr, "tqllm: prefill plan %zu MB short: host K/V gathers released, %+.0f MB free\n",
+                         short_bytes >> 20, (double(free_now()) - double(g0)) / 1048576.0);
+        }
+    }
+    if (moved) {
+        ++f_.cp->rt.kv_epoch;
+        ck(cudaDeviceSynchronize()); ck(tqllm::trim_device_pool());
+        const size_t after = free_now();
+        std::fprintf(stderr, "tqllm: prefill plan %zu MB short: kept conversations' old positions to host memory, %+.0f MB free (%.0f MB moved)\n",
+                     short_bytes >> 20, (double(after) - double(before)) / 1048576.0, moved / 1048576.0);
+    }
+}
+
 std::string FlashNextEngine::inject_mongrel_kv(int slot, const tqllm::MongrelKvVerifiedPage & page) {
 #if !TQLLM_ENABLE_MONGRELKV
     (void) slot; (void) page;
@@ -581,18 +710,30 @@ std::string FlashNextEngine::inject_mongrel_kv(int slot, const tqllm::MongrelKvV
                                (static_cast<uint64_t>(cp.state_dim) << 4u) ^
                                (cp.run.gdn_state_f16 ? 1ull : 0ull);
     const uint64_t cur_gen = page.cache_generation;
-    for (auto it = f_.mk_gpu_cache_.begin(); it != f_.mk_gpu_cache_.end(); ) {
-        if (it->key.cache_generation != cur_gen) {
-            f_.mk_gpu_cache_bytes_ -= it->total_device_bytes;
-            it = f_.mk_gpu_cache_.erase(it);
-        } else {
-            ++it;
+    const bool any_stale_gen = std::any_of(
+        f_.mk_gpu_cache_.begin(), f_.mk_gpu_cache_.end(),
+        [cur_gen](const FnServe::MkGpuCacheEntry & e) { return e.key.cache_generation != cur_gen; });
+    if (any_stale_gen) {
+        ck(cudaDeviceSynchronize());
+        for (auto it = f_.mk_gpu_cache_.begin(); it != f_.mk_gpu_cache_.end(); ) {
+            if (it->key.cache_generation != cur_gen) {
+                f_.mk_gpu_cache_bytes_ -= it->total_device_bytes;
+                it = f_.mk_gpu_cache_.erase(it);
+                ++f_.mk_gpu_cache_stats_.evictions;
+            } else {
+                ++it;
+            }
         }
+        if (f_.mk_gpu_cache_.empty()) f_.mk_gpu_cache_bytes_ = 0u;
+        ck(cudaDeviceSynchronize());
+        ck(tqllm::trim_device_pool());
     }
     const tqllm::MongrelKvGpuCacheKey cache_key =
         tqllm::MongrelKvGpuCacheKey::from_verified(page, slot_context(), geom_hash, cur_gen);
 
     // Fast path: bounded GPU hydrated source cache hit (skips 40L MHSP decode, 30L V-head permute, FP16 pack, and H2D).
+    // On hit failure (e.g. OOM while cached slabs hold VRAM), evict the failing MRU entry, trim the pool,
+    // and fall back cleanly to normal miss hydration instead of wedging repeated requests on the failing hit.
     for (auto it = f_.mk_gpu_cache_.begin(); it != f_.mk_gpu_cache_.end(); ++it) {
         if (!(it->key == cache_key)) continue;
         if (auto verr = page.verify_pinned_integrity(); !verr.ok()) {
@@ -605,6 +746,7 @@ std::string FlashNextEngine::inject_mongrel_kv(int slot, const tqllm::MongrelKvV
             size_t(slot_context()),
             std::max<size_t>(tqllm::flashnext::cached_sequence_rows(size_t(p), 0, size_t(slot_context())),
                              size_t(p) + 256u));
+        bool hit_ok = false;
         try {
             reset_slot_for_mk();
             s.model_ = std::make_unique<DecodeModel>(cp, *f_.fixtures, *f_.cache, rows);
@@ -666,6 +808,10 @@ std::string FlashNextEngine::inject_mongrel_kv(int slot, const tqllm::MongrelKvV
                 ple_dst = std::make_unique<Device<float>>(hit.ple_conv->count);
                 ck(cudaMemcpyAsync(ple_dst->p, hit.ple_conv->p, hit.ple_bytes, cudaMemcpyDeviceToDevice, st));
             }
+            if (f_.mk_test_fault_ == 2) {
+                f_.mk_test_fault_ = 0;
+                throw std::runtime_error("injected Flash-Next GPU cache hit fault");
+            }
             std::vector<int32_t> tok_i32(hit.tok_hist.size());
             for (size_t i = 0; i < hit.tok_hist.size(); ++i) tok_i32[i] = int32_t(hit.tok_hist[i]);
             m.history.assign(std::move(tok_i32));
@@ -676,15 +822,8 @@ std::string FlashNextEngine::inject_mongrel_kv(int slot, const tqllm::MongrelKvV
             s.mk_no_spec_ = true;
             s.cache_salt_ = page.isolation_salt;
             s.mk_tok_hist_ = hit.tok_hist;
-            return {};
-        } catch (const std::exception & e) {
-            (void) cudaDeviceSynchronize();
-            (void) cudaGetLastError();
-            s.model_.reset();
-            s.mk_no_spec_ = false;
-            s.mk_guard_.disarm();
-            s.mk_tok_hist_.clear();
-            return std::string("mongrel_kv_invalid: Flash-Next MHSP GPU cache hydrate failed: ") + e.what();
+            ++f_.mk_gpu_cache_stats_.hits;
+            hit_ok = true;
         } catch (...) {
             (void) cudaDeviceSynchronize();
             (void) cudaGetLastError();
@@ -692,9 +831,22 @@ std::string FlashNextEngine::inject_mongrel_kv(int slot, const tqllm::MongrelKvV
             s.mk_no_spec_ = false;
             s.mk_guard_.disarm();
             s.mk_tok_hist_.clear();
-            return "mongrel_kv_invalid: Flash-Next MHSP GPU cache hydrate failed";
+            if (!f_.mk_gpu_cache_.empty()) {
+                f_.mk_gpu_cache_bytes_ -= f_.mk_gpu_cache_.front().total_device_bytes;
+                f_.mk_gpu_cache_.pop_front();
+                ++f_.mk_gpu_cache_stats_.evictions;
+            }
+            if (f_.mk_gpu_cache_.empty()) f_.mk_gpu_cache_bytes_ = 0u;
+            ++f_.mk_gpu_cache_stats_.hit_fallbacks;
+            ++f_.mk_gpu_cache_stats_.rollbacks;
+            (void) cudaDeviceSynchronize();
+            (void) tqllm::trim_device_pool();
+            (void) cudaGetLastError();
         }
+        if (hit_ok) return {};
+        break;
     }
+    ++f_.mk_gpu_cache_stats_.misses;
 
     // Phase 1: dynamically build target contract from loaded checkpoint and stage on host (zero GPU mutation on error).
     tqllm::MhspTargetContract contract;
@@ -896,6 +1048,10 @@ std::string FlashNextEngine::inject_mongrel_kv(int slot, const tqllm::MongrelKvV
                        st, "qwen4 mongrelkv ple upload");
         }
 
+        if (f_.mk_test_fault_ == 1) {
+            f_.mk_test_fault_ = 0;
+            throw std::runtime_error("injected Flash-Next MHSP upload fault");
+        }
         std::vector<int32_t> tok_i32(plan.tok_hist.size());
         for (size_t i = 0; i < plan.tok_hist.size(); ++i) tok_i32[i] = int32_t(plan.tok_hist[i]);
         m.history.assign(std::move(tok_i32));
@@ -904,87 +1060,95 @@ std::string FlashNextEngine::inject_mongrel_kv(int slot, const tqllm::MongrelKvV
 
         // Best-effort populate bounded GPU hydrated source cache via D2D copies when VRAM headroom permits.
         // Keep `ce` declared outside try so any in-flight D2D copies on `st` drain before destruction on throw.
-        if (total_upload_bytes > 0u && total_upload_bytes <= tqllm::kMongrelKvGpuCacheMaxBytes &&
-            tqllm::device_free_bytes() > total_upload_bytes + tqllm::kMongrelKvGpuCacheMinFreeBytes) {
-            FnServe::MkGpuCacheEntry ce;
-            try {
-                while (!f_.mk_gpu_cache_.empty() &&
-                       (f_.mk_gpu_cache_.size() >= tqllm::kMongrelKvGpuCacheMaxEntries ||
-                        f_.mk_gpu_cache_bytes_ + total_upload_bytes > tqllm::kMongrelKvGpuCacheMaxBytes)) {
-                    f_.mk_gpu_cache_bytes_ -= f_.mk_gpu_cache_.back().total_device_bytes;
-                    f_.mk_gpu_cache_.pop_back();
+        if (total_upload_bytes > 0u && f_.mk_gpu_cache_limits_.max_entries > 0u &&
+            total_upload_bytes <= f_.mk_gpu_cache_limits_.max_bytes) {
+            const size_t free_b = tqllm::device_free_bytes();
+            const bool has_headroom =
+                free_b > total_upload_bytes && (free_b - total_upload_bytes) > f_.mk_gpu_cache_limits_.min_free_bytes;
+            if (!has_headroom) {
+                ++f_.mk_gpu_cache_stats_.headroom_skips;
+            } else {
+                FnServe::MkGpuCacheEntry ce;
+                try {
+                    while (!f_.mk_gpu_cache_.empty() &&
+                           (f_.mk_gpu_cache_.size() >= f_.mk_gpu_cache_limits_.max_entries ||
+                            f_.mk_gpu_cache_bytes_ + total_upload_bytes > f_.mk_gpu_cache_limits_.max_bytes)) {
+                        f_.mk_gpu_cache_bytes_ -= f_.mk_gpu_cache_.back().total_device_bytes;
+                        f_.mk_gpu_cache_.pop_back();
+                        ++f_.mk_gpu_cache_stats_.evictions;
+                    }
+                    ce.key = cache_key;
+                    ce.n_pos = p;
+                    ce.tok_hist = plan.tok_hist;
+                    ce.total_device_bytes = total_upload_bytes;
+                    ce.qsa.reserve(contract.n_qsa);
+                    for (const auto & sl : plan.layers) {
+                        if (sl.layer_type != 2u) continue;
+                        const AttentionState & a = m.att[sl.layer_id];
+                        FnServe::MkQsaGpuSlab qs;
+                        qs.layer_id = sl.layer_id;
+                        qs.k_bytes = sl.k_bf16_bytes();
+                        qs.v_bytes = sl.v_bf16_bytes();
+                        qs.k = std::make_unique<Device<uint16_t>>(qs.k_bytes / sizeof(uint16_t));
+                        qs.v = std::make_unique<Device<uint16_t>>(qs.v_bytes / sizeof(uint16_t));
+                        for (const auto & [lid, raw_slot] : qsa_idx_map) {
+                            if (lid != sl.layer_id) continue;
+                            qs.has_indexer = true;
+                            const auto qsa_args = tqllm::mhsp_qsa_import_args(
+                                !sl.idx_pooled.empty(), sl.idx_n_pooled, p, kQsaRatio);
+                            qs.normalized_blocks = qsa_args.normalized_blocks;
+                            qs.pass_pooled = qsa_args.pass_pooled;
+                            qs.pass_normalized = qsa_args.pass_normalized;
+                            qs.idx_raw_host = idx_raw_keep[raw_slot];
+                            qs.idx_pooled_host = sl.idx_pooled;
+                            break;
+                        }
+                        ce.qsa.push_back(std::move(qs));
+                        auto & dst = ce.qsa.back();
+                        if (dst.k_bytes > 0u) {
+                            ck(cudaMemcpyAsync(dst.k->p, a.k->p, dst.k_bytes, cudaMemcpyDeviceToDevice, st));
+                        }
+                        if (dst.v_bytes > 0u) {
+                            ck(cudaMemcpyAsync(dst.v->p, a.v->p, dst.v_bytes, cudaMemcpyDeviceToDevice, st));
+                        }
+                    }
+                    ce.gdn.reserve(gdn_host.size());
+                    for (const auto & gh : gdn_host) {
+                        const auto & rs = m.rec[gh.layer_id];
+                        FnServe::MkGdnGpuSlab gs;
+                        gs.layer_id = gh.layer_id;
+                        gs.state_bytes = cp.run.gdn_state_f16
+                            ? (gh.state_f16.size() * sizeof(uint16_t))
+                            : (gh.state_f32.size() * sizeof(float));
+                        gs.conv_bytes = gh.conv_f32.size() * sizeof(float);
+                        gs.state = std::make_unique<Device<float>>(rs.state->count);
+                        gs.conv = std::make_unique<Device<float>>(rs.history->count);
+                        ce.gdn.push_back(std::move(gs));
+                        auto & dst = ce.gdn.back();
+                        if (dst.state_bytes > 0u) {
+                            ck(cudaMemcpyAsync(dst.state->p, rs.state->p, dst.state_bytes, cudaMemcpyDeviceToDevice, st));
+                        }
+                        if (dst.conv_bytes > 0u) {
+                            ck(cudaMemcpyAsync(dst.conv->p, rs.history->p, dst.conv_bytes, cudaMemcpyDeviceToDevice, st));
+                        }
+                    }
+                    if (plan.has_ple && !plan.ple_conv.empty()) {
+                        const auto & ple_src = m.ple_past[plan.ple_index];
+                        ce.has_ple = true;
+                        ce.ple_index = plan.ple_index;
+                        ce.ple_bytes = plan.ple_conv.size() * sizeof(float);
+                        ce.ple_conv = std::make_unique<Device<float>>(ple_src->count);
+                        if (ce.ple_bytes > 0u) {
+                            ck(cudaMemcpyAsync(ce.ple_conv->p, ple_src->p, ce.ple_bytes, cudaMemcpyDeviceToDevice, st));
+                        }
+                    }
+                    ck(cudaStreamSynchronize(st));
+                    f_.mk_gpu_cache_.push_front(std::move(ce));
+                    f_.mk_gpu_cache_bytes_ += f_.mk_gpu_cache_.front().total_device_bytes;
+                } catch (...) {
+                    (void) cudaStreamSynchronize(st);
+                    (void) cudaGetLastError();
                 }
-                ce.key = cache_key;
-                ce.n_pos = p;
-                ce.tok_hist = plan.tok_hist;
-                ce.total_device_bytes = total_upload_bytes;
-                ce.qsa.reserve(contract.n_qsa);
-                for (const auto & sl : plan.layers) {
-                    if (sl.layer_type != 2u) continue;
-                    const AttentionState & a = m.att[sl.layer_id];
-                    FnServe::MkQsaGpuSlab qs;
-                    qs.layer_id = sl.layer_id;
-                    qs.k_bytes = sl.k_bf16_bytes();
-                    qs.v_bytes = sl.v_bf16_bytes();
-                    qs.k = std::make_unique<Device<uint16_t>>(qs.k_bytes / sizeof(uint16_t));
-                    qs.v = std::make_unique<Device<uint16_t>>(qs.v_bytes / sizeof(uint16_t));
-                    for (const auto & [lid, raw_slot] : qsa_idx_map) {
-                        if (lid != sl.layer_id) continue;
-                        qs.has_indexer = true;
-                        const auto qsa_args = tqllm::mhsp_qsa_import_args(
-                            !sl.idx_pooled.empty(), sl.idx_n_pooled, p, kQsaRatio);
-                        qs.normalized_blocks = qsa_args.normalized_blocks;
-                        qs.pass_pooled = qsa_args.pass_pooled;
-                        qs.pass_normalized = qsa_args.pass_normalized;
-                        qs.idx_raw_host = idx_raw_keep[raw_slot];
-                        qs.idx_pooled_host = sl.idx_pooled;
-                        break;
-                    }
-                    ce.qsa.push_back(std::move(qs));
-                    auto & dst = ce.qsa.back();
-                    if (dst.k_bytes > 0u) {
-                        ck(cudaMemcpyAsync(dst.k->p, a.k->p, dst.k_bytes, cudaMemcpyDeviceToDevice, st));
-                    }
-                    if (dst.v_bytes > 0u) {
-                        ck(cudaMemcpyAsync(dst.v->p, a.v->p, dst.v_bytes, cudaMemcpyDeviceToDevice, st));
-                    }
-                }
-                ce.gdn.reserve(gdn_host.size());
-                for (const auto & gh : gdn_host) {
-                    const auto & rs = m.rec[gh.layer_id];
-                    FnServe::MkGdnGpuSlab gs;
-                    gs.layer_id = gh.layer_id;
-                    gs.state_bytes = cp.run.gdn_state_f16
-                        ? (gh.state_f16.size() * sizeof(uint16_t))
-                        : (gh.state_f32.size() * sizeof(float));
-                    gs.conv_bytes = gh.conv_f32.size() * sizeof(float);
-                    gs.state = std::make_unique<Device<float>>(rs.state->count);
-                    gs.conv = std::make_unique<Device<float>>(rs.history->count);
-                    ce.gdn.push_back(std::move(gs));
-                    auto & dst = ce.gdn.back();
-                    if (dst.state_bytes > 0u) {
-                        ck(cudaMemcpyAsync(dst.state->p, rs.state->p, dst.state_bytes, cudaMemcpyDeviceToDevice, st));
-                    }
-                    if (dst.conv_bytes > 0u) {
-                        ck(cudaMemcpyAsync(dst.conv->p, rs.history->p, dst.conv_bytes, cudaMemcpyDeviceToDevice, st));
-                    }
-                }
-                if (plan.has_ple && !plan.ple_conv.empty()) {
-                    const auto & ple_src = m.ple_past[plan.ple_index];
-                    ce.has_ple = true;
-                    ce.ple_index = plan.ple_index;
-                    ce.ple_bytes = plan.ple_conv.size() * sizeof(float);
-                    ce.ple_conv = std::make_unique<Device<float>>(ple_src->count);
-                    if (ce.ple_bytes > 0u) {
-                        ck(cudaMemcpyAsync(ce.ple_conv->p, ple_src->p, ce.ple_bytes, cudaMemcpyDeviceToDevice, st));
-                    }
-                }
-                ck(cudaStreamSynchronize(st));
-                f_.mk_gpu_cache_.push_front(std::move(ce));
-                f_.mk_gpu_cache_bytes_ += f_.mk_gpu_cache_.front().total_device_bytes;
-            } catch (...) {
-                (void) cudaStreamSynchronize(st);
-                (void) cudaGetLastError();
             }
         }
 
@@ -1000,6 +1164,7 @@ std::string FlashNextEngine::inject_mongrel_kv(int slot, const tqllm::MongrelKvV
         s.mk_no_spec_ = false;
         s.mk_guard_.disarm();
         s.mk_tok_hist_.clear();
+        ++f_.mk_gpu_cache_stats_.rollbacks;
         return std::string("mongrel_kv_invalid: Flash-Next MHSP upload failed: ") + e.what();
     } catch (...) {
         (void) cudaDeviceSynchronize();
@@ -1009,6 +1174,7 @@ std::string FlashNextEngine::inject_mongrel_kv(int slot, const tqllm::MongrelKvV
         s.mk_no_spec_ = false;
         s.mk_guard_.disarm();
         s.mk_tok_hist_.clear();
+        ++f_.mk_gpu_cache_stats_.rollbacks;
         return "mongrel_kv_invalid: Flash-Next MHSP upload failed";
     }
     return {};
@@ -1152,6 +1318,10 @@ bool FlashNextEngine::park_out(SlotState & sl, bool consume_slot) {
 }
 
 size_t FlashNextEngine::reclaim_idle_cached_slots(size_t fr, const std::function<size_t(size_t)> & short_now) {
+    if (const size_t need = short_now(fr); need > 0u && mk_gpu_cache_bytes() > 0u) {
+        (void) reclaim_mk_gpu_cache(need);
+        fr = tqllm::device_free_bytes();
+    }
     std::vector<tqllm::flashnext::IdleSlotOrder> candidates;
     for (size_t i = 0; i < slots_.size(); ++i)
         if (&slots_[i] != &S() && slots_[i].done_ && slots_[i].model_)

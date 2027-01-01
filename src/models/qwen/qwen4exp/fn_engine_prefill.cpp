@@ -17,10 +17,6 @@
 
 namespace tqllm::flashnext {
 
-static void release_fp8_and_trim(Checkpoint & cp) {
-    ck(cudaDeviceSynchronize()); if (cp.release_fp8_all() > 0) ++cp.rt.kv_epoch; cp.rt.fp8_plan = {}; ck(tqllm::trim_device_pool());
-}
-
 void trim_default_mempool() {
     ck(tqllm::trim_device_pool());
 }
@@ -669,6 +665,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         // what the last request's state left goes first, so regrow reads the device's real free memory
         release_decode_buffers(!keep_buffers);
         (void) fit_host_ram(true);  // a long prompt's host buffers take the elastic chunks' RAM; decode gives it back
+        if (mk_gpu_cache_bytes() > 0u && tqllm::device_free_bytes() < rk) (void) reclaim_mk_gpu_cache(rk - tqllm::device_free_bytes());
         ck(tqllm::trim_device_pool());
         const auto g0 = std::chrono::steady_clock::now();
         const int grown = banks().regrow(rk);
@@ -726,6 +723,9 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
             return tqllm::flashnext::request_shrink_bytes(f_.mem_shape, f_.mem_run, own, free_b > grow ? free_b - grow : 0, f_.seq_fixed, has_model, own_have);
         };
         const bool reclaim_before_shrink = tqllm::flashnext::reclaim_idle_before_bank_shrink(f_.cp->run.small_card, f_.slots, c.experts);
+        if (const size_t mk_need = short_now(fr); mk_need > 0u && mk_gpu_cache_bytes() > 0u) {
+            (void) reclaim_mk_gpu_cache(mk_need); fr = tqllm::device_free_bytes();
+        }
         if (short_now(fr)) {
             size_t moved = 0;
             for (auto & sl : slots_)
@@ -851,6 +851,9 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         else if (P0) restore_snapshot(S(), P0);  // snap_ is already cleared
         else if (reuse_model) S().model_->reset_for_request();
         else {
+            if (slots_.size() == 1 && mk_gpu_cache_bytes() > 0u && tqllm::device_free_bytes() < regrow_keep(seq_rows)) {
+                (void) reclaim_mk_gpu_cache(regrow_keep(seq_rows) - tqllm::device_free_bytes());
+            }
             if (slots_.size() == 1 && f_.cp->gpu_embd_bytes() > 0 && tqllm::device_free_bytes() < regrow_keep(seq_rows)) {
                 (void) release_gpu_embd_if_loaded("sequence K/V room");
             }
@@ -976,7 +979,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         if (in_hand_) return tqllm::room_in_hand(sh, in_hand_, mtp_bank, mtp);
         const size_t reusable = f_.cache->device_staging_bytes() + 2 * DecodeModel::stage().half_bytes + f_.cp->rt.dhc.cap +
                                 f_.cp->fp8_device_bytes() + (f_.arena.size > f_.arena_decode ? f_.arena.size - f_.arena_decode : 0) +
-                                (S().model_ ? S().model_->kv_device_bytes() : 0);
+                                (S().model_ ? S().model_->kv_device_bytes() : 0) + mk_gpu_cache_bytes();
         return tqllm::plan_room(f_.plan_budget, free_now(), banks_total, reusable, mtp, heads,
                                 f_.cp->run.exact && slots_.size() == 1);
     };
@@ -1083,6 +1086,11 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         // chunk boundary. The pool's cached blocks are handed back first so the borrow works on the device's real free memory.
         { ck(cudaDeviceSynchronize()); ck(tqllm::trim_device_pool()); }
         base_room = room_for(0, 0);
+        if (f_.plan_budget && base_room.have < f_.plan_budget && !in_hand_ && mk_gpu_cache_bytes() > 0u) {
+            // Reclaim cached MongrelKV slabs + trim pool so async mempool granularity cannot drag `have` below `plan_budget`.
+            (void) reclaim_mk_gpu_cache(SIZE_MAX);
+            base_room = room_for(0, 0);
+        }
         if (f_.plan_budget && !base_room.from_budget && !in_hand_)  // should not happen: the banks can always give the budget back
             std::fprintf(stderr, "tqllm: prefill plan: %.0f MB free + %.0f MB of banks + %.0f MB staging is below the %.0f MB fixed plan room; this request plans with what is there, its chunk may differ\n",
                          free_now() / 1048576.0, banks_total / 1048576.0, f_.cache->device_staging_bytes() / 1048576.0, f_.plan_budget / 1048576.0);
@@ -1140,6 +1148,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         }
     });
     finalize_schedule(planned);
+    f_.last_plan_diag_ = {planned, base_room.from_budget, base_room.room, base_room.have, chunk, block};
     // The schedule exchange rejects mixed planned/unplanned proposals before the planned-only collectives.
     if (planned) {
         prepare([&] {
@@ -1210,9 +1219,10 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         {   // a multi-chunk prompt clears the MTP bank before its trunk, so its room comes back to the plan
             const size_t mtp_room = T > chunk ? (mtp_bank ? mtp_bank : (f_.mtp_cache ? f_.mtp_cache->stats().device_bytes : 0)) : 0;
             const auto r_now = room_for(mtp_room, heads_parked);
-            const size_t live_free = free_now() + mtp_room + heads_parked;
+            const size_t live_free = free_now() + mk_gpu_cache_bytes() + mtp_room + heads_parked;
             const size_t plan_free = r_now.have < r_now.room ? live_free : (std::max(r_now.room, banks_total) - banks_total);
             plan = tqllm::prefill_plan(sh, tu, T, plan_free);
+            reclaim_mk_gpu_cache_for_plan(plan.need, kNoBorrowHeadroom, mtp_room + heads_parked);
             if (volta_default_ws) {  // the ledger admits on the sized plan's workspace; release and catch-up peak stay tu's
                 tqllm::PrefillTuning tg = tu;
                 tg.workspace_bytes = tqllm::flashnext::admit_workspace(
@@ -1489,44 +1499,8 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
             return refill_layer_bank(l, top, tail_count, bool(f_.cp->run.split), true, phases) ? tqllm::BankReturn::Loaded : tqllm::BankReturn::Later;
         };
         auto ops = tqllm::borrow_ops(S().borrowed_, loan, [this](int l) { return f_.cache->bank_bytes(l); });
-        // the plan is short after the banks the mode allows: finished conversations the prompt cache keeps in other slots
-        // move their old K/V to host memory, as a request short of K/V does (#186), instead of the prompt being refused.
-        // Independent of TQFN_KV_HOST_KEEP, which slow-link setups raise to keep the running sequence's K/V on the device.
-        // The log reports the net change in free memory: kv_to_host also builds the host gathers (device memory), so for a
-        // kept conversation just past the window the gross bytes moved overstate what the plan gains.
-        ops.make_room = [this, free_now](size_t short_bytes) {
-            const size_t before = free_now();
-            if (f_.cp->gpu_embd_bytes() > 0) {
-                (void) release_gpu_embd_if_loaded("prefill plan room");
-                if (free_now() >= before + short_bytes) return;
-            }
-            size_t moved = 0;
-            for (auto & sl : slots_)
-                if (&sl != &S() && sl.done_ && sl.model_) moved += sl.model_->kv_to_host(tqllm::flashnext::kKeptKvKeepRows);
-            // still short: the host K/V gathers go (a speed path: attention reads the host rows in place; kv_to_host makes
-            // them again before the refill). A resumed conversation keeps its gathers from its last turn, which the plan's
-            // fixed room was not measured with (#241 round 3: a 91.8K turn resuming 49152 rows on a 16 GB card was refused
-            // "9892 MB needed, 9740 MB free after releasing 40 banks" with ~450 MB of them held)
-            if (free_now() < before + short_bytes && f_.cp->fp8_device_bytes() > 0)
-                release_fp8_and_trim(*f_.cp);
-            if (free_now() < before + short_bytes) {
-                const size_t g0 = free_now();
-                const bool had = release_host_gathers();
-                if (had) {
-                    ++f_.cp->rt.bank_epoch; ++f_.cp->rt.kv_epoch;  // kept graphs hold the freed gathers' addresses
-                    ck(tqllm::trim_device_pool());
-                    std::fprintf(stderr, "tqllm: prefill plan %zu MB short: host K/V gathers released, %+.0f MB free\n",
-                                 short_bytes >> 20, (double(free_now()) - double(g0)) / 1048576.0);
-                }
-            }
-            if (moved) {
-                ++f_.cp->rt.kv_epoch;
-                { ck(cudaDeviceSynchronize()); ck(tqllm::trim_device_pool()); }
-                const size_t after = free_now();
-                std::fprintf(stderr, "tqllm: prefill plan %zu MB short: kept conversations' old positions to host memory, %+.0f MB free (%.0f MB moved)\n",
-                             short_bytes >> 20, (double(after) - double(before)) / 1048576.0, moved / 1048576.0);
-            }
-        };
+        // Reclaim MongrelKV GPU cache, GPU embeddings, kept-slot KV, FP8, and host gathers before refusing a short plan.
+        ops.make_room = [this](size_t short_bytes) { make_prefill_room(short_bytes); };
         S().ledger_ = std::make_unique<tqllm::BankLedger>(std::move(ops)); S().refill_wait_free_ = 0;
         std::vector<int> bankless; for (int l = 0; l < c.layers; ++l) if (!f_.cache->bank_ready(l) && f_.cache->has_layout(l)) bankless.push_back(l);
         auto & ledger = *S().ledger_;
