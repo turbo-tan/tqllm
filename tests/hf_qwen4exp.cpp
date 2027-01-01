@@ -10,6 +10,7 @@
 #include "gguf.hpp"
 #include "gguf_mapped.hpp"
 #include "hf_folder.hpp"
+#include "x3_decode.hpp"
 #include "x3_record.hpp"
 
 #include <cmath>
@@ -240,6 +241,126 @@ void exl3_parts(const fs::path & dir) {
     }
     check(exact, "a rotated 8-bit token table read by row");
 
+    // Independent bit-by-bit reference across K in 1..8 (including 2D and 1D signs, Ora-style K=4 multi-group,
+    // padded last-group trimming with guard sentinels, and refusal of invalid layouts).
+    auto refused = [](auto && fn) { try { fn(); } catch (const std::exception &) { return true; } return false; };
+    auto ref_rot_group = [&](const uint16_t * row, const uint16_t * sg, int k, std::vector<double> & out) {
+        const int nbits = 256 * k;
+        std::vector<uint8_t> bytes(size_t(nbits / 8));
+        std::memcpy(bytes.data(), row + 1, bytes.size());
+        auto read_bit = [&](int pos) -> uint32_t {
+            const int p = (pos % nbits + nbits) % nbits;
+            return (uint32_t(bytes[size_t(p / 8)]) >> (p % 8)) & 1u;
+        };
+        std::vector<double> v(256);
+        for (int t = 0; t < 256; ++t) {
+            uint32_t state = 0;
+            const int m = (16 + k - 1) / k;
+            for (int s = m - 1; s >= 0; --s) {
+                const int idx = (t - s + 256) % 256;
+                for (int b = k - 1; b >= 0; --b) state = ((state << 1) | read_bit(idx * k + b)) & 0xffffu;
+            }
+            const uint32_t p = state * 0x83DCD12Du;
+            v[size_t(t)] = f16f(row[0]) * ((1024. + (p & 255) + ((p >> 8) & 255) + ((p >> 16) & 255) + (p >> 24)) * 0.00676727294921875 - 10.3828125);
+        }
+        out.assign(256, 0.0);
+        for (int c = 0; c < 256; ++c) {
+            double w = 0.0;
+            for (int j = 0; j < 256; ++j) w += __builtin_parity(unsigned(c & j)) ? -v[size_t(j)] : v[size_t(j)];
+            out[size_t(c)] = (w / 16.0) * f16f(sg[c]);
+        }
+    };
+    {
+        std::map<std::string, T> rt;
+        std::map<int, std::vector<uint16_t>> rtr, rsg;
+        constexpr uint64_t rrows = 3, rgroups = 3;
+        for (int k = 1; k <= 8; ++k) {
+            const uint64_t wpg = uint64_t(1 + 16 * k);
+            std::vector<uint16_t> tr_k(size_t(rrows * rgroups * wpg));
+            std::vector<uint16_t> sg_k(size_t(rgroups * 256));
+            for (auto & x : tr_k) x = uint16_t(rng());
+            for (size_t i = 0; i < rrows * rgroups; ++i) tr_k[i * size_t(wpg)] = uint16_t(0x3c00u + (i % 7));
+            for (auto & x : sg_k) x = (rng() & 1) ? 0x3c00u : 0xbc00u;
+            const std::string pfx = "rk" + std::to_string(k);
+            rt[pfx + ".trellis"] = {"I16", {rrows, rgroups * wpg}, bytes_of(tr_k)};
+            if (k % 2 == 0) rt[pfx + ".signs"] = {"F16", {rgroups, 256}, bytes_of(sg_k)};
+            else rt[pfx + ".signs"] = {"F16", {rgroups * 256}, bytes_of(sg_k)};
+            rtr[k] = std::move(tr_k);
+            rsg[k] = std::move(sg_k);
+        }
+        // Invalid shapes for refusal checks.
+        rt["bad_w.trellis"] = {"I16", {2, 18}, std::vector<char>(2 * 18 * 2, 0)};
+        rt["bad_w.signs"] = {"F16", {1, 256}, std::vector<char>(256 * 2, 0)};
+        rt["bad_k9.trellis"] = {"I16", {2, 145}, std::vector<char>(2 * 145 * 2, 0)};
+        rt["bad_k9.signs"] = {"F16", {1, 256}, std::vector<char>(256 * 2, 0)};
+        rt["bad_sg.trellis"] = {"I16", {2, 65}, std::vector<char>(2 * 65 * 2, 0)};
+        rt["bad_sg.signs"] = {"F16", {2, 128}, std::vector<char>(256 * 2, 0)};
+        fs::create_directories(dir / "rot_k");
+        write_safetensors(dir / "rot_k" / "model.safetensors", rt);
+        std::ofstream(dir / "rot_k" / "config.json") << "{\"architectures\":[\"none\"]}";
+        const HfFolder rh((dir / "rot_k").string());
+        for (int k = 1; k <= 8; ++k) {
+            const std::string pfx = "rk" + std::to_string(k);
+            const uint64_t wpg = uint64_t(1 + 16 * k);
+            const GgufTensor rk = rh.rotated_table(pfx);
+            std::vector<float> got_k(size_t(2 * rgroups * 256));
+            rk.gather({2, 0}, got_k.data());
+            bool ok = rk.ne == std::vector<uint64_t>({rgroups * 256, rrows});
+            std::vector<double> want_g;
+            for (size_t i = 0; ok && i < 2; ++i) {
+                const uint64_t r = i == 0 ? 2 : 0;
+                for (uint64_t g = 0; ok && g < rgroups; ++g) {
+                    ref_rot_group(&rtr[k][size_t((r * rgroups + g) * wpg)], &rsg[k][size_t(g * 256)], k, want_g);
+                    for (size_t c = 0; c < 256; ++c)
+                        ok &= std::fabs(got_k[i * size_t(rgroups * 256) + size_t(g * 256) + c] - want_g[c]) < 1e-3;
+                }
+            }
+            check(ok, "rotated table K=" + std::to_string(k) + " matches bit-by-bit reference");
+        }
+        // Verify K=8 row_k agrees with row8<256> bit-for-bit on a real group.
+        {
+            float a[256], b[256];
+            x3dec::row8<256>(rtr[8].data(), a);
+            x3dec::row_k<256>(rtr[8].data(), 8, b);
+            check(std::memcmp(a, b, sizeof a) == 0, "row_k<256>(k=8) matches row8<256> bit-for-bit");
+        }
+        // Padded last group trimmed to cols=600 (3 groups = 768) with guard sentinels past cols.
+        {
+            constexpr uint64_t trim_cols = 600, guard = 32;
+            const GgufTensor rk = rh.rotated_table("rk4", trim_cols);
+            const size_t stride = size_t(trim_cols);
+            std::vector<float> buf(2 * stride + guard, 12345.0f);
+            rk.gather({1, 2}, buf.data());
+            bool ok = rk.ne == std::vector<uint64_t>({trim_cols, rrows}) && rk.bytes == rrows * trim_cols * 4;
+            for (size_t i = 0; ok && i < guard; ++i) ok &= buf[2 * stride + i] == 12345.0f;
+            std::vector<double> want_g;
+            for (size_t i = 0; ok && i < 2; ++i) {
+                const uint64_t r = i == 0 ? 1 : 2;
+                for (uint64_t g = 0; ok && g < rgroups; ++g) {
+                    ref_rot_group(&rtr[4][size_t((r * rgroups + g) * 65)], &rsg[4][size_t(g * 256)], 4, want_g);
+                    const uint64_t take = std::min<uint64_t>(256, trim_cols - g * 256);
+                    for (uint64_t c = 0; c < take; ++c)
+                        ok &= std::fabs(buf[i * stride + size_t(g * 256 + c)] - want_g[size_t(c)]) < 1e-3;
+                }
+            }
+            check(ok, "rotated K=4 trims padded last group without writing past cols");
+            check(refused([&] { float tmp[600]; rk.gather({rrows}, tmp); }), "rotated table refuses row out of range");
+        }
+        check(refused([&] { (void) rh.rotated_table("bad_w"); }), "rotated table refuses non-K trellis width");
+        check(refused([&] { (void) rh.rotated_table("bad_k9"); }), "rotated table refuses K=9");
+        check(refused([&] { (void) rh.rotated_table("bad_sg"); }), "rotated table refuses bad signs shape");
+        check(refused([&] { (void) rh.rotated_table("rk4", 512); }), "rotated table refuses cols shorter than groups-1");
+        check(refused([&] { (void) rh.rotated_table("rk4", 769); }), "rotated table refuses cols wider than groups");
+        fs::create_directories(dir / "cut_only");
+        std::map<std::string, T> cut_ts;
+        cut_ts["rk4.signs"] = rt["rk4.signs"];
+        cut_ts["rk4.trellis"] = rt["rk4.trellis"];
+        write_safetensors(dir / "cut_only" / "model.safetensors", cut_ts);
+        fs::resize_file(dir / "cut_only" / "model.safetensors", fs::file_size(dir / "cut_only" / "model.safetensors") - 32);
+        std::ofstream(dir / "cut_only" / "config.json") << "{\"architectures\":[\"none\"]}";
+        check(refused([&] { const HfFolder rcut_only((dir / "cut_only").string()); (void) rcut_only.rotated_table("rk4"); }), "rotated table refuses truncated file");
+    }
+
     const GgufTensor t = h.ng8_table("ngram.safetensors", "n.");
     check(t.ne == std::vector<uint64_t>({128, 6}) && t.gather, "the 8-bit table's shape");
     const std::vector<uint64_t> ids = {5, 0, 3, 4};
@@ -255,7 +376,6 @@ void exl3_parts(const fs::path & dir) {
         }
     }
     check(exact, "the 8-bit table read by row, across shards and heads");
-    auto refused = [](auto && fn) { try { fn(); } catch (const std::exception &) { return true; } return false; };
     check(refused([&] { t.gather({6}, got.data()); }), "a row beyond the 8-bit table is refused");
     auto broken = [&](const std::string & name, T value) {
         auto bad = ng; bad["n." + name] = std::move(value);

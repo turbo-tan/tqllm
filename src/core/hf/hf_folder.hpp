@@ -91,8 +91,9 @@ public:
     // An exl3 matrix of any width decoded to `type` (F16 / BF16 / F32), rows [row0, row0 + nrows) (0: all), blocks reordered.
     GgufTensor trellis_values(const std::string & module, uint32_t type, const HfBlockOrder & rows = {}, const HfBlockOrder & cols = {},
                               uint64_t row0 = 0, uint64_t nrows = 0) const;
-    // A token table stored rotated at 8 bits (`module`.trellis I16 [rows][groups * 129], .signs F16 [groups][256]), read by row as F32.
-    GgufTensor rotated_table(const std::string & module) const;
+    // A token table stored rotated at K in 1..8 bits (`module`.trellis I16 [rows][groups * (1 + 16 * K)],
+    // .signs F16 [groups][256] or [groups * 256]), read by row as F32; cols > 0 trims a padded last group.
+    GgufTensor rotated_table(const std::string & module, uint64_t cols = 0) const;
     // ngram_embedding.safetensors (exl3 ng8: `prefix`shard_N.trellis [rows][65], head_bias [heads][128], head_offsets) read by row.
     GgufTensor ng8_table(const std::string & file, const std::string & prefix) const;
     // A 1-D weight as F32; plus_one stores 1 + w (the engine's norms are plain x * w).
