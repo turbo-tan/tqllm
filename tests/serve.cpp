@@ -818,6 +818,27 @@ void test_repeat_guard() {
         for (int i = 0; i < 300; ++i) ids.push_back(uint32_t(i % 7));
         check(!g.check(ids), "varied text never trips");
     }
+    // Muse, 2027-01-01: the same paragraph again and again until max_tokens, for minutes
+    auto cut_at = [](size_t n, auto token, bool blocks = true) {
+        RepeatGuard g(blocks);
+        std::vector<uint32_t> ids;
+        for (size_t i = 0; i < n; ++i) {
+            ids.push_back(uint32_t(token(i)));
+            if (g.check(ids)) return ids.size();
+        }
+        return size_t(0);
+    };
+    auto after_text = [](size_t period) { return [period](size_t i) { return i < 500 ? 5000 + i : 100 + (i - 500) % period; }; };
+    check(cut_at(9000, after_text(90)) == 2548, "a block of 90 tokens ends the answer after 2,048 tokens of it");
+    check(cut_at(9000, after_text(2)) == 2548, "two tokens in turn do too");
+    check(cut_at(9000, after_text(1000)) == 4500, "a long block has to be there four times");
+    check(cut_at(9000, after_text(1500)) == 0, "a longer block is not looked for");
+    check(cut_at(9000, after_text(90), false) == 0, "ignore_eos: a block never ends the answer");
+    check(cut_at(9000, [](size_t i) { return i % 20 == 7 ? 9000 + i / 20 : 100 + i % 20; }) == 0, "rows that differ in one number go on");
+    check(cut_at(2047, after_text(90)) == 0 && cut_at(1500, [](size_t i) { return 100 + i % 3; }) == 0, "a short repeat goes on");
+    tqserve::serve_options().repeat_limit = 0;
+    check(cut_at(9000, after_text(90)) == 0, "--repeat-limit 0 switches it off");
+    tqserve::serve_options().repeat_limit = 6;
 }
 
 void test_sampling_numbers() {
@@ -1137,6 +1158,9 @@ int main(int argc, char ** argv) {
         check(!tqserve::stopped_without_eos(short_reply, 512, true, 256), "ignore_eos: never a stop");
         std::vector<uint32_t> loop(300, 9); loop.insert(loop.begin(), {1, 2});
         check(!tqserve::stopped_without_eos(loop, 512, false, 256), "repeat guard cut stays length");
+        std::vector<uint32_t> block(2048);
+        for (size_t i = 0; i < block.size(); ++i) block[i] = uint32_t(100 + i % 90);
+        check(!tqserve::stopped_without_eos(block, 8192, false, 256), "a repeated block that was cut stays length");
     }
     {  // requests without sampling fields take the server defaults (--temperature / --top-p / --top-k); explicit values win
         const auto body = std::string(R"({"messages":[{"role":"user","content":"hi"}]})");

@@ -2,6 +2,7 @@
 // Generic thinking-budget resolution and lossless token-ID Phase-2 continuation helpers
 // shared across all model families served by tqserve (Qwen, DeepSeek, MiniMax, Inkling, Mistral, Muse-1.5).
 #include "muse_channels.hpp"
+#include "repeat_guard.hpp"
 #include "tqllm/tokenizer.hpp"
 
 #include <algorithm>
@@ -156,15 +157,9 @@ inline bool check_thinking_budget(ThinkingBudgetGuard & guard, const tqllm::Toke
 }
 
 // A reply that ended before max_tokens with no EOS token in it: the engine stopped at end-of-sequence (or a stop rule),
-// not at the length limit. A trailing run of `limit` identical ids is the repeat guard's cut, which stays "length".
+// not at the length limit. An answer that the repeat guard ended stays "length".
 inline bool stopped_without_eos(const std::vector<uint32_t> & gen, uint32_t max_tokens, bool ignore_eos, uint32_t limit) {
-    if (ignore_eos || gen.size() >= max_tokens) return false;
-    if (limit && gen.size() >= limit) {
-        uint32_t run = 1;
-        for (size_t i = gen.size() - 1; i > 0 && gen[i - 1] == gen.back(); --i) ++run;
-        if (run >= limit) return false;
-    }
-    return true;
+    return !ignore_eos && gen.size() < max_tokens && !repeats_itself(gen, limit);
 }
 
 // Check whether Phase 2 prompt (base + Phase 1 raw tokens + forced-close tokens) leaves room for at least 1 token

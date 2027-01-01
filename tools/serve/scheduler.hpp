@@ -73,6 +73,7 @@ public:
     DecodeResult submit(const ChatRequest & req, const std::function<bool()> & alive = {}) {
         auto job = std::make_shared<Job>();
         job->req = req;
+        job->repeat = RepeatGuard(!req.ignore_eos);
         job->start = std::chrono::steady_clock::now();
         PreparingGuard prep_guard(*this, !req.images.empty());
         prepare_job(*job);
@@ -237,6 +238,7 @@ public:
     DecodeResult submit_stream(const ChatRequest & req, const std::function<bool(const std::vector<uint32_t> &)> & on_tokens) {
         auto job = std::make_shared<Job>();
         job->req = req;
+        job->repeat = RepeatGuard(!req.ignore_eos);
         job->start = std::chrono::steady_clock::now();
         job->stream = true;
         PreparingGuard prep_guard(*this, !req.images.empty());

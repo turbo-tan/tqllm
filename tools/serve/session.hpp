@@ -12,6 +12,7 @@
 #include "logprobs_readouts.hpp"
 #include "mistral_tools.hpp"
 #include "muse_channels.hpp"
+#include "repeat_guard.hpp"
 #include "thinking_budget.hpp"
 #include "readouts.hpp"
 #include "tool_opener.hpp"
@@ -47,37 +48,6 @@ inline int draft_length(bool native_mtp = false, bool adaptive = false) {
     if (adaptive) return 0;  // the engine picks each step's depth (Inkling-2 DSpark)
     return native_mtp ? 4 : 0;  // --mtp 4: best of depths 1-5 and 7 at 1.6K-51K (.77 3090, 10-13); 0: the drafter's default
 }
-inline uint32_t repeat_limit() { return serve_options().repeat_limit; }
-
-// Degenerate output guard. Under memory pressure the sampler can pin on one token (">" ...) until max_tokens, which
-// looks like a hang from outside. A run of repeat_limit() identical ids ends the request as "length" and is logged.
-// device free memory in MB for the repeat-guard log (tqserve installs a CUDA probe; unset in host-only builds)
-inline std::function<size_t()> & free_mb_probe() {
-    static std::function<size_t()> f;
-    return f;
-}
-
-struct RepeatGuard {
-    uint32_t tok = 0, run = 0;
-    size_t seen = 0;
-    bool check(const std::vector<uint32_t> & ids) {  // ids: the generated ids so far, growing between calls
-        const uint32_t limit = repeat_limit();
-        if (!limit) return false;
-        for (; seen < ids.size(); ++seen) {
-            if (seen && ids[seen] == tok) ++run;
-            else tok = ids[seen], run = 1;
-            if (run >= limit) {
-                const auto & probe = free_mb_probe();
-                if (probe) fprintf(stderr, "tqserve: repeat guard: token %u repeated %u times after %zu generated (device free %zu MB)\n",
-                                   tok, run, ids.size(), probe());
-                else fprintf(stderr, "tqserve: repeat guard: token %u repeated %u times after %zu generated\n", tok, run, ids.size());
-                return true;
-            }
-        }
-        return false;
-    }
-};
-
 inline std::string trim(const std::string & x) {
     const auto a = x.find_first_not_of(" \t\r\n");
     if (a == std::string::npos) return "";
@@ -1183,7 +1153,7 @@ inline DecodeResult decode(const tqllm::Tokenizer & tokenizer, tqllm::Model & mo
             const uint32_t chosen = !first.empty() ? first[0] : (tokenizer.eos_id() != ~0u ? tokenizer.eos_id() : 0u);
             read_first_logprobs(tokenizer, model, req, chosen, result);
         }
-        RepeatGuard guard;
+        RepeatGuard guard(!req.ignore_eos);
         AnswerEnd end{answer_end_id(tokenizer, req)};
         bool cancelled_mid = false;
         ThinkingBudgetGuard budget_guard(req, serve_options().muse_channels);
@@ -1236,7 +1206,7 @@ inline DecodeResult decode(const tqllm::Tokenizer & tokenizer, tqllm::Model & mo
     } clock{result, t1};
     std::vector<uint32_t> output;
     output.reserve(count);
-    RepeatGuard guard;
+    RepeatGuard guard(!req.ignore_eos);
     ThinkingBudgetGuard budget_guard(req, serve_options().muse_channels);
     const int64_t end = answer_end_id(tokenizer, req);
     for (uint32_t i = 0; i < count; ++i) {
@@ -1964,7 +1934,7 @@ inline DecodeResult decode_stream(const tqllm::Tokenizer & tokenizer, tqllm::Mod
     }
     if (req.is_cancelled && req.is_cancelled()) { finish_cancelled(&model, req, result, true); return result; }
     if (req.observation) req.observation->decoding();
-    RepeatGuard guard;
+    RepeatGuard guard(!req.ignore_eos);
     AnswerEnd end{answer_end_id(tokenizer, req)};
     ThinkingBudgetGuard budget_guard(req, serve_options().muse_channels);
     send_first();
