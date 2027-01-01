@@ -11,6 +11,7 @@
 #include "gguf.hpp"
 #include "host_tier_cpu_exec.hpp"
 #include "nemochonk_cuda_test_util.hpp"
+#include "nemochonk_hc_split_tests.hpp"
 #include "nemochonk_cuda_impl.hpp"
 #include "nemochonk_kernels.cuh"
 #include "nemochonk_plan.hpp"
@@ -111,23 +112,6 @@ void test_wide_residual_and_clamped_relu() {
     CHECK(cudaDeviceSynchronize() == cudaSuccess);
     CHECK(max_diff(ref_act, d_act.download(x.size())) < 1e-4);
 
-    // split_2_f32 / split_4_f32 vec4 + scalar parity
-    {
-        const int sn = 5, w0 = 32, w1 = 64, w2 = 8, w3 = 24, tot = w0 + w1 + w2 + w3;
-        const auto src = rng.vec(size_t(sn * tot), 1.0f);
-        DevBuf<float> d_src(src.size()), d0(sn * w0), d1(sn * w1), d2(sn * w2), d3(sn * w3);
-        d_src.upload(src);
-        split_4_f32(d_src.p, d0.p, w0, d1.p, w1, d2.p, w2, d3.p, w3, sn, nullptr);
-        CHECK(cudaDeviceSynchronize() == cudaSuccess);
-        const auto g0 = d0.download(size_t(sn * w0)), g1 = d1.download(size_t(sn * w1)),
-                   g2 = d2.download(size_t(sn * w2)), g3 = d3.download(size_t(sn * w3));
-        for (int t = 0; t < sn; ++t) {
-            for (int i = 0; i < w0; ++i) CHECK(g0[size_t(t * w0 + i)] == src[size_t(t * tot + i)]);
-            for (int i = 0; i < w1; ++i) CHECK(g1[size_t(t * w1 + i)] == src[size_t(t * tot + w0 + i)]);
-            for (int i = 0; i < w2; ++i) CHECK(g2[size_t(t * w2 + i)] == src[size_t(t * tot + w0 + w1 + i)]);
-            for (int i = 0; i < w3; ++i) CHECK(g3[size_t(t * w3 + i)] == src[size_t(t * tot + w0 + w1 + w2 + i)]);
-        }
-    }
     std::fprintf(stderr, "nemochonk-cuda: wide_residual + clamped_relu_sqr OK\n");
 }
 
@@ -1048,9 +1032,9 @@ void test_2mat_gpu_and_cpu_q3k_q2k_parity() {
     CHECK(cos_gpu > 0.9999 && cos_cpu > 0.999);
 }
 
-void test_mtp_cat_norms_and_hc_raw_out() {
+void test_mtp_cat_norms() {
     Rng rng;
-    const int n = 4, H = 256, S = 3;
+    const int n = 4, H = 256;
     const float eps = 1e-5f;
     const auto emb = rng.vec(size_t(n * H), 1.0f);
     const auto h = rng.vec(size_t(n * H), 1.0f);
@@ -1097,38 +1081,6 @@ void test_mtp_cat_norms_and_hc_raw_out() {
             CHECK(std::fabs(__half2float(goth[i]) - ref[i]) < 5e-3f);
         }
     }
-
-    // hc_read_rmsnorm with raw_out != nullptr (both norm_w != nullptr and norm_w == nullptr).
-    const auto streams = rng.vec(size_t(n * S * H), 1.0f);
-    const auto w_read = rng.vec(S, 0.8f);
-    DevBuf<float> d_st(size_t(n * S * H)), d_wr(S), d_y(size_t(n * H)), d_raw(size_t(n * H));
-    d_st.upload(streams);
-    d_wr.upload(w_read);
-    hc_read_rmsnorm(d_st.p, d_wr.p, d_en.p, d_y.p, nullptr, H, eps, n, nullptr, d_raw.p);
-    CHECK(cudaDeviceSynchronize() == cudaSuccess);
-    const auto got_raw1 = d_raw.download(size_t(n * H));
-    const auto got_y1 = d_y.download(size_t(n * H));
-    std::vector<float> ref_raw(size_t(n * H));
-    for (int t = 0; t < n; ++t) {
-        for (int d = 0; d < H; ++d) {
-            ref_raw[size_t(t * H + d)] =
-                w_read[0] * streams[size_t((t * S + 0) * H + d)] +
-                w_read[1] * streams[size_t((t * S + 1) * H + d)] +
-                w_read[2] * streams[size_t((t * S + 2) * H + d)];
-        }
-    }
-    CHECK(max_diff(got_raw1, ref_raw) < 1e-5);
-    for (int t = 0; t < n; ++t) {
-        const auto ry = rms_ref(ref_raw, enorm, t);
-        const std::vector<float> gy(got_y1.begin() + ptrdiff_t(t * H), got_y1.begin() + ptrdiff_t((t + 1) * H));
-        CHECK(max_diff(gy, ry) < 1e-5);
-    }
-
-    // raw_out-only mode (norm_w == nullptr, out_f32 == nullptr).
-    CHECK(cudaMemset(d_raw.p, 0, size_t(n * H) * sizeof(float)) == cudaSuccess);
-    hc_read_rmsnorm(d_st.p, d_wr.p, nullptr, nullptr, nullptr, H, eps, n, nullptr, d_raw.p);
-    CHECK(cudaDeviceSynchronize() == cudaSuccess);
-    CHECK(max_diff(d_raw.download(size_t(n * H)), ref_raw) < 1e-5);
 }
 
 void test_mxfp4_subwarp_tail_rows() {
@@ -1899,7 +1851,8 @@ int main() {
     test_2mat_host_tier_cpu_exec_mxfp4();
     test_2mat_host_tier_cpu_exec_mixed_iq_kquant();
     test_2mat_gpu_and_cpu_q3k_q2k_parity();
-    test_mtp_cat_norms_and_hc_raw_out();
+    test_mtp_cat_norms();
+    nemochonk_cuda_test::run_hc_read_rmsnorm_and_split_tests("nemochonk-cuda");
     test_mtp_draft_prob_kernels();
     test_mxfp4_subwarp_tail_rows();
     test_mxfp4_expert_gemm();

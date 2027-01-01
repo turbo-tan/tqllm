@@ -67,6 +67,8 @@ __global__ void hc_read_rmsnorm_k(const float * __restrict__ streams, const floa
     }
 }
 
+// Fixed-trip MAX_V4 unroll keeps reg[]/nw_arr[] constant-indexed in registers (0 CUDA stack / 0 HIP scratch);
+// separate nw_arr preload and hoisted rt4/yt4/yh2 store passes hide load latency and avoid inner-loop branches.
 template <int MAX_V4>
 __global__ void __launch_bounds__(256) hc_read_rmsnorm_vec4_k(
         const float * __restrict__ streams, const float * __restrict__ w_read,
@@ -83,38 +85,68 @@ __global__ void __launch_bounds__(256) hc_read_rmsnorm_vec4_k(
     const float wr0 = w_read[0], wr1 = w_read[1], wr2 = w_read[2];
     float4 reg[MAX_V4];
     float ss = 0.0f;
-    int cnt = 0;
-    for (int d4 = int(threadIdx.x); d4 < hidden4; d4 += 256) {
-        const float4 a = st4[d4];
-        const float4 b = st4[hidden4 + d4];
-        const float4 c = st4[2 * hidden4 + d4];
-        const float4 acc = make_float4(
-            wr0 * a.x + wr1 * b.x + wr2 * c.x,
-            wr0 * a.y + wr1 * b.y + wr2 * c.y,
-            wr0 * a.z + wr1 * b.z + wr2 * c.z,
-            wr0 * a.w + wr1 * b.w + wr2 * c.w);
-        if (rt4) rt4[d4] = acc;
-        if (cnt < MAX_V4) reg[cnt++] = acc;
-        ss += acc.x * acc.x + acc.y * acc.y + acc.z * acc.z + acc.w * acc.w;
+#pragma unroll
+    for (int i = 0; i < MAX_V4; ++i) {
+        const int d4 = int(threadIdx.x) + i * 256;
+        if (d4 < hidden4) {
+            const float4 a = st4[d4];
+            const float4 b = st4[hidden4 + d4];
+            const float4 c = st4[2 * hidden4 + d4];
+            const float4 acc = make_float4(
+                wr0 * a.x + wr1 * b.x + wr2 * c.x,
+                wr0 * a.y + wr1 * b.y + wr2 * c.y,
+                wr0 * a.z + wr1 * b.z + wr2 * c.z,
+                wr0 * a.w + wr1 * b.w + wr2 * c.w);
+            reg[i] = acc;
+            ss += acc.x * acc.x + acc.y * acc.y + acc.z * acc.z + acc.w * acc.w;
+        }
+    }
+    if (rt4) {
+#pragma unroll
+        for (int i = 0; i < MAX_V4; ++i) {
+            const int d4 = int(threadIdx.x) + i * 256;
+            if (d4 < hidden4) rt4[d4] = reg[i];
+        }
     }
     if (!nw4 || (!yt4 && !yh2)) return;
     __shared__ float smem[32];
     const float total_ss = block_sum(ss, smem);
     const float inv = rsqrtf(total_ss / float(hidden4 * 4) + eps);
-    int r_i = 0;
-    for (int d4 = int(threadIdx.x); d4 < hidden4; d4 += 256) {
-        const float4 raw = reg[r_i++];
-        const float4 nw = nw4[d4];
-        const float4 v = make_float4(raw.x * inv * nw.x, raw.y * inv * nw.y,
-                                     raw.z * inv * nw.z, raw.w * inv * nw.w);
-        if (yt4) yt4[d4] = v;
-        if (yh2) {
-            const __half2 h0 = __floats2half2_rn(v.x, v.y);
-            const __half2 h1 = __floats2half2_rn(v.z, v.w);
-            uint2 u;
-            u.x = *reinterpret_cast<const uint32_t *>(&h0);
-            u.y = *reinterpret_cast<const uint32_t *>(&h1);
-            yh2[d4] = u;
+    float4 nw_arr[MAX_V4];
+#pragma unroll
+    for (int i = 0; i < MAX_V4; ++i) {
+        const int d4 = int(threadIdx.x) + i * 256;
+        if (d4 < hidden4) nw_arr[i] = nw4[d4];
+    }
+#pragma unroll
+    for (int i = 0; i < MAX_V4; ++i) {
+        const int d4 = int(threadIdx.x) + i * 256;
+        if (d4 < hidden4) {
+            const float4 raw = reg[i];
+            const float4 nw = nw_arr[i];
+            reg[i] = make_float4(raw.x * inv * nw.x, raw.y * inv * nw.y,
+                                 raw.z * inv * nw.z, raw.w * inv * nw.w);
+        }
+    }
+    if (yt4) {
+#pragma unroll
+        for (int i = 0; i < MAX_V4; ++i) {
+            const int d4 = int(threadIdx.x) + i * 256;
+            if (d4 < hidden4) yt4[d4] = reg[i];
+        }
+    }
+    if (yh2) {
+#pragma unroll
+        for (int i = 0; i < MAX_V4; ++i) {
+            const int d4 = int(threadIdx.x) + i * 256;
+            if (d4 < hidden4) {
+                const __half2 h0 = __floats2half2_rn(reg[i].x, reg[i].y);
+                const __half2 h1 = __floats2half2_rn(reg[i].z, reg[i].w);
+                uint2 u;
+                memcpy(&u.x, &h0, sizeof(u.x));
+                memcpy(&u.y, &h1, sizeof(u.y));
+                yh2[d4] = u;
+            }
         }
     }
 }
@@ -486,20 +518,25 @@ struct SplitPlan {
     int off[N + 1];
 };
 
+// Compile-time K recursion keeps SplitPlan<N> constant-indexed so nvcc/hipcc avoid spilling plan to local stack.
+template <int K, int N, typename T>
+__device__ __forceinline__ void split_store(const SplitPlan<N> & plan, int t, int idx, T v) {
+    constexpr int shift = (sizeof(T) == sizeof(float4)) ? 2 : 0;
+    if (idx < (plan.off[K + 1] >> shift)) {
+        T * __restrict__ dst = reinterpret_cast<T *>(plan.dst[K]);
+        dst[size_t(t) * size_t(plan.width[K] >> shift) + size_t(idx - (plan.off[K] >> shift))] = v;
+        return;
+    }
+    if constexpr (K + 1 < N) split_store<K + 1>(plan, t, idx, v);
+}
+
 template <int N>
 __global__ void split_n_f32_k(const float * __restrict__ src, SplitPlan<N> plan, int n) {
     const int stride = plan.off[N];
     const int t = blockIdx.y;
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (t >= n || i >= stride) return;
-    const float v = src[size_t(t) * size_t(stride) + size_t(i)];
-#pragma unroll
-    for (int k = 0; k < N; ++k) {
-        if (i < plan.off[k + 1]) {
-            plan.dst[k][size_t(t) * size_t(plan.width[k]) + size_t(i - plan.off[k])] = v;
-            return;
-        }
-    }
+    split_store<0>(plan, t, i, src[size_t(t) * size_t(stride) + size_t(i)]);
 }
 
 template <int N>
@@ -509,18 +546,7 @@ __global__ void __launch_bounds__(256) split_n_f32_vec4_k(const float4 * __restr
     const float4 * __restrict__ row4 = src4 + size_t(t) * size_t(stride4);
     const int step4 = int(gridDim.x) * 256;
     for (int i4 = int(blockIdx.x) * 256 + int(threadIdx.x); i4 < stride4; i4 += step4) {
-        const float4 v = __ldg(row4 + i4);
-#pragma unroll
-        for (int k = 0; k < N; ++k) {
-            const int end4 = plan.off[k + 1] >> 2;
-            if (i4 < end4) {
-                const int off4 = plan.off[k] >> 2;
-                const int w4 = plan.width[k] >> 2;
-                float4 * __restrict__ d4 = reinterpret_cast<float4 *>(plan.dst[k]);
-                d4[size_t(t) * size_t(w4) + size_t(i4 - off4)] = v;
-                break;
-            }
-        }
+        split_store<0>(plan, t, i4, __ldg(row4 + i4));
     }
 }
 
