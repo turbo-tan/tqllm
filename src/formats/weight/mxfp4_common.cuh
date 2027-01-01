@@ -63,6 +63,41 @@ __device__ __forceinline__ void unpack32(uint4 q, __half2 w[16]) {
     }
 }
 
+// Convert a packed 32-bit pair of IEEE-754 FP16 values into float2 without pointer type-punning.
+__device__ __forceinline__ float2 unpack_h2_f2(uint32_t u) {
+    return __half22float2(__halves2half2(__ushort_as_half(uint16_t(u)), __ushort_as_half(uint16_t(u >> 16))));
+}
+
+// Convert two packed 32-bit pairs of IEEE-754 FP16 values into float4 without pointer type-punning.
+__device__ __forceinline__ float4 unpack_h4_f4(uint32_t u0, uint32_t u1) {
+    const float2 f0 = unpack_h2_f2(u0), f1 = unpack_h2_f2(u1);
+    return make_float4(f0.x, f0.y, f1.x, f1.y);
+}
+
+// Decode the 4 low E2M1 nibbles of `raw` directly into exact IEEE-754 FP32 values
+// ({+-0, +-1, +-2, +-3, +-4, +-6, +-8, +-12}, all exact with zero low-16 bits) in pure INT32 ops
+// with zero HADD2, HADD2.F32, FADD, or LDS traffic.
+__device__ __forceinline__ float4 decode4_f32(uint32_t raw) {
+    const uint32_t m = raw & 0x07070707u;
+    const uint32_t sel = __byte_perm(m | (m >> 4), 0u, 0x4420u);
+    const uint32_t b3 = __byte_perm(0x40403F00u, 0x41414040u, sel) | ((raw & 0x08080808u) << 4);
+    const uint32_t b2 = __byte_perm(0x40008000u, 0x4000C080u, sel);
+    const uint32_t p01 = __byte_perm(b2, b3, 0x5140u);
+    const uint32_t p23 = __byte_perm(b2, b3, 0x7362u);
+    return make_float4(
+        __uint_as_float(p01 << 16),
+        __uint_as_float(p01 & 0xFFFF0000u),
+        __uint_as_float(p23 << 16),
+        __uint_as_float(p23 & 0xFFFF0000u));
+}
+
+// Exact pair-wise FMA chain matching dot32_unpacked bit-for-bit.
+__device__ __forceinline__ float fma4_exact(float4 w, float4 x, float s) {
+    s = __fmaf_rn(w.x, x.x, __fmaf_rn(w.y, x.y, s));
+    s = __fmaf_rn(w.z, x.z, __fmaf_rn(w.w, x.w, s));
+    return s;
+}
+
 // Dot 16 unpacked __half2 weights (scale `d`) with 32 FP16 activations `x` using exact FP32 accumulation.
 // Loads one uint4 (8 FP16 values) at a time to minimize live register pressure in multi-column kernels.
 __device__ __forceinline__ float dot32_unpacked(const __half2 w[16], float d, const __half * __restrict__ x) {
@@ -81,10 +116,20 @@ __device__ __forceinline__ float dot32_unpacked(const __half2 w[16], float d, co
     return s * d;
 }
 
+// Streaming 32-weight FP32 dot product: bit-identical to dot32_unpacked(unpack32(q), d, x) with
+// zero FP16-pipe weight conversion and minimal live registers.
 __device__ __forceinline__ float dot32(uint4 q, float d, const __half * __restrict__ x) {
-    __half2 w[16];
-    unpack32(q, w);
-    return dot32_unpacked(w, d, x);
+    float s = 0.f;
+    auto step8 = [&](uint32_t qlo, uint32_t qhi, int off) {
+        const uint4 xv = __ldg(reinterpret_cast<const uint4 *>(x + off));
+        s = fma4_exact(decode4_f32(qlo), unpack_h4_f4(xv.x, xv.y), s);
+        s = fma4_exact(decode4_f32(qhi), unpack_h4_f4(xv.z, xv.w), s);
+    };
+    step8(q.x, q.y, 0);
+    step8(q.z, q.w, 8);
+    step8(q.x >> 4, q.y >> 4, 16);
+    step8(q.z >> 4, q.w >> 4, 24);
+    return s * d;
 }
 
 }  // namespace tqllm_cuda::mxfp4_detail

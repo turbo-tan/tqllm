@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 
 namespace {
 
@@ -50,10 +51,70 @@ __global__ void __launch_bounds__(128) mxfp4_expert_matvec_k(
 #endif
 }
 
+constexpr int kDedupRowTile = 4;
+
+#if !TQLLM_SM70_PATH
+__device__ __forceinline__ float4 decode4_lut(uint32_t raw, const float * __restrict__ lut) {
+    return make_float4(lut[raw & 15u], lut[(raw >> 8) & 15u], lut[(raw >> 16) & 15u], lut[(raw >> 24) & 15u]);
+}
+
+// 2D register-tiled 32-weight MXFP4 dot across R output rows x c_act activation columns (<= C).
+// Shares FP16 activation loads and conversions across R rows while preserving dot32's exact FMA order.
+// USE_LUT=false uses pure-INT32 decode4_f32 (0 LDS, optimal for nc=1,2); USE_LUT=true uses s_lut[16]
+// (1:4 LDS:FFMA ratio on Ampere for C=4, keeping 0 register spills in 128 regs).
+template <int R, int C, bool USE_LUT>
+__device__ __forceinline__ void dot32_rc(
+        const uint4 (&q)[R],
+        const __half * __restrict__ x, const int (&xrow)[C], int c_act, int k, int col,
+        const float * __restrict__ s_lut, float (&s)[R][C]) {
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+#pragma unroll
+        for (int c = 0; c < C; ++c) s[r][c] = 0.f;
+    }
+    auto step8 = [&](int pair, int sh, int off) {
+        uint4 xv[C];
+#pragma unroll
+        for (int c = 0; c < C; ++c) {
+            if (c < c_act) xv[c] = __ldg(reinterpret_cast<const uint4 *>(x + size_t(xrow[c]) * size_t(k) + size_t(col + off)));
+        }
+#pragma unroll
+        for (int hi = 0; hi < 2; ++hi) {
+            float4 xf[C];
+#pragma unroll
+            for (int c = 0; c < C; ++c) {
+                if (c < c_act) xf[c] = hi ? unpack_h4_f4(xv[c].z, xv[c].w) : unpack_h4_f4(xv[c].x, xv[c].y);
+            }
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                const uint32_t qw = hi ? ((pair == 0) ? q[r].y : q[r].w) : ((pair == 0) ? q[r].x : q[r].z);
+                const float4 w4 = USE_LUT ? decode4_lut(qw >> sh, s_lut) : decode4_f32(qw >> sh);
+#pragma unroll
+                for (int c = 0; c < C; ++c) {
+                    if (c < c_act) s[r][c] = fma4_exact(w4, xf[c], s[r][c]);
+                }
+            }
+        }
+    };
+    if constexpr (C > 2) {
+        // Keep the 4-stage loop rolled for C=4 so sm_120+ schedulers do not hoist all 16 uint4 loads and spill.
+#pragma unroll 1
+        for (int st = 0; st < 4; ++st) step8(st & 1, (st & 2) ? 4 : 0, st << 3);
+    } else {
+        step8(0, 0, 0);
+        step8(1, 0, 8);
+        step8(0, 4, 16);
+        step8(1, 4, 24);
+    }
+}
+#endif
+
 // Deduplicated expert matvec across up to kDedupCols (8) tokens sharing the same expert.
-// Bit-identical to mxfp4_expert_matvec_k<kW>: same per-lane block walk and warp reduction per column.
+// Bit-identical to mxfp4_expert_matvec_k<kW>: same per-lane block walk, FMA order, and warp reduction.
+// Tiles kDedupRowTile (4) output rows per subwarp x up to 4 columns per register tile, loading each
+// MXFP4 weight block once from HBM even for nc = 5..8 with zero register spills on sm_86.
 template <int kW>
-__global__ void __launch_bounds__(128) mxfp4_expert_matvec_dedup_k(
+__global__ void __launch_bounds__(128, 4) mxfp4_expert_matvec_dedup_k(
         const uint8_t * __restrict__ wa, const uint8_t * __restrict__ auxa,
         const uint8_t * __restrict__ wb, const uint8_t * __restrict__ auxb,
         const __half * __restrict__ x,
@@ -62,10 +123,16 @@ __global__ void __launch_bounds__(128) mxfp4_expert_matvec_dedup_k(
 #if TQLLM_SM70_PATH
     tqllm_dev::sm70::no_tensor_mma();
 #else
-    __shared__ float s_acc[tqllm_cuda::kDedupCols][128];
-    const int row = blockIdx.x * (128 / kW) + (threadIdx.x / kW);
-    const int lane = threadIdx.x & (kW - 1);
-    if (row >= rows) return;
+    __shared__ float s_lut[16];
+    __shared__ float s_acc[tqllm_cuda::kDedupCols][kDedupRowTile][128];
+    if (threadIdx.x < 16) s_lut[threadIdx.x] = e2m1(threadIdx.x);
+    __syncthreads();
+
+    const int64_t row0_64 = (int64_t(blockIdx.x) * (128 / kW) + int64_t(threadIdx.x / kW)) * kDedupRowTile;
+    const int lane = int(threadIdx.x) & (kW - 1);
+    if (row0_64 >= rows) return;
+    const int row0 = int(row0_64);
+    const int r_act = min(kDedupRowTile, rows - row0);
     const bool second = blockIdx.z != 0;
     const uint8_t * w = second ? wb : wa;
     const uint8_t * aux = second ? auxb : auxa;
@@ -75,77 +142,107 @@ __global__ void __launch_bounds__(128) mxfp4_expert_matvec_dedup_k(
     if constexpr (kW < 32) {
         smask = ((1u << kW) - 1u) << ((threadIdx.x & 31) & ~(kW - 1));
     }
+    auto reduce_store = [&](int out_row, int r, float v) {
+#pragma unroll
+        for (int o = kW >> 1; o; o >>= 1) v += __shfl_xor_sync(smask, v, o, kW);
+        if (lane == 0 && r < r_act) {
+            y[size_t(out_row) * size_t(rows) + size_t(row0 + r)] = __float2bfloat16(v);
+        }
+    };
     for (int gi = int(blockIdx.y); gi < groups; gi += int(gridDim.y)) {
         const int * rec = dmap + int64_t(gi) * tqllm_cuda::kDedupStride;
         const int e = rec[0];
         if (e < 0) continue;
         const int nc = min(rec[1], tqllm_cuda::kDedupCols);
         if (nc <= 0) continue;
-        const size_t row_idx = size_t(e) * size_t(rows) + size_t(row);
-        const uint4 * wr = reinterpret_cast<const uint4 *>(w + row_idx * (size_t(k) >> 1));
-        const uint8_t * sr = aux + row_idx * size_t(nb);
-        if (nc == 1) {
-            const __half * xr = x + size_t(rec[2]) * size_t(k);
-            float acc0 = 0.f;
-            for (int b = lane; b < nb; b += kW) {
-                const uint4 q = __ldg(wr + b);
-                const float d = e8m0(__ldg(sr + b));
-                acc0 += dot32(q, d, xr + (b << 5));
-            }
+        const size_t ri0 = size_t(e) * size_t(rows) + size_t(row0);
+        const uint4 * wr0 = reinterpret_cast<const uint4 *>(w + ri0 * (size_t(k) >> 1));
+        const uint8_t * sr0 = aux + ri0 * size_t(nb);
+
+        auto load_q = [&](int b, uint4 (&q)[kDedupRowTile], float (&d)[kDedupRowTile]) {
 #pragma unroll
-            for (int o = kW >> 1; o; o >>= 1) acc0 += __shfl_xor_sync(smask, acc0, o, kW);
-            if (lane == 0) {
-                const int out_row = rec[2 + tqllm_cuda::kDedupCols];
-                y[size_t(out_row) * size_t(rows) + size_t(row)] = __float2bfloat16(acc0);
+            for (int r = 0; r < kDedupRowTile; ++r) {
+                const bool ok = (r < r_act);
+                const size_t off = size_t(r) * size_t(nb) + size_t(b);
+                q[r] = ok ? __ldg(wr0 + off) : make_uint4(0u, 0u, 0u, 0u);
+                d[r] = ok ? e8m0(__ldg(sr0 + off)) : 0.f;
             }
+        };
+
+        if (nc == 1) {
+            const int xrow[1] = {rec[2]};
+            float acc[kDedupRowTile][1] = {};
+            for (int b = lane; b < nb; b += kW) {
+                uint4 q[kDedupRowTile];
+                float d[kDedupRowTile];
+                load_q(b, q, d);
+                float s[kDedupRowTile][1];
+                dot32_rc<kDedupRowTile, 1, false>(q, x, xrow, 1, k, b << 5, s_lut, s);
+#pragma unroll
+                for (int r = 0; r < kDedupRowTile; ++r) acc[r][0] += s[r][0] * d[r];
+            }
+            const int out_row = rec[2 + tqllm_cuda::kDedupCols];
+#pragma unroll
+            for (int r = 0; r < kDedupRowTile; ++r) reduce_store(out_row, r, acc[r][0]);
             continue;
         }
         if (nc == 2) {
-            const __half * x0 = x + size_t(rec[2]) * size_t(k);
-            const __half * x1 = x + size_t(rec[3]) * size_t(k);
-            float acc0 = 0.f, acc1 = 0.f;
+            const int xrow[2] = {rec[2], rec[3]};
+            float acc[kDedupRowTile][2] = {};
             for (int b = lane; b < nb; b += kW) {
-                const uint4 q = __ldg(wr + b);
-                const float d = e8m0(__ldg(sr + b));
-                __half2 wu[16];
-                unpack32(q, wu);
-                const int col = b << 5;
-                acc0 += dot32_unpacked(wu, d, x0 + col);
-                acc1 += dot32_unpacked(wu, d, x1 + col);
+                uint4 q[kDedupRowTile];
+                float d[kDedupRowTile];
+                load_q(b, q, d);
+                float s[kDedupRowTile][2];
+                dot32_rc<kDedupRowTile, 2, false>(q, x, xrow, 2, k, b << 5, s_lut, s);
+#pragma unroll
+                for (int r = 0; r < kDedupRowTile; ++r) {
+                    acc[r][0] += s[r][0] * d[r];
+                    acc[r][1] += s[r][1] * d[r];
+                }
             }
 #pragma unroll
-            for (int o = kW >> 1; o; o >>= 1) {
-                acc0 += __shfl_xor_sync(smask, acc0, o, kW);
-                acc1 += __shfl_xor_sync(smask, acc1, o, kW);
-            }
-            if (lane == 0) {
-                y[size_t(rec[2 + tqllm_cuda::kDedupCols + 0]) * size_t(rows) + size_t(row)] = __float2bfloat16(acc0);
-                y[size_t(rec[2 + tqllm_cuda::kDedupCols + 1]) * size_t(rows) + size_t(row)] = __float2bfloat16(acc1);
+            for (int c = 0; c < 2; ++c) {
+                const int out_row = rec[2 + tqllm_cuda::kDedupCols + c];
+#pragma unroll
+                for (int r = 0; r < kDedupRowTile; ++r) reduce_store(out_row, r, acc[r][c]);
             }
             continue;
         }
 #pragma unroll 1
-        for (int c = 0; c < nc; ++c) s_acc[c][threadIdx.x] = 0.f;
+        for (int c = 0; c < nc; ++c) {
+#pragma unroll
+            for (int r = 0; r < kDedupRowTile; ++r) s_acc[c][r][threadIdx.x] = 0.f;
+        }
         for (int b = lane; b < nb; b += kW) {
-            const uint4 q = __ldg(wr + b);
-            const float d = e8m0(__ldg(sr + b));
-            __half2 wu[16];
-            unpack32(q, wu);
+            uint4 q[kDedupRowTile];
+            float d[kDedupRowTile];
+            load_q(b, q, d);
             const int col = b << 5;
 #pragma unroll 1
-            for (int c = 0; c < nc; ++c) {
-                s_acc[c][threadIdx.x] += dot32_unpacked(wu, d, x + size_t(rec[2 + c]) * size_t(k) + col);
+            for (int cb = 0; cb < nc; cb += 4) {
+                const int c_act = min(4, nc - cb);
+                int xrow[4];
+#pragma unroll
+                for (int c = 0; c < 4; ++c) xrow[c] = (c < c_act) ? rec[2 + cb + c] : 0;
+                float s[kDedupRowTile][4];
+                dot32_rc<kDedupRowTile, 4, true>(q, x, xrow, c_act, k, col, s_lut, s);
+#pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    if (c < c_act) {
+#pragma unroll
+                        for (int r = 0; r < kDedupRowTile; ++r) {
+                            s_acc[cb + c][r][threadIdx.x] += s[r][c] * d[r];
+                        }
+                    }
+                }
             }
         }
 #pragma unroll 1
         for (int c = 0; c < nc; ++c) {
-            float v = s_acc[c][threadIdx.x];
+            const int out_row = rec[2 + tqllm_cuda::kDedupCols + c];
 #pragma unroll
-            for (int o = kW >> 1; o; o >>= 1) v += __shfl_xor_sync(smask, v, o, kW);
-            if (lane == 0) {
-                const int out_row = rec[2 + tqllm_cuda::kDedupCols + c];
-                y[size_t(out_row) * size_t(rows) + size_t(row)] = __float2bfloat16(v);
-            }
+            for (int r = 0; r < kDedupRowTile; ++r) reduce_store(out_row, r, s_acc[c][r][threadIdx.x]);
         }
     }
 #endif
@@ -499,114 +596,94 @@ void launch_mxfp4_expert_gemm(const char * name, const void * w, const void * au
     }
 }
 
+void validate_mxfp4_expert_args(const char * name, const void * wa, const void * auxa,
+                                const void * wb, const void * auxb, const __half * x,
+                                const __nv_bfloat16 * ya, const __nv_bfloat16 * yb,
+                                bool paired, int rows, int k, bool extra_ok) {
+    tqllm::require_mma(name);
+    if (!wa || !auxa || !x || !ya || !extra_ok || (paired && (!wb || !auxb || !yb)) ||
+        rows <= 0 || k <= 0 || (k & 31))
+        throw std::invalid_argument(std::string(name) + ": invalid shape");
+    if ((reinterpret_cast<uintptr_t>(wa) & 15u) != 0 ||
+        (paired && (reinterpret_cast<uintptr_t>(wb) & 15u) != 0) ||
+        (reinterpret_cast<uintptr_t>(x) & 15u) != 0)
+        throw std::invalid_argument(std::string(name) + ": w and x must be 16-byte aligned");
+}
+
+template <class Fn>
+void dispatch_mxfp4_kw(int k, Fn && fn) {
+    if ((k >> 5) <= 24) fn(std::integral_constant<int, 8>{});
+    else if ((k >> 5) <= 64) fn(std::integral_constant<int, 16>{});
+    else fn(std::integral_constant<int, 32>{});
+}
+
+void launch_mxfp4_expert_matvec(const char * name, const void * wa, const void * auxa,
+                                const void * wb, const void * auxb, const __half * x,
+                                __nv_bfloat16 * ya, __nv_bfloat16 * yb, bool paired,
+                                int rows, int k, const int * ids, int n, int topk,
+                                bool per_expert_input, cudaStream_t s) {
+    validate_mxfp4_expert_args(name, wa, auxa, wb, auxb, x, ya, yb, paired, rows, k, ids && n > 0 && topk > 0);
+    if (int64_t(n) * topk > 65535)
+        throw std::invalid_argument(std::string(name) + ": n * topk exceeds the grid limit");
+    const unsigned gy = unsigned(n * topk);
+    const unsigned gz = paired ? 2u : 1u;
+    dispatch_mxfp4_kw(k, [&](auto kw_tag) {
+        constexpr int kW = decltype(kw_tag)::value;
+        constexpr int rpb = 128 / kW;
+        const dim3 grid(unsigned((int64_t(rows) + rpb - 1) / rpb), gy, gz);
+        mxfp4_expert_matvec_k<kW><<<grid, 128, 0, s>>>(
+            static_cast<const uint8_t *>(wa), static_cast<const uint8_t *>(auxa),
+            static_cast<const uint8_t *>(wb), static_cast<const uint8_t *>(auxb),
+            x, ya, yb, rows, k, ids, topk, per_expert_input);
+    });
+}
+
+void launch_mxfp4_expert_matvec_dedup(const char * name, const void * wa, const void * auxa,
+                                      const void * wb, const void * auxb, const __half * x,
+                                      __nv_bfloat16 * ya, __nv_bfloat16 * yb, bool paired,
+                                      int rows, int k, const int * dmap, int groups, cudaStream_t s) {
+    validate_mxfp4_expert_args(name, wa, auxa, wb, auxb, x, ya, yb, paired, rows, k, dmap && groups > 0);
+    const unsigned gy = unsigned(groups < tqllm_cuda::kDedupGridGroups ? groups : tqllm_cuda::kDedupGridGroups);
+    const unsigned gz = paired ? 2u : 1u;
+    dispatch_mxfp4_kw(k, [&](auto kw_tag) {
+        constexpr int kW = decltype(kw_tag)::value;
+        constexpr int rpb = (128 / kW) * kDedupRowTile;
+        const dim3 grid(unsigned((int64_t(rows) + rpb - 1) / rpb), gy, gz);
+        mxfp4_expert_matvec_dedup_k<kW><<<grid, 128, 0, s>>>(
+            static_cast<const uint8_t *>(wa), static_cast<const uint8_t *>(auxa),
+            static_cast<const uint8_t *>(wb), static_cast<const uint8_t *>(auxb),
+            x, ya, yb, rows, k, dmap, groups);
+    });
+}
+
 }  // namespace
 
 namespace tqllm_cuda {
 
 void mxfp4_expert_matvec(const void * w, const void * aux, const __half * x, __nv_bfloat16 * y,
                          int rows, int k, const int * ids, int n, int topk, bool per_expert_input, cudaStream_t s) {
-    tqllm::require_mma("mxfp4_expert_matvec");
-    if (!w || !aux || !x || !y || !ids || rows <= 0 || k <= 0 || (k & 31) || n <= 0 || topk <= 0)
-        throw std::invalid_argument("mxfp4_expert_matvec: invalid shape");
-    if (int64_t(n) * topk > 65535)
-        throw std::invalid_argument("mxfp4_expert_matvec: n * topk exceeds the grid limit");
-    if ((k >> 5) <= 24) {
-        const dim3 grid(unsigned((rows + 15) / 16), unsigned(n * topk), 1u);
-        mxfp4_expert_matvec_k<8><<<grid, 128, 0, s>>>(
-            static_cast<const uint8_t *>(w), static_cast<const uint8_t *>(aux), nullptr, nullptr,
-            x, y, nullptr, rows, k, ids, topk, per_expert_input);
-    } else if ((k >> 5) <= 64) {
-        const dim3 grid(unsigned((rows + 7) / 8), unsigned(n * topk), 1u);
-        mxfp4_expert_matvec_k<16><<<grid, 128, 0, s>>>(
-            static_cast<const uint8_t *>(w), static_cast<const uint8_t *>(aux), nullptr, nullptr,
-            x, y, nullptr, rows, k, ids, topk, per_expert_input);
-    } else {
-        const dim3 grid(unsigned((rows + 3) / 4), unsigned(n * topk), 1u);
-        mxfp4_expert_matvec_k<32><<<grid, 128, 0, s>>>(
-            static_cast<const uint8_t *>(w), static_cast<const uint8_t *>(aux), nullptr, nullptr,
-            x, y, nullptr, rows, k, ids, topk, per_expert_input);
-    }
+    launch_mxfp4_expert_matvec("mxfp4_expert_matvec", w, aux, nullptr, nullptr, x, y, nullptr, false,
+                               rows, k, ids, n, topk, per_expert_input, s);
 }
 
 void mxfp4_expert_matvec2(const void * wa, const void * auxa, const void * wb, const void * auxb,
                           const __half * x, __nv_bfloat16 * ya, __nv_bfloat16 * yb,
                           int rows, int k, const int * ids, int n, int topk, cudaStream_t s) {
-    tqllm::require_mma("mxfp4_expert_matvec2");
-    if (!wa || !auxa || !wb || !auxb || !x || !ya || !yb || !ids || rows <= 0 || k <= 0 || (k & 31) || n <= 0 || topk <= 0)
-        throw std::invalid_argument("mxfp4_expert_matvec2: invalid shape");
-    if (int64_t(n) * topk > 65535)
-        throw std::invalid_argument("mxfp4_expert_matvec2: n * topk exceeds the grid limit");
-    if ((k >> 5) <= 24) {
-        const dim3 grid(unsigned((rows + 15) / 16), unsigned(n * topk), 2u);
-        mxfp4_expert_matvec_k<8><<<grid, 128, 0, s>>>(
-            static_cast<const uint8_t *>(wa), static_cast<const uint8_t *>(auxa),
-            static_cast<const uint8_t *>(wb), static_cast<const uint8_t *>(auxb),
-            x, ya, yb, rows, k, ids, topk, false);
-    } else if ((k >> 5) <= 64) {
-        const dim3 grid(unsigned((rows + 7) / 8), unsigned(n * topk), 2u);
-        mxfp4_expert_matvec_k<16><<<grid, 128, 0, s>>>(
-            static_cast<const uint8_t *>(wa), static_cast<const uint8_t *>(auxa),
-            static_cast<const uint8_t *>(wb), static_cast<const uint8_t *>(auxb),
-            x, ya, yb, rows, k, ids, topk, false);
-    } else {
-        const dim3 grid(unsigned((rows + 3) / 4), unsigned(n * topk), 2u);
-        mxfp4_expert_matvec_k<32><<<grid, 128, 0, s>>>(
-            static_cast<const uint8_t *>(wa), static_cast<const uint8_t *>(auxa),
-            static_cast<const uint8_t *>(wb), static_cast<const uint8_t *>(auxb),
-            x, ya, yb, rows, k, ids, topk, false);
-    }
+    launch_mxfp4_expert_matvec("mxfp4_expert_matvec2", wa, auxa, wb, auxb, x, ya, yb, true,
+                               rows, k, ids, n, topk, false, s);
 }
 
 void mxfp4_expert_matvec_dedup(const void * w, const void * aux, const __half * x, __nv_bfloat16 * y,
                                int rows, int k, const int * dmap, int groups, cudaStream_t s) {
-    tqllm::require_mma("mxfp4_expert_matvec_dedup");
-    if (!w || !aux || !x || !y || !dmap || rows <= 0 || k <= 0 || (k & 31) || groups <= 0)
-        throw std::invalid_argument("mxfp4_expert_matvec_dedup: invalid shape");
-    const int gy = groups < kDedupGridGroups ? groups : kDedupGridGroups;
-    if ((k >> 5) <= 24) {
-        const dim3 grid(unsigned((rows + 15) / 16), unsigned(gy), 1u);
-        mxfp4_expert_matvec_dedup_k<8><<<grid, 128, 0, s>>>(
-            static_cast<const uint8_t *>(w), static_cast<const uint8_t *>(aux), nullptr, nullptr,
-            x, y, nullptr, rows, k, dmap, groups);
-    } else if ((k >> 5) <= 64) {
-        const dim3 grid(unsigned((rows + 7) / 8), unsigned(gy), 1u);
-        mxfp4_expert_matvec_dedup_k<16><<<grid, 128, 0, s>>>(
-            static_cast<const uint8_t *>(w), static_cast<const uint8_t *>(aux), nullptr, nullptr,
-            x, y, nullptr, rows, k, dmap, groups);
-    } else {
-        const dim3 grid(unsigned((rows + 3) / 4), unsigned(gy), 1u);
-        mxfp4_expert_matvec_dedup_k<32><<<grid, 128, 0, s>>>(
-            static_cast<const uint8_t *>(w), static_cast<const uint8_t *>(aux), nullptr, nullptr,
-            x, y, nullptr, rows, k, dmap, groups);
-    }
+    launch_mxfp4_expert_matvec_dedup("mxfp4_expert_matvec_dedup", w, aux, nullptr, nullptr, x, y, nullptr, false,
+                                     rows, k, dmap, groups, s);
 }
 
 void mxfp4_expert_matvec_dedup2(const void * wa, const void * auxa, const void * wb, const void * auxb,
                                 const __half * x, __nv_bfloat16 * ya, __nv_bfloat16 * yb,
                                 int rows, int k, const int * dmap, int groups, cudaStream_t s) {
-    tqllm::require_mma("mxfp4_expert_matvec_dedup2");
-    if (!wa || !auxa || !wb || !auxb || !x || !ya || !yb || !dmap || rows <= 0 || k <= 0 || (k & 31) || groups <= 0)
-        throw std::invalid_argument("mxfp4_expert_matvec_dedup2: invalid shape");
-    const int gy = groups < kDedupGridGroups ? groups : kDedupGridGroups;
-    if ((k >> 5) <= 24) {
-        const dim3 grid(unsigned((rows + 15) / 16), unsigned(gy), 2u);
-        mxfp4_expert_matvec_dedup_k<8><<<grid, 128, 0, s>>>(
-            static_cast<const uint8_t *>(wa), static_cast<const uint8_t *>(auxa),
-            static_cast<const uint8_t *>(wb), static_cast<const uint8_t *>(auxb),
-            x, ya, yb, rows, k, dmap, groups);
-    } else if ((k >> 5) <= 64) {
-        const dim3 grid(unsigned((rows + 7) / 8), unsigned(gy), 2u);
-        mxfp4_expert_matvec_dedup_k<16><<<grid, 128, 0, s>>>(
-            static_cast<const uint8_t *>(wa), static_cast<const uint8_t *>(auxa),
-            static_cast<const uint8_t *>(wb), static_cast<const uint8_t *>(auxb),
-            x, ya, yb, rows, k, dmap, groups);
-    } else {
-        const dim3 grid(unsigned((rows + 3) / 4), unsigned(gy), 2u);
-        mxfp4_expert_matvec_dedup_k<32><<<grid, 128, 0, s>>>(
-            static_cast<const uint8_t *>(wa), static_cast<const uint8_t *>(auxa),
-            static_cast<const uint8_t *>(wb), static_cast<const uint8_t *>(auxb),
-            x, ya, yb, rows, k, dmap, groups);
-    }
+    launch_mxfp4_expert_matvec_dedup("mxfp4_expert_matvec_dedup2", wa, auxa, wb, auxb, x, ya, yb, true,
+                                     rows, k, dmap, groups, s);
 }
 
 void mxfp4_expert_gemm(const void * w, const void * aux, const __half * x, __nv_bfloat16 * y,
