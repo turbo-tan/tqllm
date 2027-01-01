@@ -102,7 +102,7 @@ DecodeModel::MtpGraphs::Epoch build_mtp_epoch(const DecodeModel & self) {
         self.cp.rt.bank_epoch,
         self.mtp_graphs.kv_epoch_gen,
         g_arena->base,
-        self.kv_capacity,
+        kv_cap(a, self.kv_capacity),
         a.k->p,
         a.v->p,
         a.dense_k ? a.dense_k->p : nullptr,
@@ -163,14 +163,15 @@ void prepare_mtp_capture_buffers(DecodeModel & self, int saved_len, int rows, bo
         if (!g.h_pos_chain) ck(tqllm::pin_host(reinterpret_cast<void **>(&g.h_pos_chain), MC * sizeof(int)));
         if (!g.h_chain_packs) ck(tqllm::pin_host(reinterpret_cast<void **>(&g.h_chain_packs), 2 * MC * sizeof(uint32_t)));
     }
+    const int mtp_cap = kv_cap(self.mtp_att, self.kv_capacity);
     if (self.mtp_att.qsa) {
         self.mtp_att.qsa->reserve_dpos(MN, cudaStreamPerThread);
-        self.mtp_att.qsa->prepare_rope(tqllm::flashnext::graph_prepare_rope_last(saved_len, rows, self.kv_capacity),
+        self.mtp_att.qsa->prepare_rope(tqllm::flashnext::graph_prepare_rope_last(saved_len, rows, mtp_cap),
                                        cudaStreamPerThread);
     }
-    if (sparse && (!g.qsa_batch || g.qsa_batch->max_blocks < (self.kv_capacity + 3) / 4 || !g.qsa_batch->lean)) {
+    if (sparse && (!g.qsa_batch || g.qsa_batch->max_blocks < (mtp_cap + 3) / 4 || !g.qsa_batch->lean)) {
         g.qsa_batch.reset();
-        g.qsa_batch = std::make_unique<tqllm_cuda::QsaBatchScratch>(MN, self.kv_capacity, 4, 2048);
+        g.qsa_batch = std::make_unique<tqllm_cuda::QsaBatchScratch>(MN, mtp_cap, 4, 2048);
         if (!g.qsa_batch->lean)
             throw tqllm::GraphCaptureError(cudaErrorInvalidValue, "QSA batch scratch not lean");
     }
@@ -218,7 +219,7 @@ int DecodeModel::mtp_batch_graph(const std::vector<int> & tokens, const float * 
     auto & g = mtp_graphs;
     const bool sparse = mtp_att.len + n > std::max(2048, cp.run.qsa_from);
     const int mtp_cap = kv_cap(mtp_att, kv_capacity);
-    const int pos_bucket = tqllm::flashnext::decode_pos_bucket(mtp_att.len + n, kv_capacity, sparse);
+    const int pos_bucket = tqllm::flashnext::decode_pos_bucket(mtp_att.len + n, mtp_cap, sparse);
     const int tail_end = tqllm::flashnext::kv_step_rows_end(mtp_att.len, n, mtp_cap);  // the rows this call writes (fn_step)
     const size_t k_rb = mtp_att.k ? mtp_att.k->bytes / size_t(mtp_cap) : 0;
     const size_t v_rb = mtp_att.v ? mtp_att.v->bytes / size_t(mtp_cap) : 0;
@@ -240,7 +241,7 @@ int DecodeModel::mtp_batch_graph(const std::vector<int> & tokens, const float * 
     if (!mtp_experts->full_bank(L, slot_tmp) || !tqllm::flashnext::device_maps(n, c.topk, mtp_experts->slots(L), c.experts, spec))
         return eager(("MTP experts not all resident (bank " + std::string(mtp_experts->bank_ready(L) ? "partial" : "missing") + ", " +
                       std::to_string(mtp_experts->slots(L)) + " slots)").c_str());
-    if (sparse && mtp_att.qsa && (!tqllm_cuda::qsa_tc_ok(cp.attention_heads, cp.attention_kvheads, cp.attention_dim) || kv_capacity / 4 < 1024))
+    if (sparse && mtp_att.qsa && (!tqllm_cuda::qsa_tc_ok(cp.attention_heads, cp.attention_kvheads, cp.attention_dim) || mtp_cap / 4 < 1024))
         return eager("no lean QSA tensor-core path");
     const G::Epoch cur_epoch = sync_mtp_epoch(*this);
     const bool mtp_host_kv = sparse && mtp_att.k->vmm &&
@@ -453,7 +454,7 @@ bool DecodeModel::mtp_batch_async(const std::vector<int> & tokens, const float *
     const int sparse_from = std::max(2048, cp.run.qsa_from);
     const bool sparse = mtp_att.len + n > sparse_from;
     const int mtp_cap = kv_cap(mtp_att, kv_capacity);
-    const int pos_bucket = tqllm::flashnext::decode_pos_bucket(mtp_att.len + n, kv_capacity, sparse);
+    const int pos_bucket = tqllm::flashnext::decode_pos_bucket(mtp_att.len + n, mtp_cap, sparse);
     const int tail_end = tqllm::flashnext::kv_step_rows_end(mtp_att.len, n, mtp_cap);  // the rows this call writes (fn_step)
     const size_t k_rb = mtp_att.k ? mtp_att.k->bytes / size_t(mtp_cap) : 0;
     const size_t v_rb = mtp_att.v ? mtp_att.v->bytes / size_t(mtp_cap) : 0;
@@ -468,7 +469,7 @@ bool DecodeModel::mtp_batch_async(const std::vector<int> & tokens, const float *
     std::vector<int> slot_tmp;
     if (!mtp_experts->full_bank(L, slot_tmp) || !tqllm::flashnext::device_maps(n, c.topk, mtp_experts->slots(L), c.experts, spec))
         return false;
-    if (sparse && mtp_att.qsa && !tqllm_cuda::qsa_tc_ok(cp.attention_heads, cp.attention_kvheads, cp.attention_dim)) return false;
+    if (sparse && mtp_att.qsa && (!tqllm_cuda::qsa_tc_ok(cp.attention_heads, cp.attention_kvheads, cp.attention_dim) || mtp_cap / 4 < 1024)) return false;
     if (g.kv_epoch != cp.rt.kv_epoch) return false;
     const G::Epoch cur_epoch = build_mtp_epoch(*this);
     if (!cp.gpu_embd() && (!g.h_de || !g.d_de)) return false;
@@ -586,8 +587,8 @@ bool DecodeModel::mtp_draft_chain_graph(int d1, int steps, std::vector<int> & ou
     const int sparse_from = std::max(2048, cp.run.qsa_from);
     const bool sparse = mtp_att.len + 1 > sparse_from;
     if ((mtp_att.len + steps > sparse_from) != sparse) return false;
-    const int pos_bucket = tqllm::flashnext::decode_pos_bucket(mtp_att.len + 1, kv_capacity, sparse);
-    if (tqllm::flashnext::decode_pos_bucket(mtp_att.len + steps, kv_capacity, sparse) != pos_bucket) return false;
+    const int pos_bucket = tqllm::flashnext::decode_pos_bucket(mtp_att.len + 1, mtp_cap, sparse);
+    if (tqllm::flashnext::decode_pos_bucket(mtp_att.len + steps, mtp_cap, sparse) != pos_bucket) return false;
     const int tail_end = tqllm::flashnext::kv_step_rows_end(mtp_att.len, steps, mtp_cap);  // the rows the chain writes
     const size_t k_rb = mtp_att.k ? mtp_att.k->bytes / size_t(mtp_cap) : 0;
     const size_t v_rb = mtp_att.v ? mtp_att.v->bytes / size_t(mtp_cap) : 0;
@@ -598,7 +599,7 @@ bool DecodeModel::mtp_draft_chain_graph(int d1, int steps, std::vector<int> & ou
     std::vector<int> slot_tmp;
     if (!mtp_experts->full_bank(L, slot_tmp) || !tqllm::flashnext::device_maps(1, c.topk, mtp_experts->slots(L), c.experts, spec))
         return false;
-    if (sparse && mtp_att.qsa && (!tqllm_cuda::qsa_tc_ok(cp.attention_heads, cp.attention_kvheads, cp.attention_dim) || kv_capacity / 4 < 1024))
+    if (sparse && mtp_att.qsa && (!tqllm_cuda::qsa_tc_ok(cp.attention_heads, cp.attention_kvheads, cp.attention_dim) || mtp_cap / 4 < 1024))
         return false;
     const G::Epoch cur_epoch = sync_mtp_epoch(*this);
     const bool mtp_host_kv = sparse && mtp_att.k->vmm &&

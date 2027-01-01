@@ -1393,6 +1393,11 @@ MongrelKvError plan_mhsp_hydration(
                                     "mongrel_kv_unsupported_architecture",
                                     "target model architecture does not support Qwen4 MHSP hybrid state");
     }
+    if (mhsp.page.header.has_mtp != 0u) {
+        return MongrelKvError::make(MongrelKvErrorKind::UnsupportedArchitecture,
+                                    "mongrel_kv_unsupported_architecture",
+                                    "MHSP page MTP layer hydration (has_mtp != 0) is not supported");
+    }
     if (verified.pos_offset != 0 || verified.captured_token_origin != 0) {
         return MongrelKvError::make(MongrelKvErrorKind::Validation, "mongrel_kv_invalid",
                                     "MHSP requires pos_offset=0 and captured_token_origin=0");

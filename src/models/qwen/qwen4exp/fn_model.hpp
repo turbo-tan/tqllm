@@ -543,6 +543,10 @@ struct DecodeModel {
             if (a.qsa) a.qsa->truncate(0);
         }
         mtp_att.len = 0;
+        if (mtp_att.cap != kv_capacity) {
+            mtp_att.k.reset(); mtp_att.v.reset(); mtp_att.dense_k.reset(); mtp_att.dense_v.reset(); mtp_att.qsa.reset();
+            mtp_att.cap = kv_capacity;
+        }
         if (mtp_att.qsa) mtp_att.qsa->truncate(0);
         history.reset();
         for (auto & p : ple_past) if (p) ck_zero(*p);
@@ -605,6 +609,7 @@ struct DecodeModel {
         // the recurrent double buffers swap every step; the graphs are keyed by the swap's parity, so only the pair counts
         auto pair = [&](const char * what, const void * a, const void * b) { add(what, std::min(a, b, std::less<const void *>())); add(what, std::max(a, b, std::less<const void *>())); };
         add("capacity", reinterpret_cast<const void *>(uintptr_t(kv_capacity)));
+        add("mtp.capacity", reinterpret_cast<const void *>(uintptr_t(kv_cap(mtp_att, kv_capacity))));
         add("full.pp", dp(full_graphs.pp[0])); add("full.pp", dp(full_graphs.pp[1])); add("mtp_h", dp(mtp_h));
         for (const auto & r : rec) {
             pair("rec.state", dp(r.state), dp(r.state2)); pair("rec.history", dp(r.history), dp(r.history2));
@@ -653,6 +658,7 @@ struct DecodeModel {
         auto dp = [](const auto & u) -> const void * { return u ? static_cast<const void *>(u->p) : nullptr; };
         return hash_state_ptrs({
             {"capacity", reinterpret_cast<const void *>(uintptr_t(kv_capacity))},
+            {"mtp.capacity", reinterpret_cast<const void *>(uintptr_t(kv_cap(mtp_att, kv_capacity)))},
             {"mtp_h", dp(mtp_h)},
             {"mtp.k", dp(mtp_att.k)}, {"mtp.v", dp(mtp_att.v)},
             {"mtp.dense_k", dp(mtp_att.dense_k)}, {"mtp.dense_v", dp(mtp_att.dense_v)},
@@ -957,8 +963,9 @@ static void split_agree(tqllm::TpComm & tp, int * v, int n) {
     bool keep_embeddings = false;      // a multi-chunk prefill keeps the prompt's embeddings for the MTP catch-up
     // [prompt tokens][hidden] fp32 while keep_embeddings; left uninitialised so each chunk's rows are first touched by the
     // copy thread, not the launching thread (150 MB of page faults per 16K chunk held the GPU idle ~0.1 s per chunk)
-    struct HostRows { std::unique_ptr<float[]> p; size_t n = 0;
-                      void alloc(size_t k) { p.reset(new float[k]); n = k; } void clear() { p.reset(); n = 0; }
+    struct HostRows { std::unique_ptr<float[]> p; size_t n = 0; int pos0 = 0;
+                      void alloc(size_t k, int base = 0) { p.reset(new float[k]); n = k; pos0 = base; }
+                      void clear() { p.reset(); n = 0; pos0 = 0; }
                       size_t size() const { return n; } const float * data() const { return p.get(); } } prompt_emb;
     // Image prompts: prompt positions [at, at + n) take rows row0.. of img_emb ([rows][hidden] fp32) as their embeddings
     // (prepare_host) and hash as the PLE image token; rope_mm is this sequence's M-RoPE table (fn_rope_table_mrope) over

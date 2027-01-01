@@ -95,6 +95,12 @@ struct FnServe {
         int block = 0;
         size_t raw_plan_need = 0;
         size_t ledger_plan_need = 0;
+        size_t sized_context_bytes = 0;
+        int trunk_kv_cap = 0;
+        int mtp_kv_cap = 0;
+        int mtp_kv_alloc_rows = 0;
+        int mtp_qsa_cap = 0;
+        size_t prompt_emb_floats = 0;
     };
     LastPlanDiag last_plan_diag_{};
     ~FnServe() {
@@ -221,6 +227,7 @@ class FlashNextEngine final : public tqllm::Engine, public tqllm::ConversationSt
         PendingImages img_pending_;
         int req_drafts_ = 0;
         bool mk_no_spec_ = false;
+        int mk_mtp_floor_ = 0;
         std::string cache_salt_;
         tqllm::MongrelKvSpecGuard mk_guard_;
         std::vector<uint32_t> mk_tok_hist_;
@@ -252,7 +259,7 @@ class FlashNextEngine final : public tqllm::Engine, public tqllm::ConversationSt
     // lend: a long prompt follows (its plan borrows banks): what is short comes from whole banks lent to that prompt
     // (banks(): refilled with the others after it) instead of banks rebuilt smaller first (RTX 3090 split, 64K after
     // 32K: 8 banks rebuilt in 1.3 s, then 12 lent to the prompt anyway)
-    bool grow_kept(DecodeModel & m, size_t rows, bool lend = false);
+    bool grow_kept(DecodeModel & m, size_t rows, bool lend = false, size_t mtp_rows = 0);
     bool grow_reply(SlotState & sl);  // TQFN_KV_GROW_REPLY: map the reply's next rows before a step needs them
     // every loan, shrink and regrow of the trunk's expert banks goes through it: it marks the recorded graphs stale
     tqllm::BankOwner & banks();
@@ -304,6 +311,8 @@ public:
     void clear_mongrel_kv(int slot) noexcept override;
     void set_cache_salt(int slot, const std::string & salt) override;
     int prepare_mk_begin(bool has_imgs);
+    void bound_mk_mtp_cap(size_t suffix_len, size_t reply_reserve, int drafts);
+    void record_mtp_diag();
     void assign_mk_ids(const std::vector<uint32_t> & prompt, std::vector<int> & ids) const;
     std::unique_ptr<StateBlob> export_state(int slot) override;
     std::string import_state(int slot, const StateBlob & blob) override;
@@ -414,7 +423,9 @@ public:
         }
         sl.snap_ = sl.live_ = 0; sl.drop_alt(); sl.drop_grid(); sl.drop_block();
         sl.img_pending_ = {}; sl.imgs_.clear(); sl.seq_.clear(); sl.held_seq_.clear(); sl.held_ = 0;
+        sl.ctx_.clear(); sl.ctx_index_.reset();
         sl.mk_no_spec_ = false;
+        sl.mk_mtp_floor_ = 0;
         sl.mk_guard_.disarm(); sl.mk_tok_hist_.clear();
     }
     // without the prompt cache a finished request's model goes, unless it is small enough to keep for the next one
@@ -449,6 +460,7 @@ public:
         while (spec_advance()) {}
         report_loop_breaks(S());
         if (S().model_ && S().model_->mtp_pending) S().d1_ = S().model_->mtp_batch_end();
+        record_mtp_diag();
         // steps, drafted, accepted drafts, decode us, prefill us (tqserve timings)
         if (stats) reply_timings(stats, S());
         std::vector<uint32_t> r(S().out_.begin(), S().out_.end());
@@ -502,8 +514,13 @@ public:
             S().live_ = S().snap_ = 0;
             S().seq_.clear();
             S().imgs_.clear();
+            S().ctx_.clear();
+            S().ctx_index_.reset();
             S().drop_snapshot(); S().drop_alt(); S().drop_grid(); S().drop_block();
+            (void) cudaDeviceSynchronize();
             S().model_.reset();
+            S().mk_no_spec_ = false;
+            S().mk_mtp_floor_ = 0;
             S().mk_guard_.disarm();
             S().mk_tok_hist_.clear();
         } else if (!caching()) {
@@ -552,7 +569,12 @@ public:
     bool has_drafter() const override { return f_.cp->has_mtp || f_.drafter != nullptr; }
     // MTP drafts this request (--drafter auto: a sampled one); set_sampling runs first, so tqserve's MTP depth applies
     bool native_mtp() const override {
-        return f_.cp->has_mtp && (!f_.drafter || tqllm::flashnext::request_uses_mtp(true, bool(f_.mtp_cache), slots_[size_t(cur_)].temp_));
+        const auto & sl = slots_[size_t(cur_)];
+        if (sl.mk_guard_.active()) {
+            return f_.cp->has_mtp && f_.mtp_cache != nullptr && f_.drafts > 0 &&
+                   !f_.cp->run.self_spec && !f_.cp->run.split && slots_.size() == 1;
+        }
+        return f_.cp->has_mtp && (!f_.drafter || tqllm::flashnext::request_uses_mtp(true, bool(f_.mtp_cache), sl.temp_));
     }
     void set_sampling(float temperature, float top_p, int top_k, uint64_t seed, float presence = 0.f) override {
         S().presence_ = presence > 0.f ? presence : 0.f;

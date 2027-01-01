@@ -704,11 +704,16 @@ std::string FlashNextEngine::inject_mongrel_kv(int slot, const tqllm::MongrelKvV
     // Device-wide sync before tearing down `s.model_` so no failed decode on another thread's
     // per-thread stream can still reference freed model memory.
     auto reset_slot_for_mk = [&]() {
+        if (s.model_ && s.model_->mtp_pending) {
+            try { (void) s.model_->mtp_batch_end(); } catch (...) {}
+        }
         ck(cudaDeviceSynchronize());
         s.model_.reset();
         s.drop_snapshot(); s.drop_alt(); s.drop_grid(); s.drop_block(); s.stash_ = false;
         s.seq_.clear(); s.imgs_.clear(); s.snap_ = s.live_ = 0; s.conv_ = 0;
+        s.ctx_.clear(); s.ctx_index_.reset();
         s.mk_no_spec_ = false;
+        s.mk_mtp_floor_ = 0;
         s.mk_guard_.disarm(); s.mk_tok_hist_.clear();
         tqllm::reclaim_host_caches();
     };
@@ -834,6 +839,7 @@ std::string FlashNextEngine::inject_mongrel_kv(int slot, const tqllm::MongrelKvV
 
                 s.mk_guard_.arm(uint32_t(p), page.pinned_sha256);
                 s.mk_no_spec_ = true;
+                s.mk_mtp_floor_ = 0;
                 s.cache_salt_ = page.isolation_salt;
                 s.mk_tok_hist_ = hit.tok_hist;
                 ++f_.mk_gpu_cache_stats_.hits;
@@ -843,6 +849,7 @@ std::string FlashNextEngine::inject_mongrel_kv(int slot, const tqllm::MongrelKvV
                 (void) cudaGetLastError();
                 s.model_.reset();
                 s.mk_no_spec_ = false;
+                s.mk_mtp_floor_ = 0;
                 s.mk_guard_.disarm();
                 s.mk_tok_hist_.clear();
                 if (!f_.mk_gpu_cache_.empty()) {
@@ -1169,6 +1176,7 @@ std::string FlashNextEngine::inject_mongrel_kv(int slot, const tqllm::MongrelKvV
 
         s.mk_guard_.arm(uint32_t(p), page.pinned_sha256);
         s.mk_no_spec_ = true;
+        s.mk_mtp_floor_ = 0;
         s.cache_salt_ = page.isolation_salt;
         s.mk_tok_hist_ = std::move(plan.tok_hist);
     } catch (const std::exception & e) {
@@ -1177,6 +1185,7 @@ std::string FlashNextEngine::inject_mongrel_kv(int slot, const tqllm::MongrelKvV
         f_.mk_upload_.reset();
         s.model_.reset();
         s.mk_no_spec_ = false;
+        s.mk_mtp_floor_ = 0;
         s.mk_guard_.disarm();
         s.mk_tok_hist_.clear();
         ++f_.mk_gpu_cache_stats_.rollbacks;
@@ -1187,6 +1196,7 @@ std::string FlashNextEngine::inject_mongrel_kv(int slot, const tqllm::MongrelKvV
         f_.mk_upload_.reset();
         s.model_.reset();
         s.mk_no_spec_ = false;
+        s.mk_mtp_floor_ = 0;
         s.mk_guard_.disarm();
         s.mk_tok_hist_.clear();
         ++f_.mk_gpu_cache_stats_.rollbacks;
@@ -1206,12 +1216,17 @@ void FlashNextEngine::clear_mongrel_kv(int slot) noexcept {
         SlotState & s = slots_[size_t(slot)];
         const bool was_mk = s.mk_guard_.active();
         const uint64_t conv = s.conv_;
+        if (s.model_ && s.model_->mtp_pending) {
+            try { (void) s.model_->mtp_batch_end(); } catch (...) {}
+        }
         (void) cudaDeviceSynchronize();
         (void) cudaGetLastError();
         s.model_.reset();
         s.drop_snapshot(); s.drop_alt(); s.drop_grid(); s.drop_block(); s.stash_ = false;
         s.seq_.clear(); s.imgs_.clear(); s.snap_ = s.live_ = 0; s.conv_ = 0;
+        s.ctx_.clear(); s.ctx_index_.reset();
         s.mk_no_spec_ = false;
+        s.mk_mtp_floor_ = 0;
         s.mk_guard_.disarm();
         s.mk_tok_hist_.clear();
         if (was_mk) {
@@ -1466,9 +1481,35 @@ int FlashNextEngine::prepare_mk_begin(bool has_imgs) {
     const int mk_pos = int(S().mk_guard_.injected_prefix_end());
     require(!has_imgs, "mongrel_kv_security_error: multimodal images cannot be combined with MHSP injection");
     require(S().model_ != nullptr && S().model_->position == mk_pos, "mongrel_kv_invalid: missing hydrated MHSP model state");
-    S().mk_no_spec_ = true;  // Disable all speculative drafting/rollback (DFlash2/MTP/batched) below injected MHSP boundary.
-    S().req_drafts_ = 0;
+    require(S().model_->mtp_att.len == 0, "mongrel_kv_invalid: MHSP hydrated model must start with empty suffix MTP KV");
+    // Opt-in native MTP speculative decoding on suffix-scoped MTP KV (single-slot, non-split, non-self-spec);
+    // DFlash2-only, multi-slot, layer-split, self-spec, or drafts <= 0 fail closed to mk_no_spec_ = true.
+    const int mk_drafts = (f_.drafts > 0 && S().req_drafts_ > 0) ? S().req_drafts_ : 0;
+    const bool allow_mtp = tqllm::mhsp_prefill_uses_mtp(
+        /*mk_active=*/true, f_.mtp_cache != nullptr, mk_drafts,
+        f_.cp->run.self_spec, bool(f_.cp->run.split), slots_.size());
+    S().mk_no_spec_ = !allow_mtp;
+    S().mk_mtp_floor_ = 0;
+    if (!allow_mtp) S().req_drafts_ = 0;
     return mk_pos;
+}
+
+void FlashNextEngine::bound_mk_mtp_cap(size_t suffix_len, size_t reply_reserve, int drafts) {
+    if (!S().mk_guard_.active() || !S().model_) return;
+    auto & m = *S().model_;
+    require(!m.mtp_att.k && !m.mtp_att.v && !m.mtp_att.qsa,
+            "mongrel_kv_invalid: MHSP hydrated model must start with unallocated suffix MTP KV");
+    m.mtp_att.cap = tqllm::mhsp_mtp_capacity_rows(true, suffix_len, reply_reserve, drafts, m.kv_capacity);
+}
+
+void FlashNextEngine::record_mtp_diag() {
+    if (!S().model_ || !f_.cp) return;
+    const auto & m = *S().model_;
+    f_.last_plan_diag_.trunk_kv_cap = m.kv_capacity;
+    f_.last_plan_diag_.mtp_kv_cap = kv_cap(m.mtp_att, m.kv_capacity);
+    const size_t mtp_row = size_t(f_.cp->attention_kvheads) * size_t(f_.cp->attention_dim) * sizeof(__nv_bfloat16);
+    f_.last_plan_diag_.mtp_kv_alloc_rows = (m.mtp_att.k && mtp_row > 0u) ? int(m.mtp_att.k->bytes / mtp_row) : 0;
+    f_.last_plan_diag_.mtp_qsa_cap = m.mtp_att.qsa ? m.mtp_att.qsa->max_cells() : 0;
 }
 
 void FlashNextEngine::assign_mk_ids(const std::vector<uint32_t> & prompt, std::vector<int> & ids) const {
