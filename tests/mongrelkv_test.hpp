@@ -16,5 +16,6 @@ extern int g_failures;
     } while (0)
 
 void test_fast_load_parity_and_rejection();
+void test_mongrelkv_cap_overrides();
 int test_mongrelkv_generic_global_gemma4();
 void test_mongrelkv_perf_hardening();

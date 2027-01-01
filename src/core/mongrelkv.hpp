@@ -26,10 +26,17 @@ class MongrelKvHostCache;
 
 #if SIZE_MAX > 0xFFFFFFFFu
 inline constexpr size_t kMongrelKvMaxPageBytes = static_cast<size_t>(2048ULL * 1024ULL * 1024ULL);
+inline constexpr size_t kMongrelKvDefaultInlineBytes = static_cast<size_t>(1024ULL * 1024ULL * 1024ULL);
+inline constexpr size_t kMongrelKvDefaultDecodedBytes = static_cast<size_t>(4096ULL * 1024ULL * 1024ULL);
+inline constexpr size_t kMongrelKvHardMaxPageBytes = static_cast<size_t>(4096ULL * 1024ULL * 1024ULL);
+inline constexpr size_t kMongrelKvHardMaxDecodedBytes = static_cast<size_t>(16384ULL * 1024ULL * 1024ULL);
 #else
 inline constexpr size_t kMongrelKvMaxPageBytes = 256u * 1024u * 1024u;
-#endif
 inline constexpr size_t kMongrelKvDefaultInlineBytes = 256u * 1024u * 1024u;
+inline constexpr size_t kMongrelKvDefaultDecodedBytes = 1024u * 1024u * 1024u;
+inline constexpr size_t kMongrelKvHardMaxPageBytes = kMongrelKvMaxPageBytes;
+inline constexpr size_t kMongrelKvHardMaxDecodedBytes = kMongrelKvDefaultDecodedBytes;
+#endif
 inline constexpr size_t kMongrelKvMaxManifestBytes = 4u * 1024u * 1024u;
 
 enum class MongrelKvFormat : uint8_t {
@@ -92,6 +99,24 @@ struct MongrelKvExportOptions {
     bool global_only = true;
 };
 
+// Attribution for which policy layer determined an effective MongrelKV byte ceiling.
+enum class MongrelKvLimitSource : uint8_t {
+    Default = 0,
+    Env = 1,
+    ConfigDisk = 2,
+    ConfigInline = 3,
+    ConfigDecoded = 4,
+};
+
+struct MongrelKvResolvedLimits {
+    size_t disk_bytes = kMongrelKvMaxPageBytes;
+    size_t inline_bytes = kMongrelKvDefaultInlineBytes;
+    size_t decoded_bytes = kMongrelKvDefaultDecodedBytes;
+    MongrelKvLimitSource disk_source = MongrelKvLimitSource::Default;
+    MongrelKvLimitSource inline_source = MongrelKvLimitSource::Default;
+    MongrelKvLimitSource decoded_source = MongrelKvLimitSource::Default;
+};
+
 // Process-level fail-closed MongrelKV configuration.
 // Disabled by default (allowed_page_dirs empty and allow_inline_pages == false),
 // incurring zero overhead on standard inference requests.
@@ -101,6 +126,10 @@ struct MongrelKvConfig {
     bool allow_export = false;
     size_t max_page_bytes = kMongrelKvMaxPageBytes;
     size_t max_inline_bytes = kMongrelKvDefaultInlineBytes;
+    size_t max_decoded_bytes = kMongrelKvDefaultDecodedBytes;
+    bool has_explicit_max_page_bytes = false;
+    bool has_explicit_max_inline_bytes = false;
+    bool has_explicit_max_decoded_bytes = false;
 
     std::vector<uint8_t> hmac_key;
     bool require_manifest = false;
@@ -154,6 +183,69 @@ struct MongrelKvConfig {
     MongrelKvError validate_startup_policy() const;
 };
 
+// Fail-closed strict base-10 positive byte-limit parser (pure host helper; zero getenv).
+// Rejects empty strings, whitespace, signs, suffixes, zero, overflow, or values > hard_max.
+// Returns default_bytes when raw == nullptr (unset).
+inline MongrelKvError parse_mongrelkv_byte_limit(
+    const char * raw,
+    const char * name,
+    size_t default_bytes,
+    size_t hard_max,
+    size_t & out_bytes,
+    bool * out_from_env = nullptr) {
+    if (out_from_env) *out_from_env = false;
+    const char * label = (name && *name) ? name : "byte limit";
+    if (default_bytes == 0u || default_bytes > hard_max) {
+        return MongrelKvError::make(MongrelKvErrorKind::Validation, "mongrel_kv_invalid",
+                                    std::string("invalid default for ") + label);
+    }
+    if (!raw) {
+        out_bytes = default_bytes;
+        return MongrelKvError::success();
+    }
+    if (raw[0] == '\0') {
+        return MongrelKvError::make(MongrelKvErrorKind::Validation, "mongrel_kv_invalid",
+                                    std::string("invalid ") + label + "='': expected positive integer bytes");
+    }
+    uint64_t acc = 0u;
+    const uint64_t hard_u64 = static_cast<uint64_t>(hard_max);
+    for (const unsigned char * p = reinterpret_cast<const unsigned char *>(raw); *p != '\0'; ++p) {
+        if (*p < '0' || *p > '9') {
+            return MongrelKvError::make(MongrelKvErrorKind::Validation, "mongrel_kv_invalid",
+                                        std::string("invalid ") + label + "='" + raw +
+                                            "': expected base-10 positive integer bytes without signs, spaces, or suffixes");
+        }
+        const uint64_t d = static_cast<uint64_t>(*p - '0');
+        if (d > hard_u64 || acc > (hard_u64 - d) / 10u) {
+            return MongrelKvError::make(MongrelKvErrorKind::Security, "mongrel_kv_security_error",
+                                        std::string("invalid ") + label + "='" + raw +
+                                            "': exceeds hard maximum " + std::to_string(hard_max) + " bytes");
+        }
+        acc = acc * 10u + d;
+    }
+    if (acc == 0u) {
+        return MongrelKvError::make(MongrelKvErrorKind::Validation, "mongrel_kv_invalid",
+                                    std::string("invalid ") + label + "='" + raw +
+                                        "': must be between 1 and " + std::to_string(hard_max) + " bytes");
+    }
+    out_bytes = static_cast<size_t>(acc);
+    if (out_from_env) *out_from_env = true;
+    return MongrelKvError::success();
+}
+
+// Fail-closed env/config limit resolvers.
+// Resolution contract:
+// - Both MONGRELKV_MAX_BLOB_BYTES and MONGRELKV_MAX_DECODED_BYTES are parsed fail-closed
+//   using parse_mongrelkv_byte_limit() whenever set; malformed or out-of-range env values
+//   always fail even when explicit MongrelKvConfig values are supplied.
+// - Explicit config fields (has_explicit_* == true or value != compiled default) take
+//   precedence over valid environment overrides and retain source attribution for diagnostics.
+MongrelKvError mongrelkv_resolve_max_blob_bytes(size_t & out_bytes, bool * out_from_env = nullptr);
+MongrelKvError mongrelkv_resolve_max_decoded_bytes(size_t & out_bytes, bool * out_from_env = nullptr);
+MongrelKvError mongrelkv_resolve_effective_limits(
+    const MongrelKvConfig & config,
+    MongrelKvResolvedLimits & out);
+
 #if !TQLLM_ENABLE_MONGRELKV
 inline MongrelKvError MongrelKvConfig::load_base_fingerprint_file(const std::string &) {
     return MongrelKvError::make(MongrelKvErrorKind::Disabled, "mongrel_kv_disabled",
@@ -164,6 +256,30 @@ inline MongrelKvError MongrelKvConfig::load_hmac_key_file(const std::string &) {
                                 "built without MongrelKV support (rebuild with -DTQLLM_MONGRELKV=ON)");
 }
 inline MongrelKvError MongrelKvConfig::validate_startup_policy() const {
+    return MongrelKvError::success();
+}
+inline MongrelKvError mongrelkv_resolve_max_blob_bytes(size_t & out_bytes, bool * out_from_env) {
+    out_bytes = kMongrelKvMaxPageBytes;
+    if (out_from_env) *out_from_env = false;
+    return MongrelKvError::success();
+}
+inline MongrelKvError mongrelkv_resolve_max_decoded_bytes(size_t & out_bytes, bool * out_from_env) {
+    out_bytes = kMongrelKvDefaultDecodedBytes;
+    if (out_from_env) *out_from_env = false;
+    return MongrelKvError::success();
+}
+inline MongrelKvError mongrelkv_resolve_effective_limits(
+    const MongrelKvConfig & config,
+    MongrelKvResolvedLimits & out) {
+    out.disk_bytes = config.max_page_bytes;
+    out.inline_bytes = config.max_inline_bytes;
+    out.decoded_bytes = config.max_decoded_bytes;
+    out.disk_source = (config.has_explicit_max_page_bytes || config.max_page_bytes != kMongrelKvMaxPageBytes)
+                          ? MongrelKvLimitSource::ConfigDisk : MongrelKvLimitSource::Default;
+    out.inline_source = (config.has_explicit_max_inline_bytes || config.max_inline_bytes != kMongrelKvDefaultInlineBytes)
+                            ? MongrelKvLimitSource::ConfigInline : MongrelKvLimitSource::Default;
+    out.decoded_source = (config.has_explicit_max_decoded_bytes || config.max_decoded_bytes != kMongrelKvDefaultDecodedBytes)
+                             ? MongrelKvLimitSource::ConfigDecoded : MongrelKvLimitSource::Default;
     return MongrelKvError::success();
 }
 #endif
@@ -223,6 +339,11 @@ struct MongrelKvVerifiedPage {
     bool immutable_verified = false;
     // Owning host cache invalidation generation (0 when loaded without a host cache).
     uint64_t cache_generation = 0;
+    // Resolved effective byte ceilings and attribution captured during verification.
+    size_t effective_max_blob_bytes = 0;
+    size_t effective_max_decoded_bytes = 0;
+    MongrelKvLimitSource effective_blob_source = MongrelKvLimitSource::Default;
+    MongrelKvLimitSource effective_decoded_source = MongrelKvLimitSource::Default;
 
     const uint8_t * page_data() const noexcept {
         return !page_bytes.empty() ? page_bytes.data()
@@ -256,7 +377,8 @@ bool mongrelkv_ct_eq(const void * a, const void * b, size_t len);
 MongrelKvError mongrelkv_base64_decode_bounded(
     const std::string & b64,
     size_t max_decoded_bytes,
-    std::vector<uint8_t> & out);
+    std::vector<uint8_t> & out,
+    MongrelKvLimitSource limit_source = MongrelKvLimitSource::Default);
 
 // Load, decode, cryptographically verify, and pin an MKKV / MHSP / CHSP page.
 // When `host_cache` is non-null, reuses bounded digest/immutable-path caches owned by the caller.

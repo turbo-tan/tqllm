@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Generate src/core/flags_gen.hpp and docs/FLAGS.md from config/flags.yaml (the single registry of TQLLM_* / TQFN_* flags)
+"""Generate src/core/flags_gen.hpp and docs/FLAGS.md from config/flags.yaml (the single registry of TQLLM_* / TQFN_* / MONGRELKV_* flags)
 and config/flags_removed.yaml (names removed in a release, listed in docs/FLAGS.md with what replaces them).
 
---check: fail if the generated files are stale, if code reads a TQLLM_* or TQFN_* variable that is not registered, if the
+--check: fail if the generated files are stale, if code reads a TQLLM_*, TQFN_*, or MONGRELKV_* variable that is not registered, if the
 engine (src/) reads any other environment variable, if a
 registered flag is read nowhere, or if a removed name is registered or read again (stdlib only; the YAML is a fixed
 subset: a list of name/kind/default/doc/replaced_by, and of name/since/use)."""
@@ -121,16 +121,16 @@ def used_names():
     for p in list(ROOT.glob("src/**/*.[ch]pp")) + list(ROOT.glob("tools/**/*.[ch]pp")) + list(ROOT.glob("src/**/*.cu*")) + list(ROOT.glob("src/**/*.mm")):
         if p.name == "flags_gen.hpp":
             continue
-        names |= set(re.findall(r'"((?:TQLLM|TQFN)_[A-Z0-9_]+)"', p.read_text(errors="ignore")))
+        names |= set(re.findall(r'"((?:TQLLM|TQFN|MONGRELKV)_[A-Z0-9_]+)"', p.read_text(errors="ignore")))
     return names
 
 
 def foreign_env_reads():
-    """getenv / env_bool / env_int names in the engine (src/) outside the registry's TQLLM_* / TQFN_* names"""
+    """getenv / env_bool / env_int names in the engine (src/) outside the registry's TQLLM_* / TQFN_* / MONGRELKV_* names"""
     found = set()
     for p in list(ROOT.glob("src/**/*.[ch]pp")) + list(ROOT.glob("src/**/*.cu*")) + list(ROOT.glob("src/**/*.mm")) + list(ROOT.glob("src/**/*.h")):
         for n in re.findall(r'\b(?:getenv|env_(?:bool|int))\(\s*"([A-Za-z0-9_]+)"', p.read_text(errors="ignore")):
-            if not re.match(r"(TQLLM|TQFN)_", n):
+            if not re.match(r"(TQLLM|TQFN|MONGRELKV)_", n):
                 found.add(f"{n} ({p.relative_to(ROOT)})")
     return found
 
@@ -148,7 +148,7 @@ def main():
     reg = {f["name"] for f in flags}
     used = used_names()
     bad += [f"{n} is read in the code but not in config/flags.yaml" for n in sorted(used - reg)]
-    bad += [f"{n}: an environment switch outside the registry (name it TQLLM_* / TQFN_* in config/flags.yaml, or remove it)" for n in sorted(foreign_env_reads())]
+    bad += [f"{n}: an environment switch outside the registry (name it TQLLM_* / TQFN_* / MONGRELKV_* in config/flags.yaml, or remove it)" for n in sorted(foreign_env_reads())]
     retired = {f["name"] for f in flags if f["kind"] == "retired"}
     bad += [f"{n} is retired but still read in the code" for n in sorted(used & retired)]
     bad += [f"{n} is registered but read nowhere" for n in sorted(reg - used - retired)]

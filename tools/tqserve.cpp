@@ -619,7 +619,7 @@ int main(int argc, char ** argv) {
                 else if (arg == "--allow-mongrel-kv-inline") mk.allow_inline_pages = true;
                 else if (arg == "--allow-mongrel-kv-export") mk.allow_export = true;
                 else if (arg == "--mongrel-kv-immutable-path-cache") mk.immutable_path_cache = true;
-                else if (arg == "--mongrel-kv-max-page-bytes") mk.max_page_bytes = std::stoull(value());
+                else if (arg == "--mongrel-kv-max-page-bytes") tqserve::parse_mongrelkv_max_page_bytes_cli(value(), mk);
                 else if (arg == "--mongrel-kv-hmac-key-file") {
                     if (!mk.hmac_key.empty()) throw std::invalid_argument("--mongrel-kv-hmac-key-file specified more than once");
                     const auto err = mk.load_hmac_key_file(value());
@@ -1432,9 +1432,12 @@ int main(int argc, char ** argv) {
                             } else {
                                 if (!request.tenant_id.empty()) req_tenant = request.tenant_id;
                                 const auto & mk_cfg = tqserve::serve_options().mongrel_kv;
-                                const size_t limit = std::min(mk_cfg.max_inline_bytes, tqllm::kMongrelKvMaxPageBytes);
+                                tqllm::MongrelKvResolvedLimits limits{};
                                 std::vector<uint8_t> raw_page;
-                                const auto derr = tqllm::mongrelkv_base64_decode_bounded(b64->str, limit, raw_page);
+                                const auto lerr = tqllm::mongrelkv_resolve_effective_limits(mk_cfg, limits);
+                                const auto derr = lerr.ok()
+                                    ? tqllm::mongrelkv_base64_decode_bounded(b64->str, limits.inline_bytes, raw_page, limits.inline_source)
+                                    : lerr;
                                 if (!derr.ok()) {
                                     status = 400; body = tqserve::json_error(derr.code + ": " + derr.message);
                                 } else {

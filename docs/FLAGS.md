@@ -41,6 +41,8 @@ command-line options (`docs/CONFIG.md`).
 | `TQFN_PRESENCE_LASTN` | 64 | N: Flash-Next presence_penalty window, the last N output tokens (0 = the whole output, as OpenAI / vLLM) |  |
 | `TQFN_LOOP_BREAK` | 0 | M: when the sampled output ends in three back-to-back copies of a block of >= M tokens, the token that would start a fourth copy is dropped from the candidates (0 = off; clamped to 0..16384, greedy requests unchanged). Runs with a shorter period and text repeated with other text between are never touched. If every filtered candidate is dropped (including top_k=1 or a single GPU-filtered candidate) or has zero mass left after penalties, the row is rebuilt from full logits over non-banned tokens; if no non-banned token exists, sampling is left unchanged |  |
 | `TQLLM_MONGREL_KV_HMAC_KEY` | - | HMAC-SHA256 shared secret for verifying MongrelKV page manifests (mutually exclusive with --mongrel-kv-hmac-key-file; requires --enable-mongrel-kv-dir or --allow-mongrel-kv-inline) |  |
+| `MONGRELKV_MAX_BLOB_BYTES` | 2147483648 (disk) / 1073741824 (inline) on 64-bit; 268435456 on 32-bit | N: strict base-10 wire blob byte ceiling for MongrelKV pages (hard max 4294967296 on 64-bit, 268435456 on 32-bit). Explicit --mongrel-kv-max-page-bytes or config max_inline_bytes takes precedence, but malformed or out-of-range env values always fail closed |  |
+| `MONGRELKV_MAX_DECODED_BYTES` | 4294967296 on 64-bit; 1073741824 on 32-bit | N: strict base-10 expanded FP32 decoded accounting ceiling for MongrelKV pages (hard max 17179869184 on 64-bit, 1073741824 on 32-bit). Explicit config max_decoded_bytes takes precedence, but malformed or out-of-range env values always fail closed |  |
 
 ## Debug
 
