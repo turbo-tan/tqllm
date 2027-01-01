@@ -644,66 +644,86 @@ void test_mxfp4_kernels() {
         }
 
         const uint16_t kCanary = 0x5A5Au;
-        for (bool per_exp : {false, true}) {
-            const float clamp = per_exp ? 0.0f : 16.0f;
-            CHECK(cudaMemset(d_ydev.p, 0x5A, y_elems * 2) == cudaSuccess);
-            CHECK(cudaMemset(d_yhost.p, 0x5A, y_elems * 2) == cudaSuccess);
-            CHECK(cudaMemset(d_yact.p, 0x5A, y_elems * 2) == cudaSuccess);
-            CHECK(cudaMemset(d_yact_dev.p, 0x5A, y_elems * 2) == cudaSuccess);
+        auto check_gemm_4way = [&](const DevBuf<uint8_t> & dw, const DevBuf<uint8_t> & da, const DevBuf<__half> & dx,
+                                   const DevBuf<int> & dcnt, const DevBuf<int> & dgrp,
+                                   DevBuf<__nv_bfloat16> & dyd, DevBuf<__nv_bfloat16> & dyh,
+                                   DevBuf<__half> & dya, DevBuf<__half> & dyad,
+                                   const std::vector<int> & counts, const std::vector<int> & groups,
+                                   const std::vector<float> & wref, const std::vector<__half> & xhost,
+                                   int nE, int nRows, int nK, int nCap, int nTopk, int nOut,
+                                   bool per_exp, float clamp, const int * host_dev_cnt,
+                                   const std::vector<int> & check_rows) {
+            const size_t elems = size_t(nOut) * size_t(nRows);
+            CHECK(cudaMemset(dyd.p, 0x5A, elems * 2) == cudaSuccess);
+            CHECK(cudaMemset(dyh.p, 0x5A, elems * 2) == cudaSuccess);
+            CHECK(cudaMemset(dya.p, 0x5A, elems * 2) == cudaSuccess);
+            CHECK(cudaMemset(dyad.p, 0x5A, elems * 2) == cudaSuccess);
 
-            // Also pass counts == nullptr on host-count path for per_exp == true to verify null device counts work.
-            const int * host_dev_cnt = per_exp ? nullptr : d_cnt.p;
-            tqllm_cuda::mxfp4_expert_gemm(d_w.p, d_a.p, d_x.p, d_ydev.p, rows, k, d_cnt.p, d_grp.p, cap, E, topk, per_exp, nullptr);
-            tqllm_cuda::mxfp4_expert_gemm_with_host_counts(d_w.p, d_a.p, d_x.p, d_yhost.p, rows, k, host_dev_cnt, h_counts.data(),
-                                                           d_grp.p, cap, E, topk, per_exp, nullptr);
-            tqllm_cuda::mxfp4_expert_gemm_clamped_relu_sqr_h(d_w.p, d_a.p, d_x.p, d_yact.p, rows, k, clamp, host_dev_cnt,
-                                                             h_counts.data(), d_grp.p, cap, E, topk, per_exp, nullptr);
-            tqllm_cuda::mxfp4_expert_gemm_clamped_relu_sqr_h(d_w.p, d_a.p, d_x.p, d_yact_dev.p, rows, k, clamp, d_cnt.p,
-                                                             nullptr, d_grp.p, cap, E, topk, per_exp, nullptr);
+            tqllm_cuda::mxfp4_expert_gemm(dw.p, da.p, dx.p, dyd.p, nRows, nK, dcnt.p, dgrp.p, nCap, nE, nTopk, per_exp, nullptr);
+            tqllm_cuda::mxfp4_expert_gemm_with_host_counts(dw.p, da.p, dx.p, dyh.p, nRows, nK, host_dev_cnt, counts.data(),
+                                                           dgrp.p, nCap, nE, nTopk, per_exp, nullptr);
+            tqllm_cuda::mxfp4_expert_gemm_clamped_relu_sqr_h(dw.p, da.p, dx.p, dya.p, nRows, nK, clamp, host_dev_cnt,
+                                                             counts.data(), dgrp.p, nCap, nE, nTopk, per_exp, nullptr);
+            tqllm_cuda::mxfp4_expert_gemm_clamped_relu_sqr_h(dw.p, da.p, dx.p, dyad.p, nRows, nK, clamp, dcnt.p,
+                                                             nullptr, dgrp.p, nCap, nE, nTopk, per_exp, nullptr);
             CHECK(cudaDeviceSynchronize() == cudaSuccess);
 
-            const auto ydev = d_ydev.download(y_elems);
-            const auto yhost = d_yhost.download(y_elems);
-            const auto yact = d_yact.download(y_elems);
-            const auto yact_dev = d_yact_dev.download(y_elems);
-            CHECK(std::memcmp(ydev.data(), yhost.data(), ydev.size() * 2) == 0);
-            CHECK(std::memcmp(yact.data(), yact_dev.data(), yact.size() * 2) == 0);
+            const auto ydev = dyd.download(elems);
+            const auto yhost = dyh.download(elems);
+            const auto yact = dya.download(elems);
+            const auto yact_dev = dyad.download(elems);
+            CHECK(std::memcmp(ydev.data(), yhost.data(), elems * 2) == 0);
+            CHECK(std::memcmp(yact.data(), yact_dev.data(), elems * 2) == 0);
 
-            std::vector<uint8_t> written(size_t(out_rows), 0u);
-            for (int e = 0; e < E; ++e) {
-                for (int j = 0; j < h_counts[size_t(e)]; ++j) {
-                    const int a = h_groups[size_t(e) * size_t(cap) + size_t(j)];
+            std::vector<uint8_t> written(size_t(nOut), 0u);
+            auto check_row = [&](int e, int a, int xr, int r) {
+                double acc = 0.0;
+                for (int c = 0; c < nK; ++c)
+                    acc += double(wref[size_t((e * nRows + r) * nK + c)]) * double(__half2float(xhost[size_t(xr * nK + c)]));
+                const float rb = round_bf16(float(acc));
+                const float gy = __bfloat162float(ydev[size_t(a * nRows + r)]);
+                CHECK(std::isfinite(gy) && std::fabs(double(gy) - double(rb)) <= bf16_ulp(rb) * 1.01 + 1e-4);
+                float ract = 0.0f;
+                if (gy > 0.0f) {
+                    const float cc = (clamp > 0.0f) ? (clamp * std::tanh(gy / clamp)) : gy;
+                    ract = cc * cc;
+                }
+                const float ga = __half2float(yact[size_t(a * nRows + r)]);
+                const float ref_h = __half2float(__float2half_rn(ract));
+                CHECK(std::isfinite(ga) && std::fabs(double(ga) - double(ref_h)) <= std::max(1e-3, std::fabs(double(ref_h)) * 2e-3));
+            };
+            for (int e = 0; e < nE; ++e) {
+                for (int j = 0; j < counts[size_t(e)]; ++j) {
+                    const int a = groups[size_t(e) * size_t(nCap) + size_t(j)];
                     if (a < 0) continue;
                     written[size_t(a)] = 1u;
-                    const int xr = per_exp ? a : (a / topk);
-                    for (int r = 0; r < rows; ++r) {
-                        double acc = 0.0;
-                        for (int c = 0; c < k; ++c)
-                            acc += double(ref_w[size_t((e * rows + r) * k + c)]) * double(__half2float(xh[size_t(xr * k + c)]));
-                        const float rb = round_bf16(float(acc));
-                        const float gy = __bfloat162float(ydev[size_t(a * rows + r)]);
-                        CHECK(std::isfinite(gy) && std::fabs(double(gy) - double(rb)) <= bf16_ulp(rb) * 1.01 + 1e-4);
-                        float ract = 0.0f;
-                        if (gy > 0.0f) {
-                            const float cc = (clamp > 0.0f) ? (clamp * std::tanh(gy / clamp)) : gy;
-                            ract = cc * cc;
-                        }
-                        const float ga = __half2float(yact[size_t(a * rows + r)]);
-                        const float ref_h = __half2float(__float2half_rn(ract));
-                        CHECK(std::isfinite(ga) && std::fabs(double(ga) - double(ref_h)) <= std::max(1e-3, std::fabs(double(ref_h)) * 2e-3));
+                    const int xr = per_exp ? a : (a / nTopk);
+                    if (check_rows.empty()) {
+                        for (int r = 0; r < nRows; ++r) check_row(e, a, xr, r);
+                    } else {
+                        for (int r : check_rows) check_row(e, a, xr, r);
                     }
                 }
             }
             // Untouched rows (including skipped -1 slots and trailing canary row) must preserve exact 0x5A5A bits.
-            for (int a = 0; a < out_rows; ++a) {
+            for (int a = 0; a < nOut; ++a) {
                 if (written[size_t(a)]) continue;
-                for (int r = 0; r < rows; ++r) {
+                for (int r = 0; r < nRows; ++r) {
                     uint16_t b0 = 0, b1 = 0;
-                    std::memcpy(&b0, &ydev[size_t(a * rows + r)], 2);
-                    std::memcpy(&b1, &yact[size_t(a * rows + r)], 2);
+                    std::memcpy(&b0, &ydev[size_t(a * nRows + r)], 2);
+                    std::memcpy(&b1, &yact[size_t(a * nRows + r)], 2);
                     CHECK(b0 == kCanary && b1 == kCanary);
                 }
             }
+        };
+
+        for (bool per_exp : {false, true}) {
+            const float clamp = per_exp ? 0.0f : 16.0f;
+            // Also pass counts == nullptr on host-count path for per_exp == true to verify null device counts work.
+            const int * host_dev_cnt = per_exp ? nullptr : d_cnt.p;
+            check_gemm_4way(d_w, d_a, d_x, d_cnt, d_grp, d_ydev, d_yhost, d_yact, d_yact_dev,
+                            h_counts, h_groups, ref_w, xh, E, rows, k, cap, topk, out_rows,
+                            per_exp, clamp, host_dev_cnt, {});
         }
 
         // Counts > capacity clamping must match capped counts on both device-counts and host-counts paths.
@@ -889,6 +909,45 @@ void test_mxfp4_kernels() {
                 for (int r = 0; r < gRows; ++r) {
                     CHECK(__bfloat162float(gy[size_t(a * gRows + r)]) == wants[a]);
                 }
+            }
+        }
+
+        // Ragged-K (k % 256 != 0, including odd nb > 8 for unaligned 8-byte aux loads and cross-b_base sX double-buffer
+        // handoff) + partial BM=128 rows + both full-16 and partial-16 WMMA epilogue column groups + 0x5A5A canaries.
+        {
+            const int rE = 8, rRows = 135, rCap = 64, rTopk = 2;
+            const std::vector<int> r_counts = {1, 15, 16, 17, 32, 48, 63, 64};
+            int rTotal = 0;
+            for (int c : r_counts) rTotal += c;
+            const int rOut = rTotal + 1;
+            std::vector<int> r_groups(size_t(rE) * size_t(rCap), -1);
+            int rCur = 0;
+            for (int e = 0; e < rE; ++e) {
+                for (int j = 0; j < r_counts[size_t(e)]; ++j) {
+                    if ((e == 2 && j == 7) || (e == 7 && j == 33)) continue;  // interior -1 in full-16 groups
+                    r_groups[size_t(e) * size_t(rCap) + size_t(j)] = rCur++;
+                }
+            }
+            DevBuf<int> d_rc{r_counts.size()}, d_rg{r_groups.size()};
+            d_rc.upload(r_counts); d_rg.upload(r_groups);
+            const size_t ry_elems = size_t(rOut) * size_t(rRows);
+            DevBuf<__nv_bfloat16> d_ryd{ry_elems}, d_ryh{ry_elems};
+            DevBuf<__half> d_rya{ry_elems}, d_ryad{ry_elems};
+            const std::vector<int> sample_rows = {0, 1, 15, 16, 127, 128, rRows - 1};
+            for (int rK : {64, 96, 160, 224, 288, 320, 352}) {
+                std::vector<uint8_t> rw, ra;
+                std::vector<float> rref_w;
+                make_split_mxfp4(rng, rE * rRows, rK, rw, ra, rref_w);
+                const auto rxf = rng.vec(size_t(rTotal) * size_t(rK), 0.15f);
+                std::vector<__half> rxh(rxf.size());
+                for (size_t i = 0; i < rxf.size(); ++i) rxh[i] = __float2half_rn(rxf[i]);
+                DevBuf<uint8_t> d_rw{rw.size()}, d_ra{ra.size()};
+                DevBuf<__half> d_rx{rxh.size()};
+                d_rw.upload(rw); d_ra.upload(ra); d_rx.upload(rxh);
+                const bool per_exp = ((rK / 32) & 1) != 0;
+                check_gemm_4way(d_rw, d_ra, d_rx, d_rc, d_rg, d_ryd, d_ryh, d_rya, d_ryad,
+                                r_counts, r_groups, rref_w, rxh, rE, rRows, rK, rCap, rTopk, rOut,
+                                per_exp, 16.0f, nullptr, sample_rows);
             }
         }
     }
