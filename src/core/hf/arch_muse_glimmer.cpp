@@ -12,6 +12,7 @@
 #include <cmath>
 #include <cstring>
 #include <filesystem>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -213,7 +214,8 @@ void hf_map_muse_glimmer(const HfFolder & h, GgufFile & f) {
     }
 
     const std::string P = (h.has("model.language_model.embed_tokens.weight") ||
-                           h.has("model.language_model.embed_tokens.weight_packed"))
+                           h.has("model.language_model.embed_tokens.weight_packed") ||
+                           h.has("model.language_model.embed_tokens.trellis"))
         ? "model.language_model."
         : "model.";
     // Pre-quantized MLX affine/MXFP4 checkpoints store U32 packed weights + .scales/.biases;
@@ -224,9 +226,11 @@ void hf_map_muse_glimmer(const HfFolder & h, GgufFile & f) {
         return;
     }
     auto & T = f.tensors;
-    T["token_embd.weight"] = (h.has(P + "embed_tokens.weight_packed") || h.has(P + "embed_tokens.weight_scale_2"))
-        ? h.matrix(P + "embed_tokens")
-        : h.plain(P + "embed_tokens.weight");
+    T["token_embd.weight"] = h.has(P + "embed_tokens.trellis")
+        ? h.rotated_table(P + "embed_tokens", n_embd)
+        : (h.has(P + "embed_tokens.weight_packed") || h.has(P + "embed_tokens.weight_scale_2"))
+            ? h.matrix(P + "embed_tokens")
+            : h.plain(P + "embed_tokens.weight");
     // Final norm is unfolded MuseGlimmerRMSNorm (w, NOT 1 + w).
     T["output_norm.weight"] = h.norm(P + "norm.weight", false);
     std::string head = P + "embed_tokens";  // tied, unless the folder stores a head
@@ -235,7 +239,43 @@ void hf_map_muse_glimmer(const HfFolder & h, GgufFile & f) {
             head = m;
             break;
         }
-    T["output.weight"] = h.matrix(head);
+    if (head == P + "embed_tokens" && h.has(head + ".trellis")) {
+        const auto & emb = T.at("token_embd.weight");
+        if (!emb.gather || emb.ne.size() != 2 || !emb.ne[0] || !emb.ne[1] ||
+            emb.ne[1] > std::numeric_limits<uint64_t>::max() / emb.ne[0] / 2u) {
+            throw std::runtime_error("hf: muse-glimmer tied rotated embedding has invalid shape");
+        }
+        const uint64_t cols = emb.ne[0], rows = emb.ne[1];
+        GgufTensor out;
+        out.type = GGML_BF16;
+        out.ne = {cols, rows};
+        out.bytes = rows * cols * 2u;
+        out.file = emb.file;
+        out.make = [gather = emb.gather, rows, cols] {
+            constexpr uint64_t kChunk = 256u;
+            const uint64_t cap = std::min(kChunk, rows);
+            std::vector<char> bytes(size_t(rows * cols * 2u));
+            std::vector<uint64_t> ids;
+            ids.reserve(size_t(cap));
+            std::vector<float> buf(size_t(cap * cols));
+            for (uint64_t r0 = 0; r0 < rows; r0 += kChunk) {
+                const uint64_t nr = std::min(kChunk, rows - r0);
+                ids.resize(size_t(nr));
+                for (uint64_t i = 0; i < nr; ++i) ids[size_t(i)] = r0 + i;
+                gather(ids, buf.data());
+                const size_t n = size_t(nr * cols);
+                char * dst = bytes.data() + size_t(r0 * cols * 2u);
+                for (size_t i = 0; i < n; ++i) {
+                    const uint16_t b = hf_to_bf16(buf[i]);
+                    std::memcpy(dst + i * 2u, &b, 2);
+                }
+            }
+            return bytes;
+        };
+        T["output.weight"] = std::move(out);
+    } else {
+        T["output.weight"] = h.matrix(head);
+    }
     // An EXL3 head stores the vocabulary rounded up to its 128-row tile; the extra rows are not tokens.
     if (auto & o = T["output.weight"]; o.type == GGML_X3 && o.ne[1] > vocab && o.ne[1] == (uint64_t(vocab) + 127u) / 128u * 128u)
         o.ne[1] = vocab;

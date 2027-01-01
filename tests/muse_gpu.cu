@@ -1950,6 +1950,7 @@ namespace tqllm {
 int run_muse15_extra_cases(const std::filesystem::path & dir, int dev_count);
 int run_muse15_sampled_spec_case(const std::filesystem::path & dir, int gpu_count);
 int run_muse_qsa_case(const std::filesystem::path & dir);
+int run_muse15_exl3_ora_case(const std::filesystem::path & dir);
 }  // namespace tqllm
 int main() {
     int count = 0;
@@ -1957,7 +1958,6 @@ int main() {
         std::puts("skipped: no CUDA device");
         return 77;
     }
-
     const auto dir = std::filesystem::temp_directory_path() /
                      ("tqllm_muse_gpu_" + std::to_string(tqllm::os::process_id()));
     std::filesystem::create_directories(dir);
@@ -1968,7 +1968,6 @@ int main() {
             std::filesystem::remove_all(d, ec);
         }
     } cleanup{dir};
-
     int fails = 0;
     // End-to-end 4-layer BF16 activation chain vs pure FP32 CPU reference (~1-2% of logit scale, plus exact greedy=5/5).
     fails += run_parity_case("bf16_unfused", (dir / "muse_bf16.gguf").string(), GGML_BF16, false, 5e-2f);
@@ -1995,6 +1994,7 @@ int main() {
     write_mini_muse_gguf((dir / "muse_mini_qsa.gguf").string(), GGML_BF16, true, false, 2u, 0xffffffffu, 1u, true, 1.4f, 0.5f, 10.0f,
                          1e-6f, 1e-8f, 1e4f, 1e4f, 12288u, 128u, 0xffffffffu, true);  // a window wider than any draft tree, as in the model
     fails += run_muse_qsa_case(dir);
+    if (tqllm::has_mma_m16n8()) fails += run_muse15_exl3_ora_case(dir);
     std::printf("test-muse-gpu: %s\n", fails ? "FAIL" : "ALL PASS");
     return fails ? 1 : 0;
 }
