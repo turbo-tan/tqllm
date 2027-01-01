@@ -605,6 +605,46 @@ __device__ __forceinline__ void v2_reduce4_pair(int & d_lo, int & d_hi) {
 
 // ---- Dense packed-code kernels (instantiated across fitq2_dense_lo_hip.hip & fitq2_dense_hi_hip.hip) ----
 
+// Shared K-warp reduction and output epilogue for fitq2_decode_k and fitq2_decode_wmma_k.
+// Preserves exact left-associative ((r0+r1)+r2)+r3 order and uses accum indexing directly to avoid flat stores.
+template<int KW, int MaxTok, int RowStride>
+__device__ __forceinline__ void v2_decode_reduce_store(
+    const float (&red)[4 / KW][KW][MaxTok][RowStride], const V2DenseSlices & slices,
+    int grp, uint32_t rt_local, uint32_t kp, uint32_t lane,
+    int row0, int rows, int token0, int tokens, int n_tok,
+    bool fused, int split, float * __restrict__ accum, void * __restrict__ out, A8OutMode mode) {
+    const int local_tid = int(kp * 32u + lane);
+    const int active_elems = (MaxTok == 1) ? 16 : (n_tok * 16);
+    if (local_tid >= active_elems) return;
+    const int lr = local_tid & 15;
+    const int r = row0 + lr;
+    const int groups = slices.groups;
+    float sc = 0.f;
+    size_t dst_base = 0u;
+    if (fused) {
+        const auto & h = *static_cast<const FitqSlot *>(slices.meta.ptr[grp]);
+        sc = __fmul_rn(h.unit, __ldg(static_cast<const float *>(slices.aux.ptr[grp]) + r));
+    } else {
+        dst_base = (size_t(split) * size_t(groups) + size_t(grp)) * size_t(tokens) * size_t(rows);
+    }
+#pragma unroll
+    for (int tid = local_tid; tid < MaxTok * 16; tid += KW * 32) {
+        const int c = tid >> 4;
+        if (MaxTok == 1 || c < n_tok) {
+            float sum = __fadd_rn(red[rt_local][0][c][lr], red[rt_local][1][c][lr]);
+            if constexpr (KW == 4) {
+                sum = __fadd_rn(__fadd_rn(sum, red[rt_local][2][c][lr]), red[rt_local][3][c][lr]);
+            }
+            if (fused) {
+                store_out(out, (size_t(token0 + c) * size_t(groups) + size_t(grp)) * size_t(rows) + size_t(r),
+                          __fmul_rn(sum, sc), mode);
+            } else {
+                accum[dst_base + size_t(token0 + c) * size_t(rows) + size_t(r)] = sum;
+            }
+        }
+    }
+}
+
 // Decode / small-batch Block-128 sudot4 kernel for all 15 packed codes (fq0p5..fq6).
 // 128 threads = (4 / KW) row-tiles (16 rows each) x KW K-warps per CTA (KW in {2, 4});
 // each K-warp walks b = b0 + kp; b < b1; b += KW. Short-K splits (nb <= 10 * splits) use KW=2 (2 row-tiles/CTA)
@@ -736,37 +776,157 @@ __global__ void __launch_bounds__(128) fitq2_decode_k(
         }
     }
     __syncthreads();
+    v2_decode_reduce_store<KW>(
+        red, slices, grp, rt_local, kp, lane, row0, rows, token0, tokens, n_tok, fused, split, accum, out, mode);
+}
 
-    const int local_tid = int(kp * 32u + lane);
-    const int active_elems = (MaxTok == 1) ? 16 : (n_tok * 16);
-    if (local_tid < active_elems) {
-        const int lr = local_tid & 15;
-        const int r = row0 + lr;
-        float sc = 0.f;
-        float * dst = nullptr;
-        if (fused) {
-            const auto & h = *static_cast<const FitqSlot *>(slices.meta.ptr[grp]);
-            sc = __fmul_rn(h.unit, __ldg(static_cast<const float *>(slices.aux.ptr[grp]) + r));
-        } else {
-            dst = accum + (size_t(split) * size_t(groups) + size_t(grp)) * size_t(tokens) * size_t(rows);
-        }
-#pragma unroll
-        for (int tid = local_tid; tid < MaxTok * 16; tid += KW * 32) {
-            const int c = tid >> 4;
-            if (MaxTok == 1 || c < n_tok) {
-                float sum = __fadd_rn(red[rt_local][0][c][lr], red[rt_local][1][c][lr]);
-                if constexpr (KW == 4) {
-                    sum = __fadd_rn(__fadd_rn(sum, red[rt_local][2][c][lr]), red[rt_local][3][c][lr]);
-                }
-                if (fused) {
-                    store_out(out, (size_t(token0 + c) * size_t(groups) + size_t(grp)) * size_t(rows) + size_t(r),
-                              __fmul_rn(sum, sc), mode);
-                } else {
-                    dst[size_t(token0 + c) * size_t(rows) + size_t(r)] = sum;
-                }
+__device__ __forceinline__ uint4 v2_load_u4_aligned4(const char * base, size_t byte_off) {
+    uint4 v;
+    __builtin_memcpy(&v, __builtin_assume_aligned(base + byte_off, 4), sizeof(v));
+    return v;
+}
+
+// Multi-token (4..8 tokens/tile, plus 1..8 tail tiles for tokens > 8) Block-128 wave32 INT8 WMMA
+// dense decode/verify kernel for packed codes. Placing w[16][10] at offset 0 lets LLVM coalesce
+// weight LDS writes into 2x ds_store_2addr_b32 and reads into 1x ds_load_2addr_b64; padding
+// x[8][36] (144 B/row, 16B-aligned) eliminates ds_load_b64 bank conflicts within the same 7,168 B
+// LDS allocation granule (zero CTA barriers inside the K-loop). Preserves exact modulo-KW K-warp
+// striding and left-associative ((r0+r1)+r2)+r3 reduction order so outputs remain bit-identical to
+// fitq2_decode_k<Code, 1, KW> across all tokens, single & grouped slices, and fused & split-K paths.
+template<int Code, int KW>
+__global__ void __launch_bounds__(128) fitq2_decode_wmma_k(
+    V2DenseSlices slices, int rows, int cols, A8Act act, int tokens,
+    float * __restrict__ accum, void * __restrict__ out, A8OutMode mode) {
+    namespace wmma = tqllm_hip::wmma;
+    static_assert(KW == 2 || KW == 4, "fitq2_decode_wmma_k: KW must be 2 or 4");
+    constexpr int RT = 4 / KW;
+    struct WarpStage {
+        alignas(16) uint32_t w[16][kV2WmmaWStride];  // 640 B (offset 0, 16B-multiple)
+        alignas(16) uint32_t x[8][36];               // 1,152 B (144 B/row -> 0 read bank conflicts)
+    };
+    union Shared {
+        WarpStage stage[4];
+        alignas(16) float red[RT][KW][8][17];
+    };
+    static_assert(sizeof(Shared) == 7168u, "fitq2_decode_wmma_k: LDS must stay <= 7168 B");
+    __shared__ Shared smem;
+
+    const uint32_t lane = uint32_t(threadIdx.x) & 31u;
+    const uint32_t wid = uint32_t(threadIdx.x) >> 5;
+    const uint32_t rt_local = wid / uint32_t(KW);
+    const uint32_t kp = wid % uint32_t(KW);
+    const uint32_t g = lane >> 2, t = lane & 3u;
+
+    const int groups = slices.groups;
+    const int grp = (groups > 1) ? int(blockIdx.y) : 0;
+    const uint32_t row_tile = blockIdx.x * uint32_t(RT) + rt_local;
+    const int row0 = int(row_tile << 4);
+    const int token0 = (groups > 1) ? 0 : int(blockIdx.y * 8u);
+    const int n_tok = min(8, tokens - token0);
+    if (n_tok <= 0) return;
+
+    const int act_base = (groups > 1) ? (grp * tokens) : token0;
+    const int nb = cols >> 7;
+    const bool fused = (accum == nullptr);
+    const int splits = fused ? 1 : int(gridDim.z);
+    const int split = fused ? 0 : int(blockIdx.z);
+    const int b0 = (splits == 1) ? 0 : int((uint32_t(nb) * uint32_t(split)) / uint32_t(splits));
+    const int b1 = (splits == 1) ? nb : int((uint32_t(nb) * uint32_t(split + 1)) / uint32_t(splits));
+
+    constexpr uint32_t tw = uint32_t(fitq_tile_words(Code));
+    constexpr float kCentreShift = fitq_v2_gpu_centre_shift(uint8_t(Code));
+    constexpr bool kHasCentre = kCentreShift != 0.f;
+    constexpr bool kXor = fitq_v2_gpu_xor_sign(uint8_t(Code));
+    constexpr uint8_t kBias = fitq_v2_gpu_bias(uint8_t(Code));
+
+    const uint32_t nt = uint32_t(rows) >> 4;
+    const size_t k_tile_stride = size_t(nt) * tw;
+    const uint32_t * w_base = static_cast<const uint32_t *>(slices.p.ptr[grp]);
+    const WarpTileDecoder<Code> dec(lane);
+
+    const int r_load = int(lane >> 3);  // 0..3
+    const int v_load = int(lane & 7u);  // 0..7
+    const int lds_col = v_load << 2;
+    const bool load_x0 = (r_load < n_tok);
+    const bool load_x1 = ((4 + r_load) < n_tok);
+    const auto * const q_bytes = reinterpret_cast<const char *>(act.q);
+    const char * const x0_base = q_bytes + size_t(act_base + (load_x0 ? r_load : 0)) * size_t(cols) + size_t(v_load << 4);
+    const char * const x1_base = q_bytes + size_t(act_base + (load_x1 ? (4 + r_load) : 0)) * size_t(cols) + size_t(v_load << 4);
+
+    const int w_r = wmma::out_b_idx(lane);
+    const bool tok_ok = (w_r < n_tok);
+    const int x_r = tok_ok ? w_r : 0;
+    const size_t amax_row = tok_ok ? (size_t(act_base + w_r) * size_t(nb)) : 0u;
+
+    WarpStage & st = smem.stage[wid];
+    float acc[wmma::kAccRegs] = {};
+
+    for (int b = b0 + int(kp); b < b1; b += KW) {
+        const size_t x_off = size_t(b) << 7;
+        uint4 xv0 = make_uint4(0u, 0u, 0u, 0u);
+        uint4 xv1 = make_uint4(0u, 0u, 0u, 0u);
+        if (load_x0) xv0 = v2_load_u4_aligned4(x0_base, x_off);
+        if (load_x1) xv1 = v2_load_u4_aligned4(x1_base, x_off);
+
+        const uint32_t * tile0 = w_base + (size_t(uint32_t(b) << 3) * nt + row_tile) * tw;
+        uint32_t cw0, fw0, cw1, fw1;
+        dec.load_raw(tile0, lane, cw0, fw0);
+        dec.load_raw(tile0 + k_tile_stride, lane, cw1, fw1);
+
+        if (load_x0) __builtin_memcpy(__builtin_assume_aligned(&st.x[r_load][lds_col], 16), &xv0, sizeof(xv0));
+        if (load_x1) __builtin_memcpy(__builtin_assume_aligned(&st.x[4 + r_load][lds_col], 16), &xv1, sizeof(xv1));
+
+        wmma::I32Acc d = wmma::zero_i32();
+#pragma unroll 1
+        for (int s = 0; s < 4; ++s) {
+            uint32_t a0, a1, a2, a3;
+            dec.template decode_loaded<kXor, kBias>(cw0, fw0, a0, a1);
+            dec.template decode_loaded<kXor, kBias>(cw1, fw1, a2, a3);
+            st.w[g][t] = a0;
+            st.w[g + 8u][t] = a1;
+            st.w[g][4u + t] = a2;
+            st.w[g + 8u][4u + t] = a3;
+            wmma::wave_lds_barrier();
+            uint32_t ncw0 = 0u, nfw0 = 0u, ncw1 = 0u, nfw1 = 0u;
+            if (s < 3) {
+                // Advance only when prefetching s+1 (never forms a pointer past the final pair)
+                // and load into fresh locals so VMEM overlaps with ds_load + 2x WMMA.
+                tile0 += 2u * k_tile_stride;
+                dec.load_raw(tile0, lane, ncw0, nfw0);
+                dec.load_raw(tile0 + k_tile_stride, lane, ncw1, nfw1);
             }
+#pragma unroll
+            for (int half = 0; half < 2; ++half) {
+                const wmma::I8Frag fa = wmma::load_i8_frag_seg4(&st.w[w_r][half << 2], lane);
+                const wmma::I8Frag fb = wmma::load_i8_frag_seg4(&st.x[x_r][(s << 3) + (half << 2)], lane);
+                d = wmma::mma_i8(fa, fb, d);
+            }
+            cw0 = ncw0; fw0 = nfw0; cw1 = ncw1; fw1 = nfw1;
+            wmma::wave_lds_barrier();
+        }
+
+        // Load Block-128 scale/sum after the s=0..3 loop so they stay off the s-loop VGPR budget
+        // and never stall the initial s=0 weight-pair prefetch.
+        const float step = tok_ok ? __ldg(act.amax + amax_row + size_t(b)) : 0.f;
+        const int qsum = (kHasCentre && tok_ok) ? __ldg(act.sum + amax_row + size_t(b)) : 0;
+        const float ct = (kHasCentre && tok_ok) ? __fmul_rn(kCentreShift, float(qsum)) : 0.f;
+#pragma unroll
+        for (int i = 0; i < wmma::kAccRegs; ++i) {
+            const float dot = kHasCentre ? __fsub_rn(float(d[i]), ct) : float(d[i]);
+            acc[i] = __fadd_rn(acc[i], __fmul_rn(dot, step));
         }
     }
+
+    __syncthreads();
+    if (tok_ok) {
+#pragma unroll
+        for (int i = 0; i < wmma::kAccRegs; ++i) {
+            smem.red[rt_local][kp][w_r][wmma::out_a_idx(lane, i)] = acc[i];
+        }
+    }
+    __syncthreads();
+    v2_decode_reduce_store<KW>(
+        smem.red, slices, grp, rt_local, kp, lane, row0, rows, token0, tokens, n_tok, fused, split, accum, out, mode);
 }
 
 template<int Code>
@@ -799,10 +959,11 @@ void launch_v2_decode_code(const V2DenseSlices & slices, int rows, int cols, A8A
     v2_check_grid(grid, 128u, "FITQ2 decode");
     if (tokens == 1) {
         fitq2_decode_k<Code, 1, KW><<<grid, 128, 0, s>>>(slices, rows, cols, act, tokens, accum, out, mode);
-    } else if (tokens <= 4) {
+    } else if (tokens <= 3) {
+        // Keep MaxTok=4 (power-of-2 sx/red strides) for tokens 2..3; MaxTok=3 regresses small-batch fq3p5.
         fitq2_decode_k<Code, 4, KW><<<grid, 128, 0, s>>>(slices, rows, cols, act, tokens, accum, out, mode);
     } else {
-        fitq2_decode_k<Code, 8, KW><<<grid, 128, 0, s>>>(slices, rows, cols, act, tokens, accum, out, mode);
+        fitq2_decode_wmma_k<Code, KW><<<grid, 128, 0, s>>>(slices, rows, cols, act, tokens, accum, out, mode);
     }
 }
 
@@ -814,6 +975,8 @@ void launch_v2_dense_hip(const Mat & m, A8Act act, int tokens, int tile, int spl
     if (m.rows <= 0 || (m.rows & 127) != 0 || m.cols <= 0 || (m.cols & 127) != 0)
         throw std::invalid_argument("FITQ2 hip: rows and cols must be positive multiples of 128");
     if (splits <= 0) throw std::invalid_argument("FITQ2 hip: splits must be positive");
+    if (uint64_t(uint32_t(m.cols >> 7)) * uint64_t(uint32_t(splits)) > uint64_t(UINT32_MAX))
+        throw std::invalid_argument("FITQ2 hip: cols/splits product exceeds 32-bit split range");
     require_v2_s8("FITQ2 hip");
     if (tile == 8) {
         const bool fused = (splits == 1 && (m.layout >> 8) == 0u && !accum);

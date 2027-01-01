@@ -352,9 +352,25 @@ void test_dense_all_16_codes() {
             {kFitqCodeFq3p5,  256, 2432, true,  2},  // nb=19, splits=2 (uneven)   -> KW=2 split-K rotated
             {kFitqCodeFq3p5,  256, 2688, false, 2},  // nb=21, splits=2 (boundary +1, uneven) -> KW=4 split-K unrotated
             {kFitqCodeFq4,    256, 2688, true,  2},  // nb=21, splits=2 (kHasCentre, uneven)  -> KW=4 split-K rotated
+            {kFitqCodeFq5,    256, 1280, false, 1},  // nb=10, splits=1 (kHasCentre, fine=3)  -> KW=2 fused + modes
+            {kFitqCodeFq5,    256, 2688, true,  2},  // nb=21, splits=2 (kHasCentre, uneven)  -> KW=4 split-K rotated
+            {kFitqCodeFq6,    256, 1408, false, 1},  // nb=11, splits=1 (!kHasCentre, fine=4) -> KW=4 fused + null sum
             {kFitqCodePlain8, 256, 640,  false, 1},  // nb=5  (nb%4=1 tail), plain8 fused
             {kFitqCodePlain8, 256, 1280, false, 1},  // nb=10 (nb%4=2, 3 iters/K-warp), plain8 fused + modes
             {kFitqCodePlain8, 256, 1408, true,  1},  // nb=11 (nb%4=3, 3 iters/K-warp), plain8 rotated
+        };
+        auto run_ref1 = [](const WeightFormat * f, const Mat & mat, const float * d_xp, int n) {
+            const size_t elems = size_t(n) * size_t(mat.rows), ws_b = f->a8_workspace_bytes(mat, 1, false);
+            DevBuf<float> d_y{elems};
+            ck(cudaMemset(d_y.p, 0xff, elems * sizeof(float)));
+            DevBuf<char> d_ws{ws_b};
+            for (int t = 0; t < n; ++t) {
+                if (ws_b) ck(cudaMemset(d_ws.p, 0xff, ws_b));
+                f->project_a8(mat, d_xp + size_t(t) * size_t(mat.cols), d_y.p + size_t(t) * size_t(mat.rows),
+                              A8OutMode::F32, 1, nullptr, ws_b ? d_ws.p : nullptr, nullptr);
+            }
+            ck(cudaDeviceSynchronize());
+            return d_y.get(elems);
         };
         uint32_t kseed = 9100u;
         for (const auto & tc : kDecodeCases) {
@@ -385,52 +401,43 @@ void test_dense_all_16_codes() {
                 return d_y.get(y_elems);
             };
 
-            const auto y1_col0 = run_f32(d_x.p, 1);
-            const auto y1_col7 = run_f32(d_x.p + 7u * size_t(tc.cols), 1);
-            std::vector<float> prev_y = y1_col0;
-            int prev_n = 1;
+            // Independent standalone n=1 reference across all 8 tokens.
+            const auto ref_n1 = run_ref1(fmt, m, d_x.p, 8);
             for (int n : {1, 2, 3, 4, 5, 6, 7, 8}) {
-                const auto got = (n == 1) ? y1_col0 : run_f32(d_x.p, n);
+                const auto got = run_f32(d_x.p, n);
                 std::vector<float> ref_sub(ref_y.begin(), ref_y.begin() + ptrdiff_t(size_t(n) * size_t(tc.rows)));
                 CHK(max_abs_finite(got, ref_sub) < 1e-2);
-                if (n > 1) {
-                    // Every preceding column must match bit-identically across all MaxTok transitions (1..8).
-                    CHK(std::memcmp(prev_y.data(), got.data(), size_t(prev_n) * size_t(tc.rows) * sizeof(float)) == 0);
-                }
-                if (n == 8) {
-                    // Column 7 exercises the 2nd KW=2 reduction iteration (tid += 64) bitwise vs standalone n=1.
-                    CHK(std::memcmp(y1_col7.data(), got.data() + 7u * size_t(tc.rows),
-                                    size_t(tc.rows) * sizeof(float)) == 0);
-                }
-                prev_y = got;
-                prev_n = n;
+                // Every column (including col 7 on KW=2's 2nd reduction iter) must match standalone n=1 bit-for-bit.
+                CHK(std::memcmp(ref_n1.data(), got.data(), size_t(n) * size_t(tc.rows) * sizeof(float)) == 0);
             }
-            if (tc.code == kFitqCodePlain8 && !tc.rot_out && tc.cols == 1280) {
-                // Fused plain8 multi-token non-F32 output modes (n=6) + direct tile=8 multi-tile (tokens=9, blockIdx.y>0)
-                // + 4B-misaligned weight stream scalar fallback (w_vec16 == false).
+            const bool plain8_1280 = (tc.code == kFitqCodePlain8 && !tc.rot_out && tc.cols == 1280);
+            if (!tc.rot_out && tc.expect_splits == 1 &&
+                (plain8_1280 || tc.code == kFitqCodeFq4 || tc.code == kFitqCodeFq5)) {
+                // Fused multi-token non-F32 output modes (n=5 for fq4, n=6 for fq5/plain8) vs independent n=1.
+                const size_t n_m = (tc.code == kFitqCodeFq4) ? 5u : 6u, elems = n_m * size_t(tc.rows);
                 for (A8OutMode mode : {A8OutMode::BF16, A8OutMode::BF16AsF32, A8OutMode::F16FromBf16}) {
-                    const size_t elem_b = a8_out_elem_bytes(mode);
-                    const size_t n_m = 6u, elems = n_m * size_t(tc.rows);
-                    DevBuf<char> d_ym{elems * elem_b};
-                    const size_t ws_b = fmt->a8_workspace_bytes(m, int(n_m), false);
-                    DevBuf<char> d_ws{ws_b};
+                    const size_t elem_b = a8_out_elem_bytes(mode), ws_b = fmt->a8_workspace_bytes(m, int(n_m), false);
+                    DevBuf<char> d_ym{elems * elem_b}, d_ws{ws_b};
+                    ck(cudaMemset(d_ym.p, 0xff, elems * elem_b));
+                    if (ws_b) ck(cudaMemset(d_ws.p, 0xff, ws_b));
                     fmt->project_a8(m, d_x.p, d_ym.p, mode, int(n_m), nullptr, ws_b ? d_ws.p : nullptr, nullptr);
                     ck(cudaDeviceSynchronize());
                     const auto got_b = d_ym.get(elems * elem_b);
                     for (size_t i = 0; i < elems; ++i) {
-                        const float v = prev_y[i];
-                        if (mode == A8OutMode::BF16) {
-                            const __nv_bfloat16 e = __float2bfloat16_rn(v);
-                            CHK(std::memcmp(got_b.data() + i * 2u, &e, 2u) == 0);
-                        } else if (mode == A8OutMode::BF16AsF32) {
-                            const float e = __bfloat162float(__float2bfloat16_rn(v));
+                        const __nv_bfloat16 bf = __float2bfloat16_rn(ref_n1[i]);
+                        if (mode == A8OutMode::BF16) CHK(std::memcmp(got_b.data() + i * 2u, &bf, 2u) == 0);
+                        else if (mode == A8OutMode::BF16AsF32) {
+                            const float e = __bfloat162float(bf);
                             CHK(std::memcmp(got_b.data() + i * 4u, &e, 4u) == 0);
                         } else {
-                            const __half e = __float2half_rn(__bfloat162float(__float2bfloat16_rn(v)));
+                            const __half e = __float2half_rn(__bfloat162float(bf));
                             CHK(std::memcmp(got_b.data() + i * 2u, &e, 2u) == 0);
                         }
                     }
                 }
+            }
+            if (plain8_1280) {
+                // Direct tile=8 multi-tile (tokens=9, blockIdx.y>0) + 4B-misaligned weight fallback (w_vec16=false).
                 const int n9 = 9;
                 const auto x9 = make_inputs(tc.cols, n9, kseed++);
                 DevBuf<float> d_x9{x9.size()}, d_y9{size_t(n9) * size_t(tc.rows)};
@@ -438,7 +445,6 @@ void test_dense_all_16_codes() {
                 DevBuf<char> d_act9{fmt->a8_act_bytes(tc.cols, n9)};
                 A8Act act9 = fmt->a8_act_view(d_act9.p, tc.cols, n9);
                 fmt->act_a8(m, d_x9.p, n9, tc.cols, act9, nullptr);
-                // Shift weight payload by +4B to exercise w_vec16 == false on multi-tile blockIdx.y > 0.
                 const size_t w_bytes = size_t(tc.rows) * size_t(tc.cols);
                 DevBuf<char> d_wpad{w_bytes + 4u};
                 ck(cudaMemcpy(d_wpad.p + 4, m.p, w_bytes, cudaMemcpyDeviceToDevice));
@@ -446,29 +452,66 @@ void test_dense_all_16_codes() {
                 m_unaligned.p = d_wpad.p + 4;
                 v2_mma_plain8(m_unaligned, act9, n9, 8, 1, nullptr, d_y9.p, A8OutMode::F32, nullptr);
                 ck(cudaDeviceSynchronize());
-                const auto y9 = d_y9.get(size_t(n9) * size_t(tc.rows));
-                for (int t = 0; t < n9; ++t) {
-                    const auto ref1 = run_f32(d_x9.p + size_t(t) * size_t(tc.cols), 1);
-                    CHK(std::memcmp(y9.data() + size_t(t) * size_t(tc.rows), ref1.data(),
-                                    size_t(tc.rows) * sizeof(float)) == 0);
-                }
+                const auto y9 = d_y9.get(size_t(n9) * size_t(tc.rows)), r9 = run_ref1(fmt, m, d_x9.p, n9);
+                CHK(std::memcmp(y9.data(), r9.data(), r9.size() * sizeof(float)) == 0);
             }
-            if (tc.code == kFitqCodeFq4 && !tc.rot_out && tc.expect_splits == 1) {
-                const size_t y_elems = 5u * size_t(tc.rows);
-                DevBuf<__nv_bfloat16> d_yb{y_elems};
-                ck(cudaMemset(d_yb.p, 0xff, y_elems * sizeof(__nv_bfloat16)));
-                const size_t ws_bytes = fmt->a8_workspace_bytes(m, 5, false);
-                DevBuf<char> d_ws{ws_bytes};
-                if (ws_bytes) ck(cudaMemset(d_ws.p, 0xff, ws_bytes));
-                fmt->project_a8(m, d_x.p, d_yb.p, A8OutMode::BF16, 5, nullptr, ws_bytes ? d_ws.p : nullptr, nullptr);
+            if (tc.code == kFitqCodeFq6) {
+                // !kHasCentre (fq6, KW=4): null act.sum must never be dereferenced and must match standalone n=1.
+                const int n6 = 6;
+                DevBuf<char> d_act6{fmt->a8_act_bytes(tc.cols, n6)};
+                A8Act act6 = fmt->a8_act_view(d_act6.p, tc.cols, n6);
+                fmt->act_a8(m, d_x.p, n6, tc.cols, act6, nullptr);
+                act6.sum = nullptr;
+                DevBuf<float> d_y6{size_t(n6) * size_t(tc.rows)};
+                ck(cudaMemset(d_y6.p, 0x5A, size_t(n6) * size_t(tc.rows) * sizeof(float)));
+                v2_mma_fq6(m, act6, n6, 8, 1, nullptr, d_y6.p, A8OutMode::F32, nullptr);
                 ck(cudaDeviceSynchronize());
-                const auto yb = d_yb.get(y_elems);
-                for (size_t i = 0; i < y_elems; ++i) {
-                    const __nv_bfloat16 exp = __float2bfloat16_rn(prev_y[i]);
-                    CHK(std::memcmp(&yb[i], &exp, sizeof exp) == 0);
-                }
+                const auto y6 = d_y6.get(size_t(n6) * size_t(tc.rows));
+                CHK(std::memcmp(y6.data(), ref_n1.data(), y6.size() * sizeof(float)) == 0);
             }
         }
+
+        // 3c. Packed WMMA decode edges: short-K idle K-warp (nb=1, KW=2), empty split (splits=2 > nb=1),
+        //     multi-tile n=9 (n_tok=1 tail) & n=14 (n_tok=6 -> load_x1 + 2nd KW=2 reduction iter on token0=8),
+        //     +4B-aligned act.q, and trailing poisoned act.{q,amax,sum} + 0x5A output tail canary.
+        const WeightFormat * fq5 = weight_format(GGML_FITQ2_FQ5);
+        OwnedPool pool;
+        const int rows = 128, cols1 = 128, n14 = 14, n9 = 9, n5 = 5;
+        const size_t y14_e = size_t(n14) * size_t(rows), y14_b = y14_e * sizeof(float);
+        const size_t y9_e = size_t(n9) * size_t(rows), y9_b = y9_e * sizeof(float);
+        const auto raw5 = make_v2_payload(kFitqCodeFq5, rows, cols1, false, false, 9801u);
+        const Mat m5 = fq5->load(raw5, rows, cols1, pool.uploader(), nullptr);
+        const auto x14 = make_inputs(cols1, n14, 9802u);
+        DevBuf<float> d_x14{x14.size()}, d_yf{y14_e}, d_acc9{2u * y9_e}, d_ys9{y9_e};
+        d_x14.put(x14);
+        const auto ref14 = run_ref1(fq5, m5, d_x14.p, n14);
+        DevBuf<char> d_act_u{fq5->a8_act_bytes(cols1, n14) + 4u};
+        A8Act act_u = fq5->a8_act_view(d_act_u.p + 4, cols1, n14);
+        fq5->act_a8(m5, d_x14.p, n14, cols1, act_u, nullptr);
+        ck(cudaMemset(d_yf.p, 0x5A, y14_b));
+        v2_mma_fq5(m5, act_u, n14, 8, 1, nullptr, d_yf.p, A8OutMode::F32, nullptr);
+        ck(cudaDeviceSynchronize());
+        CHK(std::memcmp(d_yf.get(y14_e).data(), ref14.data(), y14_b) == 0);
+        ck(cudaMemset(d_yf.p, 0x5A, y14_b));
+        ck(cudaMemset(d_acc9.p, 0xFF, 2u * y9_b));
+        v2_mma_fq5(m5, act_u, n9, 8, 1, nullptr, d_yf.p, A8OutMode::F32, nullptr);
+        v2_mma_fq5(m5, act_u, n9, 8, 2, d_acc9.p, nullptr, A8OutMode::F32, nullptr);
+        v2_epilogue(m5, d_acc9.p, d_ys9.p, A8OutMode::F32, n9, 2, nullptr);
+        ck(cudaDeviceSynchronize());
+        CHK(std::memcmp(d_yf.get(y9_e).data(), ref14.data(), y9_b) == 0);
+        CHK(std::memcmp(d_ys9.get(y9_e).data(), ref14.data(), y9_b) == 0);
+
+        ck(cudaMemset(act_u.q + size_t(n5) * size_t(cols1), 0x7F, size_t(n14 - n5) * size_t(cols1)));
+        ck(cudaMemset(act_u.amax + size_t(n5), 0xFF, size_t(n14 - n5) * sizeof(float)));
+        ck(cudaMemset(act_u.sum + size_t(n5), 0x3F, size_t(n14 - n5) * sizeof(int)));
+        DevBuf<char> d_y5{y14_b};
+        ck(cudaMemset(d_y5.p, 0x5A, y14_b));
+        v2_mma_fq5(m5, act_u, n5, 8, 1, nullptr, d_y5.p, A8OutMode::F32, nullptr);
+        ck(cudaDeviceSynchronize());
+        const auto got5 = d_y5.get(y14_b);
+        const size_t act_b = size_t(n5) * size_t(rows) * sizeof(float);
+        CHK(std::memcmp(got5.data(), ref14.data(), act_b) == 0);
+        for (size_t i = act_b; i < got5.size(); ++i) CHK(uint8_t(got5[i]) == 0x5Au);
     }
 
     // 4. Exact non-contracted FP32 accumulation regression (PLAIN8 128x640, [1,128,128,128,255], x=128 -> exact 0.0)
