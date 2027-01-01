@@ -1056,7 +1056,7 @@ struct AnswerEnd {  // spec loops: the answer message ended (answer_open), so de
 // starts with think_open.
 inline bool prompt_opened_thinking(const ChatRequest & req) {
     if (!req.thinking) return false;
-    return !serve_options().keep_high || !close_open_thinking(req.prompt_text).empty();
+    return !(serve_options().keep_high || serve_options().model_opens_thinking) || !close_open_thinking(req.prompt_text).empty();
 }
 inline void split_reasoning(const tqllm::Tokenizer & tokenizer, const ChatRequest & req, const std::vector<uint32_t> & output,
                             DecodeResult & result) {
@@ -1069,7 +1069,7 @@ inline void split_reasoning(const tqllm::Tokenizer & tokenizer, const ChatReques
     const auto think_end = tokenizer.encode(serve_options().think_close);
     const auto at = think_end.size() == 1 ? std::find(output.begin(), output.end(), think_end[0]) : output.end();
     result.think_closed = (at != output.end());
-    result.reasoning = trim(tokenizer.decode({output.begin(), at}));
+    result.reasoning = drop_think_label(trim(tokenizer.decode({output.begin(), at})), serve_options().think_label);
     result.text = at == output.end() ? std::string() : tokenizer.decode({at + 1, output.end()});
     if (const size_t p = mistral_find_earliest_stop(result.text, req.stop); p != std::string::npos)
         result.text.resize(p), result.finish_reason = "stop", result.at_stop_text = true;
@@ -1627,7 +1627,7 @@ public:
     bool append(const uint32_t * ids, size_t n) {
         for (size_t i = 0; i < n; ++i) {
             take(ids[i]);
-            if (thinking_ && !emit_view(view(rraw_, rlead_, rlast_), sr_, true)) return false;
+            if (thinking_ && !emit_view(drop_think_label(view(rraw_, rlead_, rlast_), serve_options().think_label), sr_, true)) return false;
             const std::string_view text = answer_view();
             if (text.size() == answer_size_) continue;
             answer_size_ = text.size();

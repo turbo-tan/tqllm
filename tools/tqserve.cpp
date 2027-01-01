@@ -699,6 +699,7 @@ int main(int argc, char ** argv) {
             if (!reasoning_set) reasoning = true;  // the template always opens a thinking message
             so.keep_high = true;
         }
+        tqserve::detect_gemma_thinking(tokenizer, tqserve::serve_options());
         if (tokenizer.special_id("[THINK]") != ~0u && tokenizer.special_id("[/THINK]") != ~0u &&
             tokenizer.special_id("[TOOL_CALLS]") != ~0u &&
             tokenizer.special_id("[ARGS]") != ~0u) {  // Mistral Tekken v15 (NemoChonk): [THINK]/[/THINK], [TOOL_CALLS]/[ARGS]
@@ -1207,15 +1208,11 @@ int main(int argc, char ** argv) {
             template_src = std::move(src);
             has_template = true;
             template_te = tqserve::detect_template_effort(template_src);
-            // Match Hugging Face / vLLM / llama.cpp defaults when --reasoning is not passed explicitly: templates
-            // with <think> or enable_thinking think by default unless a request disables it.
-            if (!reasoning_set &&
-                (template_src.find("enable_thinking") != std::string::npos ||
-                 template_src.find("<think>") != std::string::npos || template_te.has_effort)) {
+            if (!reasoning_set && tqserve::thinks_at_start(template_src, template_te.has_effort, effort_set, effort)) {
                 reasoning = true;
                 tqserve::serve_options().tools_effort_low =  // agent requests (tools) think briefly
                     tqserve::tools_effort_low_by_default(reasoning_set, effort_set);
-                std::cerr << "tqserve: thinking on by the template's default; requests with tools: effort low unless they name one"
+                std::cerr << "tqserve: thinking on by " << (effort_set ? "--reasoning-effort" : "the template's default") << "; requests with tools: effort low unless they name one"
                              " (--reasoning on|off to set it for all)\n";
             }
         }
