@@ -168,6 +168,11 @@ std::string hf_qwen4_exp_prefix(const HfFolder & h) {
     return "model.";
 }
 
+uint64_t hf_qwen4_exp_vocab(const HfFolder & h, const std::string & prefix) {
+    if (h.config().get("vocab_size")) return uint64_t(h.count("vocab_size"));
+    return hf_dim(h.at(prefix + (h.has(prefix + "embed_tokens.trellis") ? "embed_tokens.trellis" : "embed_tokens.weight")), 0);
+}
+
 void hf_map_qwen4_exp(const HfFolder & h, GgufFile & f) {
     const Json & c = h.config();
     const int L = h.count("num_hidden_layers");
@@ -203,9 +208,7 @@ void hf_map_qwen4_exp(const HfFolder & h, GgufFile & f) {
         if (h.has(e + "ngram_heads_vocab_sizes")) arr("ple.head_vocab_sizes", ints("ngram_heads_vocab_sizes"));
     }
 
-    const uint64_t vocab = (c.get("vocab_size") ? uint64_t(h.count("vocab_size")) :
-                            hf_dim(h.at(P + (h.has(P + "embed_tokens.trellis") ? "embed_tokens.trellis" : "embed_tokens.weight")), 0));
-    h.tokenizer(f, qwen4_moe ? "qwen4" : "qwen35", vocab);
+    h.tokenizer(f, qwen4_moe ? "qwen4" : "qwen35", hf_qwen4_exp_vocab(h, P));
 
     if (h.has(LM + ".trellis")) { map_exl3(h, f, P, LM, full); return; }
 

@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstring>
+#include <functional>
 #include <stdexcept>
 #include <thread>
 
@@ -114,7 +115,10 @@ GgufTensor HfFolder::rotated_table(const std::string & m) const {
 }
 
 GgufTensor HfFolder::ng8_table(const std::string & file, const std::string & prefix) const {
-    const auto index = safetensors_index_file(dir_ / file);
+    const auto index = [&] {
+        try { return safetensors_index_file(dir_ / file); }
+        catch (const std::exception & e) { throw std::runtime_error("hf: " + file + ": " + e.what()); }
+    }();
     auto get = [&](const std::string & n) -> const SafeTensor & {
         const auto it = index.find(prefix + n);
         if (it == index.end()) throw std::runtime_error("hf: " + file + " has no " + prefix + n);
@@ -135,7 +139,8 @@ GgufTensor HfFolder::ng8_table(const std::string & file, const std::string & pre
     auto bias = std::make_shared<std::vector<char>>(safetensors_read(hb));
     const auto raw = safetensors_read(ho);
     auto offsets = std::make_shared<std::vector<uint64_t>>(raw.size() / 8); std::memcpy(offsets->data(), raw.data(), raw.size());
-    if (offsets->front() || !std::is_sorted(offsets->begin(), offsets->end())) throw std::runtime_error("hf: " + file + " head_offsets do not ascend from 0");
+    if (offsets->front() || offsets->back() >= rows || std::adjacent_find(offsets->begin(), offsets->end(), std::greater_equal<>()) != offsets->end())
+        throw std::runtime_error("hf: " + file + " head_offsets do not rise from 0 to a row of the table");
     auto map = std::make_shared<os::MappedFile>((dir_ / file).string());
     for (const SafeTensor & s : *shards)
         if (s.begin > map->size() || s.bytes > map->size() - s.begin) throw std::runtime_error("hf: " + file + " ends before its data");
