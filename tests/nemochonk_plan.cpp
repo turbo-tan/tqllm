@@ -6,6 +6,7 @@
 #include "nemochonk_plan_chunk_tests.hpp"
 #include "nemochonk_plan_dense_quant_tests.hpp"
 #include "nemochonk_plan_preload_tests.hpp"
+#include "nemochonk_plan_split_tier_tests.hpp"
 
 #include <cstdio>
 #include <filesystem>
@@ -1885,6 +1886,8 @@ int main() {
         check(q[0] + q[1] == 160 && q[0] == 96 && q[1] == 64 && q[2] == 50,
               "nemochonk_fair_cold_quotas_shared: shared sub-classes counted once, disjoint class kept independent");
     }
+
+    nemochonk_plan_tests::run_split_host_tier_tests(check);
 
     if (fails) {
         std::fprintf(stderr, "nemochonk_plan: %d FAILED\n", fails);

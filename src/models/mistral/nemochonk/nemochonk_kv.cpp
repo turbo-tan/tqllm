@@ -263,8 +263,8 @@ void NemoChonkCuda::cap_unbuilt_to_free() {
         fr = device_free_bytes();
         avail_unbuilt = fr > keep ? fr - keep : 0u;
     }
-    const auto next_caps = nemochonk_cap_unbuilt_slots(
-        avail_unbuilt, cur_caps, unbuilt, moe_vram_spread, cfg.n_expert_used, cfg.n_expert);
+    const auto next_caps = nemochonk_cap_unbuilt_slots_with_floor(
+        avail_unbuilt, cur_caps, unbuilt, moe_vram_spread, moe_floor_slots, cfg.n_expert_used, cfg.n_expert);
     bank->cap_unbuilt_layers(next_caps);
     if (preload_initialized && !preload_paused) {
         refresh_preload_state_local(/*reset_cursor=*/false);
@@ -308,7 +308,7 @@ void NemoChonkCuda::ensure_kv_mapped(int end_rows) {
             if (bank && fr < need_bytes + reserve) {
                 synchronize();
                 const size_t deficit = (need_bytes + reserve) - fr;
-                (void)banks().shrink(deficit, std::max(cfg.n_expert_used, kv_bank_floor_slots), /*keep_full=*/true);
+                (void)banks().shrink(deficit, moe_floor_slots, std::max(cfg.n_expert_used, kv_bank_floor_slots), /*keep_full=*/true);
                 require_usable();
             }
             require_vram_room(need_bytes, "NemoChonk K/V");

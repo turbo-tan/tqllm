@@ -864,11 +864,12 @@ int MixedExpertCache::regrow(size_t keep_free, const std::vector<int> & skip_lay
     }
     return n;
 }
-int MixedExpertCache::shrink_to_free(size_t need, int floor_slots, bool preserve_full) {
+int MixedExpertCache::shrink_to_free(size_t need, const std::vector<int> & floor_slots, bool preserve_full) {
     auto & s = *state_; s.drip_quiesce();
     if (s.layer_cap.empty()) s.layer_cap.assign(size_t(s.layers), s.capacity);
-    std::vector<int> caps(size_t(s.layers)), floor(size_t(s.layers), std::max(1, floor_slots)); std::vector<LayerBankBytes> sb(size_t(s.layers));
+    std::vector<int> caps(size_t(s.layers)), floor(size_t(s.layers), 1); std::vector<LayerBankBytes> sb(size_t(s.layers));
     for (int l = 0; l < s.layers; ++l) {
+        if (size_t(l) < floor_slots.size()) floor[size_t(l)] = std::max(1, floor_slots[size_t(l)]);
         const auto it = s.banks.find(l);
         caps[size_t(l)] = it != s.banks.end() ? it->second->cap : s.cap_of(l); if (it != s.banks.end()) sb[size_t(l)] = s.bank_cost(l);
     }
@@ -893,6 +894,9 @@ int MixedExpertCache::shrink_to_free(size_t need, int floor_slots, bool preserve
         refill_released_bank(*this, s.tier, l, held);
     }
     return n;
+}
+int MixedExpertCache::shrink_to_free(size_t need, int floor_slots, bool preserve_full) {
+    return shrink_to_free(need, std::vector<int>(size_t(state_->layers), std::max(1, floor_slots)), preserve_full);
 }
 void MixedExpertCache::cap_unbuilt_layers(const std::vector<int> & caps) {
     auto & s = *state_;

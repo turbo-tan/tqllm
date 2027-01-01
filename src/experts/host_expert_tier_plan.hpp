@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -152,6 +153,53 @@ inline int host_tier_attach_chunks(int attached_now, int max_chunks, int min_via
     return add;
 }
 
+// Host-wide usable pinned RAM bytes and reserve/cap policy shared by plan_host_tier()
+// and coordinated multi-rank split planners.
+struct HostTierUsable {
+    size_t usable_bytes = 0;
+    size_t reserve_bytes = 0;
+    size_t host_cap_bytes = 0;
+};
+
+inline HostTierUsable host_tier_usable_bytes(size_t host_avail, size_t host_total,
+                                             size_t model_experts_bytes,
+                                             size_t min_reserve, size_t max_reserve,
+                                             HostTierEnv env = {}, bool wsl = false,
+                                             bool direct_io_supported = true,
+                                             bool model_exceeds_ram = false,
+                                             size_t oversized_dio_cap_pct = 84u,
+                                             bool oversized_memguard_reserve = true) noexcept {
+    HostTierUsable out{};
+    if (env.mode == HostTierEnv::Off || (env.mode == HostTierEnv::Auto && wsl)) return out;
+    auto pct_of = [](size_t total, size_t pct) noexcept -> size_t {
+        return (total / 100u) * pct + ((total % 100u) * pct) / 100u;
+    };
+    const bool oversized = host_total > 0 && (model_exceeds_ram || model_experts_bytes > host_total);
+    const size_t lo_res = min_reserve;
+    const size_t hi_res_base = std::max(lo_res, max_reserve);
+    if (env.reserve_bytes > 0) {
+        out.reserve_bytes = env.reserve_bytes;
+    } else if (oversized && direct_io_supported && oversized_memguard_reserve) {
+        const size_t hi_res = max_reserve <= std::numeric_limits<size_t>::max() / 3u
+                                  ? std::max(lo_res, max_reserve * 3u)
+                                  : std::numeric_limits<size_t>::max();
+        out.reserve_bytes = std::clamp(pct_of(host_total, 9u), lo_res, hi_res);
+    } else {
+        out.reserve_bytes = host_total ? std::clamp(host_total / 20u, lo_res, hi_res_base) : hi_res_base;
+    }
+    if (host_avail <= out.reserve_bytes) return out;
+    out.usable_bytes = host_avail - out.reserve_bytes;
+    if (env.mode == HostTierEnv::Auto && host_total > 0) {
+        const size_t cap_pct = oversized ? (direct_io_supported ? oversized_dio_cap_pct : 75u) : 60u;
+        out.host_cap_bytes = pct_of(host_total, cap_pct);
+        out.usable_bytes = std::min(out.usable_bytes, out.host_cap_bytes);
+    } else if (env.mode == HostTierEnv::CapGiB) {
+        out.host_cap_bytes = env.cap_bytes;
+        out.usable_bytes = std::min(out.usable_bytes, env.cap_bytes);
+    }
+    return out;
+}
+
 // Shared elastic pinned host expert-tier sizing policy (DeepSeek-V4.1, NemoChonk):
 // - Disabled when TQLLM_HOST_TIER=off or in auto mode under WSL2.
 // - Reserves env.reserve_bytes when explicitly set (TQLLM_HOST_TIER_RESERVE), else clamp(host_total / 20,
@@ -160,7 +208,8 @@ inline int host_tier_attach_chunks(int attached_now, int max_chunks, int min_via
 //   lazy runtime allocations keep >= 14 GiB MemAvailable safely above OS / memguard floors.
 // - Caps host-wide pinned RAM in auto mode at <= 60 % (or <= oversized_dio_cap_pct % with direct I/O / 75 %
 //   without when model tensors or routed experts exceed host_total).
-// - Splits usable RAM proportionally to each rank's expert bytes/weight on single-node multi-GPU.
+// - Splits usable RAM on single-node multi-GPU via explicit `rank_budget_override` when set (clamped to
+//   `usable`, honoring explicit 0), otherwise proportionally to each rank's expert bytes/weight.
 inline HostTierPlan plan_host_tier(size_t host_avail, size_t host_total,
                                    size_t rank_experts_bytes, size_t model_experts_bytes,
                                    int local_ranks, int world_ranks, size_t min_bytes,
@@ -172,38 +221,25 @@ inline HostTierPlan plan_host_tier(size_t host_avail, size_t host_total,
                                    bool direct_io_supported = true,
                                    bool model_exceeds_ram = false,
                                    size_t oversized_dio_cap_pct = 84u,
-                                   bool oversized_memguard_reserve = true) {
+                                   bool oversized_memguard_reserve = true,
+                                   std::optional<size_t> rank_budget_override = std::nullopt) {
     HostTierPlan plan{};
     plan.chunk_bytes = chunk_bytes;
-    if (!chunk_bytes || env.mode == HostTierEnv::Off || (env.mode == HostTierEnv::Auto && wsl)) return plan;
-    const bool oversized = host_total > 0 && (model_exceeds_ram || model_experts_bytes > host_total);
-    if (env.reserve_bytes > 0) {
-        plan.reserve_bytes = env.reserve_bytes;
-    } else if (oversized && direct_io_supported && oversized_memguard_reserve) {
-        const size_t pct9 = (host_total / 100u) * 9u + ((host_total % 100u) * 9u) / 100u;
-        const size_t hi_res = max_reserve <= std::numeric_limits<size_t>::max() / 3u
-                                  ? max_reserve * 3u
-                                  : std::numeric_limits<size_t>::max();
-        plan.reserve_bytes = std::clamp(pct9, min_reserve, std::max(min_reserve, hi_res));
-    } else {
-        plan.reserve_bytes = host_total ? std::clamp(host_total / 20, min_reserve, max_reserve) : max_reserve;
-    }
-    if (!rank_experts_bytes || host_avail <= plan.reserve_bytes) return plan;
-    size_t usable = host_avail - plan.reserve_bytes;
-    if (env.mode == HostTierEnv::Auto && host_total > 0) {
-        const size_t cap_pct = oversized ? (direct_io_supported ? oversized_dio_cap_pct : 75u) : 60u;
-        const size_t cap_bytes = (host_total / 100u) * cap_pct + ((host_total % 100u) * cap_pct) / 100u;
-        plan.host_cap_bytes = cap_bytes;
-        usable = std::min(usable, cap_bytes);
-    } else if (env.mode == HostTierEnv::CapGiB) {
-        plan.host_cap_bytes = env.cap_bytes;
-        usable = std::min(usable, env.cap_bytes);
-    }
+    if (!chunk_bytes) return plan;
+    const HostTierUsable u = host_tier_usable_bytes(
+        host_avail, host_total, model_experts_bytes, min_reserve, max_reserve, env, wsl,
+        direct_io_supported, model_exceeds_ram, oversized_dio_cap_pct, oversized_memguard_reserve);
+    plan.reserve_bytes = u.reserve_bytes;
+    plan.host_cap_bytes = u.host_cap_bytes;
+    const size_t usable = u.usable_bytes;
+    if (!rank_experts_bytes || !usable) return plan;
     const int loc = std::max(1, local_ranks);
     const int wrd = std::max(loc, world_ranks);
     size_t per_rank = usable / size_t(loc);
     if (loc > 1 && loc == wrd) {
-        if (total_tier_weight > 0.0 && rank_tier_weight > 0.0) {
+        if (rank_budget_override.has_value()) {
+            per_rank = std::min(usable, *rank_budget_override);
+        } else if (total_tier_weight > 0.0 && rank_tier_weight > 0.0) {
             const double share = std::clamp(rank_tier_weight / total_tier_weight, 0.0, 1.0);
             per_rank = std::min(usable, size_t(double(usable) * share));
         } else if (model_experts_bytes >= rank_experts_bytes && model_experts_bytes > 0) {
@@ -773,6 +809,29 @@ inline std::vector<size_t> host_tier_expert_class_weights(
         }
     }
     return w;
+}
+
+// Per-class block caps inside one chunk for deficit-weighted multi-class packing (shared by
+// HostExpertTier::pack_chunk / constructor and coordinated multi-GPU split planners).
+// Floors effective deficit at min(32, class_expert_count) blocks so tiny-deficit classes do not cap to
+// 1 block/chunk and fail downstream minimum-block checks without inflating small outlier classes beyond
+// their total expert population.
+inline std::vector<int> host_tier_deficit_class_caps(const std::vector<size_t> & def_weights,
+                                                     const std::vector<size_t> & expert_counts,
+                                                     bool has_deficit,
+                                                     int target_chunks) {
+    if (target_chunks <= 0 || !has_deficit || def_weights.size() <= 1) return {};
+    constexpr size_t kMinClassBlocksFloor = 32u;
+    std::vector<int> caps(def_weights.size(), 0);
+    for (size_t k = 0; k < def_weights.size(); ++k) {
+        if (!def_weights[k]) continue;
+        const size_t pop = (k < expert_counts.size()) ? expert_counts[k] : 0u;
+        const size_t floor_k = (pop > 0u) ? std::min(kMinClassBlocksFloor, pop) : kMinClassBlocksFloor;
+        const size_t eff_def = std::max(def_weights[k], floor_k);
+        const size_t c = 1u + (eff_def - 1u) / size_t(target_chunks);
+        caps[k] = int(std::min<size_t>(c, size_t(std::numeric_limits<int>::max())));
+    }
+    return caps;
 }
 
 // Multi-GPU single-host elastic chunk metadata headroom (+50%, capped at full rank coverage) so
