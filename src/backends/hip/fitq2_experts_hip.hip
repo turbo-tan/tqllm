@@ -206,14 +206,25 @@ __global__ void __launch_bounds__(128) fitq2_expert_act_k(
 
 // ---- Routed-expert decode (flat) & deduplicated verify/decode (up to kDedupCols) warp K-loops ----
 // Flat decode (v2_expert_dot_flat_impl) stays register-resident with zero K-loop LDS barriers.
-// Deduplicated decode/verify (v2_expert_dot_dedup_impl) burst-loads each column's 128B activation block
-// once per Block-128 into warp-private permuted LDS (V2WarpSxBlock: 8x fewer VMEM activation load
-// instructions, paired ds_load_b64, zero cross-warp barriers in the K-loop) and folds directly into the
-// transposed smem.acc buffer to avoid keeping 16 FP32 accumulators live in VGPRs across the codec switch.
-struct V2ExpertDedupSmem {
-    alignas(16) float acc[kDedupCols][kV2SmemStride];
-    V2WarpSxBlock sx[8][kDedupCols];
-    int x_tok[kDedupCols];
+// Deduplicated decode/verify dispatches by group width (bit-identical to flat decode for all cols 1..8):
+//   - cols == 1: register-resident flat decode (zero K-loop LDS / barriers).
+//   - cols in [2, 3]: register-resident sudot4 with warp-private permuted sx_small[8][3] (zero smem.acc RMW).
+//   - cols in [4, 8]: double-buffered CTA-shared activation staging (8x fewer VMEM activation loads, 1 CTA
+//     barrier per Block-128) + native wave32 16x16x16 INT8 WMMA with register-resident FP32 accumulators.
+// All three tiers share one 7,424 B LDS union (down from 12,448 B) aliased with the epilogue transpose buffer.
+constexpr int kV2DedupSmallMaxCols = 3;
+
+struct V2ExpertDedupWmmaStage {
+    alignas(16) uint32_t x[2][kDedupCols][kV2WmmaActStride];
+    alignas(16) uint32_t w[8][16][kV2WmmaWStride];  // warp-private 16x32 int8 tile (no cross-warp barrier)
+    alignas(16) float step[2][kDedupCols];
+    alignas(16) int qsum[2][kDedupCols];
+};
+
+union V2ExpertDedupSmem {
+    V2ExpertDedupWmmaStage stage;
+    V2WarpSxBlock sx_small[8][kV2DedupSmallMaxCols];
+    alignas(16) float dots[kDedupCols][kV2SmemStride];
 };
 
 template<int FixedCode>
@@ -247,40 +258,120 @@ __device__ __forceinline__ void v2_expert_dot_flat_impl(
     }
 }
 
+template<bool HasCentre>
+__device__ __forceinline__ void v2_fold_wmma_dedup(
+    float (&acc)[tqllm_hip::wmma::kAccRegs], const tqllm_hip::wmma::I32Acc & d,
+    float step, float cshift, int qsum, bool tok_ok) {
+    namespace wmma = tqllm_hip::wmma;
+    const float ct = (HasCentre && tok_ok) ? __fmul_rn(cshift, float(qsum)) : 0.f;
+#pragma unroll
+    for (int i = 0; i < wmma::kAccRegs; ++i) {
+        const float dot = HasCentre ? __fsub_rn(float(d[i]), ct) : float(d[i]);
+        acc[i] = __fadd_rn(acc[i], __fmul_rn(dot, step));
+    }
+}
+
 template<int FixedCode>
-__device__ __forceinline__ void v2_expert_dot_dedup_impl(
+__device__ __forceinline__ void v2_load_pair_raw(
+    const V2TileDecoder<FixedCode> & d, const uint32_t * t0, const uint32_t * t1, uint32_t lane,
+    uint32_t & cw0, uint32_t & fw0, uint32_t & cw1, uint32_t & fw1) {
+    d.dec.load_raw(t0, lane, cw0, fw0);
+    d.dec.load_raw(t1, lane, cw1, fw1);
+}
+
+template<int FixedCode>
+__device__ __forceinline__ void v2_decode_pair_loaded(
+    const V2TileDecoder<FixedCode> & d, uint32_t cw0, uint32_t fw0, uint32_t cw1, uint32_t fw1,
+    uint32_t & a0, uint32_t & a1, uint32_t & a2, uint32_t & a3) {
+    if constexpr (FixedCode >= 0) {
+        constexpr bool kXor = V2TileDecoder<FixedCode>::kXor;
+        constexpr uint8_t kBias = V2TileDecoder<FixedCode>::kBias;
+        d.dec.template decode_loaded<kXor, kBias>(cw0, fw0, a0, a1);
+        d.dec.template decode_loaded<kXor, kBias>(cw1, fw1, a2, a3);
+    } else {
+        d.dec.decode_loaded(cw0, fw0, a0, a1);
+        d.dec.decode_loaded(cw1, fw1, a2, a3);
+    }
+}
+
+struct V2DedupAct {
+    uint32_t xv = 0u;
+    float step = 0.f;
+    int qsum = 0;
+};
+
+__device__ __forceinline__ V2DedupAct v2_dedup_load_act_block(
+    const A8Act & act, const uint32_t * x_warp_base, size_t meta_row, int b, uint32_t lane, bool has_centre) {
+    V2DedupAct out;
+    out.xv = __ldg(x_warp_base + size_t(b << 5));
+    if (lane == 0u) {
+        const size_t midx = meta_row + size_t(b);
+        out.step = __ldg(act.amax + midx);
+        if (has_centre) out.qsum = __ldg(act.sum + midx);
+    }
+    return out;
+}
+
+__device__ __forceinline__ void v2_dedup_store_act_block(
+    V2ExpertDedupWmmaStage & st, int buf, uint32_t warp, uint32_t lane, bool has_centre, const V2DedupAct & a) {
+    st.x[buf][warp][lane] = a.xv;
+    if (lane == 0u) {
+        st.step[buf][warp] = a.step;
+        if (has_centre) st.qsum[buf][warp] = a.qsum;
+    }
+}
+
+template<int FixedCode>
+__device__ __forceinline__ void v2_expert_dot_dedup_small_impl(
     uint8_t code, const uint32_t * __restrict__ w_base, int rows, int cols_dim, const A8Act & act,
-    int cols, int row0, int b0, int b1, uint32_t warp, uint32_t lane,
+    const int * __restrict__ e, int cols, bool shared, int row0, int b0, int b1, uint32_t warp, uint32_t lane,
     V2ExpertDedupSmem & smem) {
-    const V2TileDecoder<FixedCode> dec(code, lane);
-    const uint32_t tw = dec.tile_words();
     const uint32_t t = lane & 3u;
     const uint32_t r_lo = warp * 16u + (lane >> 2);
-    const uint32_t sx_wr = V2WarpSxBlock::write_idx(lane);
+    const int idx_off = shared ? 2 : (2 + kDedupCols);
+    if (cols == 1) {
+        float acc_lo = 0.f, acc_hi = 0.f;
+        v2_expert_dot_flat_impl<FixedCode>(code, w_base, rows, cols_dim, act, e[idx_off], row0, b0, b1, lane,
+                                           acc_lo, acc_hi);
+        if (t == 0u) {
+            smem.dots[0][r_lo] = acc_lo;
+            smem.dots[0][r_lo + 8u] = acc_hi;
+        }
+        return;
+    }
+
+    const V2TileDecoder<FixedCode> dec(code, lane);
+    const uint32_t tw = dec.tile_words();
     const int nb = cols_dim >> 7;
     const int words = cols_dim >> 2;
     const uint32_t nt = uint32_t(rows) >> 4;
     const uint32_t row_tile = uint32_t(row0) >> 4;
     const size_t k_tile_stride = size_t(nt) * tw;
     const uint32_t * wp = w_base + (size_t(uint32_t(b0) << 3) * nt + row_tile) * tw;
+
+    int tok[kV2DedupSmallMaxCols];
+#pragma unroll
+    for (int c = 0; c < kV2DedupSmallMaxCols; ++c) tok[c] = (c < cols) ? e[idx_off + c] : 0;
+    const uint32_t sx_wr = V2WarpSxBlock::write_idx(lane);
     const auto * x_base = reinterpret_cast<const uint32_t *>(act.q) + lane;
+    float acc_lo[kV2DedupSmallMaxCols] = {}, acc_hi[kV2DedupSmallMaxCols] = {};
 
     for (int b = b0; b < b1; ++b) {
         const size_t b_off = size_t(b << 5);
-        uint32_t xv[kDedupCols];
+        uint32_t xv[kV2DedupSmallMaxCols];
 #pragma unroll
-        for (int c = 0; c < kDedupCols; ++c) {
+        for (int c = 0; c < kV2DedupSmallMaxCols; ++c) {
             if (c >= cols) break;
-            xv[c] = __ldg(x_base + size_t(smem.x_tok[c]) * size_t(words) + b_off);
+            xv[c] = __ldg(x_base + size_t(tok[c]) * size_t(words) + b_off);
         }
 #pragma unroll
-        for (int c = 0; c < kDedupCols; ++c) {
+        for (int c = 0; c < kV2DedupSmallMaxCols; ++c) {
             if (c >= cols) break;
-            smem.sx[warp][c].w[sx_wr] = xv[c];
+            smem.sx_small[warp][c].w[sx_wr] = xv[c];
         }
         tqllm_hip::wmma::wave_lds_barrier();
 
-        int d_lo[kDedupCols] = {}, d_hi[kDedupCols] = {};
+        int d_lo[kV2DedupSmallMaxCols] = {}, d_hi[kV2DedupSmallMaxCols] = {};
 #pragma unroll 1
         for (int s = 0; s < 4; ++s) {
             uint32_t a0, a1, a2, a3;
@@ -288,25 +379,136 @@ __device__ __forceinline__ void v2_expert_dot_dedup_impl(
             wp += 2u * k_tile_stride;
             const uint32_t s_off = uint32_t(s << 3) + (t << 1);
 #pragma unroll
-            for (int c = 0; c < kDedupCols; ++c) {
+            for (int c = 0; c < kV2DedupSmallMaxCols; ++c) {
                 if (c >= cols) break;
-                const uint2 x01 = smem.sx[warp][c].load_pair(s_off);
-                v2_dp4a_pair(a0, a1, a2, a3, x01.x, x01.y, d_lo[c], d_hi[c]);
+                const uint2 u = smem.sx_small[warp][c].load_pair(s_off);
+                v2_dp4a_pair(a0, a1, a2, a3, u.x, u.y, d_lo[c], d_hi[c]);
             }
         }
         tqllm_hip::wmma::wave_lds_barrier();
 
 #pragma unroll
-        for (int c = 0; c < kDedupCols; ++c) {
+        for (int c = 0; c < kV2DedupSmallMaxCols; ++c) {
             if (c >= cols) break;
             v2_reduce4_pair(d_lo[c], d_hi[c]);
-            if (t == 0u) {
-                float alo = smem.acc[c][r_lo];
-                float ahi = smem.acc[c][r_lo + 8u];
-                dec.fold_pair(alo, ahi, d_lo[c], d_hi[c], act, size_t(smem.x_tok[c]) * size_t(nb) + size_t(b));
-                smem.acc[c][r_lo] = alo;
-                smem.acc[c][r_lo + 8u] = ahi;
+            if (t == 0u) dec.fold_pair(acc_lo[c], acc_hi[c], d_lo[c], d_hi[c], act, size_t(tok[c]) * size_t(nb) + size_t(b));
+        }
+    }
+
+    __syncthreads();
+    if (t == 0u) {
+#pragma unroll
+        for (int c = 0; c < kV2DedupSmallMaxCols; ++c) {
+            if (c >= cols) break;
+            smem.dots[c][r_lo] = acc_lo[c];
+            smem.dots[c][r_lo + 8u] = acc_hi[c];
+        }
+    }
+}
+
+template<int FixedCode>
+__device__ __forceinline__ void v2_expert_dot_dedup_wmma_impl(
+    uint8_t code, const uint32_t * __restrict__ w_base, int rows, int cols_dim, const A8Act & act,
+    int cols, int warp_tok, int row0, int b0, int b1, uint32_t warp, uint32_t lane,
+    V2ExpertDedupSmem & smem) {
+    namespace wmma = tqllm_hip::wmma;
+    const V2TileDecoder<FixedCode> dec(code, lane);
+    const uint32_t tw = dec.tile_words();
+    const bool has_centre = dec.has_centre();
+    const uint32_t g = lane >> 2, t = lane & 3u;
+    const int nb = cols_dim >> 7;
+    const int words = cols_dim >> 2;
+    const uint32_t nt = uint32_t(rows) >> 4;
+    const uint32_t row_tile = uint32_t(row0) >> 4;
+    const size_t k_tile_stride = size_t(nt) * tw;
+    const uint32_t * wp = w_base + (size_t(uint32_t(b0) << 3) * nt + row_tile) * tw;
+
+    const bool load_x = (int(warp) < cols);
+    // Keep x_warp_base unconditionally derived from act.q (no nullptr ternary) so LLVM emits
+    // global_load_b32 instead of flat_load_b32 (caller guarantees warp_tok == 0 when !load_x).
+    const uint32_t * const x_warp_base =
+        reinterpret_cast<const uint32_t *>(act.q) + size_t(warp_tok) * size_t(words) + lane;
+    const size_t meta_row = size_t(warp_tok) * size_t(nb);
+
+    const int w_r = wmma::out_b_idx(lane);
+    const bool tok_ok = (w_r < cols);
+    const int x_r = tok_ok ? w_r : 0;
+
+    auto & st = smem.stage;
+    float acc[wmma::kAccRegs] = {};
+
+    // Prologue: stage Block-128 b0 activations into st[0].
+    if (load_x) {
+        const V2DedupAct a0 = v2_dedup_load_act_block(act, x_warp_base, meta_row, b0, lane, has_centre);
+        v2_dedup_store_act_block(st, 0, warp, lane, has_centre, a0);
+    }
+    __syncthreads();
+
+    for (int b = b0; b < b1; ++b) {
+        const int buf = (b - b0) & 1;
+        const bool has_next_b = (b + 1 < b1);
+        uint32_t cw0, fw0, cw1, fw1;
+        v2_load_pair_raw(dec, wp, wp + k_tile_stride, lane, cw0, fw0, cw1, fw1);
+        wp += 2u * k_tile_stride;
+
+        wmma::I32Acc d = wmma::zero_i32();
+#pragma unroll 1
+        for (int s = 0; s < 4; ++s) {
+            uint32_t a0, a1, a2, a3;
+            v2_decode_pair_loaded(dec, cw0, fw0, cw1, fw1, a0, a1, a2, a3);
+            st.w[warp][g][t] = a0;
+            st.w[warp][g + 8u][t] = a1;
+            st.w[warp][g][4u + t] = a2;
+            st.w[warp][g + 8u][4u + t] = a3;
+            wmma::wave_lds_barrier();
+            uint32_t ncw0 = 0u, nfw0 = 0u, ncw1 = 0u, nfw1 = 0u;
+            if (s < 3) {
+                // Issue next sub-step's weight loads into fresh locals so they overlap with ds_load + 2x WMMA.
+                v2_load_pair_raw(dec, wp, wp + k_tile_stride, lane, ncw0, nfw0, ncw1, nfw1);
+                wp += 2u * k_tile_stride;
             }
+#pragma unroll
+            for (int half = 0; half < 2; ++half) {
+                const wmma::I8Frag fa = wmma::load_i8_frag_seg4(&st.w[warp][w_r][half << 2], lane);
+                const wmma::I8Frag fb = wmma::load_i8_frag_seg4(&st.x[buf][x_r][(s << 3) + (half << 2)], lane);
+                d = wmma::mma_i8(fa, fb, d);
+            }
+            cw0 = ncw0; fw0 = nfw0; cw1 = ncw1; fw1 = nfw1;
+            if (s < 3) wmma::wave_lds_barrier();
+        }
+
+        // Issue next Block-128's activation loads before the FP32 fold so they overlap with it.
+        V2DedupAct next_act;
+        if (has_next_b && load_x) {
+            next_act = v2_dedup_load_act_block(act, x_warp_base, meta_row, b + 1, lane, has_centre);
+        }
+
+        // Unconditional fold across all 32 lanes (step == 0 for w_r >= cols) keeps WMMA
+        // outputs live under the full EXEC mask, preventing partial-EXEC sinking on gfx12.
+        const float step = tok_ok ? st.step[buf][w_r] : 0.f;
+        if constexpr (FixedCode >= 0) {
+            constexpr bool kHC = V2TileDecoder<FixedCode>::kHasCentre;
+            const int qsum = (kHC && tok_ok) ? st.qsum[buf][w_r] : 0;
+            v2_fold_wmma_dedup<kHC>(acc, d, step, V2TileDecoder<FixedCode>::kCentreShift, qsum, tok_ok);
+        } else if (has_centre) {
+            const int qsum = tok_ok ? st.qsum[buf][w_r] : 0;
+            v2_fold_wmma_dedup<true>(acc, d, step, dec.cshift, qsum, tok_ok);
+        } else {
+            v2_fold_wmma_dedup<false>(acc, d, step, 0.f, 0, tok_ok);
+        }
+
+        if (has_next_b) {
+            if (load_x) v2_dedup_store_act_block(st, buf ^ 1, warp, lane, has_centre, next_act);
+            __syncthreads();
+        }
+    }
+
+    __syncthreads();
+    if (tok_ok) {
+        const int warp_r0 = int(warp) * 16;
+#pragma unroll
+        for (int i = 0; i < wmma::kAccRegs; ++i) {
+            smem.dots[w_r][warp_r0 + wmma::out_a_idx(lane, i)] = acc[i];
         }
     }
 }
@@ -417,36 +619,29 @@ __global__ void __launch_bounds__(256) fitq2_expert_dedup_k(
     const int nb = m.cols >> 7;
     const int blk0 = fused ? 0 : int((uint32_t(nb) * uint32_t(split)) >> split_shift);
     const int blk1 = fused ? nb : int((uint32_t(nb) * uint32_t(split + 1)) >> split_shift);
-    // Stage active token IDs once in LDS so they stay off the SGPR budget across the codec switch
-    // without forcing global reloads inside the K-loop.
     __shared__ V2ExpertDedupSmem smem;
-    if (int(threadIdx.x) < cols) {
-        smem.x_tok[threadIdx.x] = e[(shared ? 2 : (2 + kDedupCols)) + int(threadIdx.x)];
-    }
-    if ((lane & 3u) == 0u) {
-        const uint32_t r_lo = warp * 16u + (lane >> 2);
-#pragma unroll
-        for (int c = 0; c < kDedupCols; ++c) {
-            if (c >= cols) break;
-            smem.acc[c][r_lo] = 0.f;
-            smem.acc[c][r_lo + 8u] = 0.f;
-        }
-    }
-    __syncthreads();
-
-    // Hoist the empty-split guard outside the codec switch so blk0/blk1 stay off the SGPR budget across branches.
     if (blk0 < blk1) {
-        v2_dispatch_expert_code(hp->code, [&]<int FixedCode>() {
-            v2_expert_dot_dedup_impl<FixedCode>(hp->code, w_base, rows, m.cols, act, cols, row0,
-                                                blk0, blk1, warp, lane, smem);
-        });
+        if (cols <= kV2DedupSmallMaxCols) {
+            v2_dispatch_expert_code(hp->code, [&]<int FixedCode>() {
+                v2_expert_dot_dedup_small_impl<FixedCode>(hp->code, w_base, rows, m.cols, act, e, cols, shared, row0,
+                                                          blk0, blk1, warp, lane, smem);
+            });
+        } else {
+            const int warp_tok = (int(warp) < cols) ? e[(shared ? 2 : (2 + kDedupCols)) + int(warp)] : 0;
+            v2_dispatch_expert_code(hp->code, [&]<int FixedCode>() {
+                v2_expert_dot_dedup_wmma_impl<FixedCode>(hp->code, w_base, rows, m.cols, act, cols, warp_tok, row0,
+                                                         blk0, blk1, warp, lane, smem);
+            });
+        }
+    } else if (int(warp) < cols) {
+        *reinterpret_cast<float4 *>(&smem.dots[warp][lane << 2]) = make_float4(0.f, 0.f, 0.f, 0.f);
     }
     __syncthreads();
 
     if (int(warp) >= cols) return;
     const int out_a = e[2 + kDedupCols + int(warp)];
     const int r0 = block_row0 + (int(lane) << 2);
-    const float4 a4 = *reinterpret_cast<const float4 *>(&smem.acc[warp][lane << 2]);
+    const float4 a4 = *reinterpret_cast<const float4 *>(&smem.dots[warp][lane << 2]);
     v2_store_expert_decode_vec4(*hp, m.aux, rows, routes, accum_buf, out0, out1, proj, out_a, r0, lane, a4, fused, bf16);
 }
 
