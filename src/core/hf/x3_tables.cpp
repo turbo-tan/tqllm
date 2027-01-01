@@ -8,6 +8,7 @@
 #include <atomic>
 #include <cstring>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <thread>
@@ -112,31 +113,57 @@ GgufTensor HfFolder::trellis_values(const std::string & m, uint32_t type, const 
     return t;
 }
 
-GgufTensor HfFolder::rotated_table(const std::string & m) const {
+GgufTensor HfFolder::rotated_table(const std::string & m, uint64_t cols) const {
     const SafeTensor tr = at(m + ".trellis"), sg = at(m + ".signs");
-    constexpr uint64_t kWords = 129, kGroup = 256;  // a group: its scale and 256 bytes
-    if (tr.dtype != "I16" || tr.shape.size() != 2 || !tr.shape[0] || !tr.shape[1] || tr.shape[1] % kWords)
-        throw std::runtime_error("hf: " + m + ".trellis is not an 8-bit rotated table");
-    const uint64_t rows = tr.shape[0], groups = tr.shape[1] / kWords, stride = tr.shape[1] * 2, cols = groups * kGroup;
-    if (tr.bytes / stride != rows || tr.bytes % stride || sg.dtype != "F16" || sg.bytes != cols * 2)
-        throw std::runtime_error("hf: " + m + " trellis / signs size");
+    constexpr uint64_t kGroup = 256;
+    if (sg.dtype != "F16" || !sg.bytes || sg.bytes % (kGroup * 2))
+        throw std::runtime_error("hf: " + m + ".signs is not F16 groups of 256");
+    const uint64_t groups = sg.bytes / (kGroup * 2);
+    const bool sg_2d = sg.shape.size() == 2 && sg.shape[0] == groups && sg.shape[1] == kGroup;
+    const bool sg_1d = sg.shape.size() == 1 && sg.shape[0] == groups * kGroup;
+    if ((!sg_2d && !sg_1d) || groups > std::numeric_limits<uint64_t>::max() / kGroup)
+        throw std::runtime_error("hf: " + m + ".signs shape mismatch");
+    if (tr.dtype != "I16" || tr.shape.size() != 2 || !tr.shape[0] || !tr.shape[1] || tr.shape[1] % groups)
+        throw std::runtime_error("hf: " + m + ".trellis is not a rotated EXL3 table");
+    if (tr.shape[1] > std::numeric_limits<uint64_t>::max() / 2)
+        throw std::runtime_error("hf: " + m + " trellis row width overflow");
+    const uint64_t rows = tr.shape[0], words = tr.shape[1] / groups, stride = tr.shape[1] * 2;
+    if (words < 17 || words > 129 || (words - 1) % 16 != 0)
+        throw std::runtime_error("hf: " + m + ".trellis width is not a K 1..8 rotated table");
+    const int k = int((words - 1) / 16);
+    const uint64_t full_cols = groups * kGroup;
+    if (tr.bytes / stride != rows || tr.bytes % stride)
+        throw std::runtime_error("hf: " + m + " trellis size mismatch");
+    if (cols && (cols > full_cols || (groups - 1) * kGroup >= cols))
+        throw std::runtime_error("hf: " + m + " requested cols does not match rotated table groups");
+    const uint64_t out_cols = cols ? cols : full_cols;
+    if (rows > std::numeric_limits<uint64_t>::max() / out_cols / 4)
+        throw std::runtime_error("hf: " + m + " decoded table byte size overflow");
     auto file = std::make_shared<os::MappedFile>(tr.file);
-    if (tr.begin > file->size() || tr.bytes > file->size() - tr.begin) throw std::runtime_error("hf: " + m + " ends before its data");
+    if (tr.begin > file->size() || tr.bytes > file->size() - tr.begin)
+        throw std::runtime_error("hf: " + m + " ends before its data");
     file->advise_random();  // read row by row: a fault must not pull the read-ahead around it
     auto signs = std::make_shared<std::vector<char>>(safetensors_read(sg));
-    GgufTensor t; t.type = GGML_F32; t.ne = {cols, rows}; t.bytes = rows * cols * 4; t.file = tr.file;
+    GgufTensor t; t.type = GGML_F32; t.ne = {out_cols, rows}; t.bytes = rows * out_cols * 4; t.file = tr.file;
     t.gather = [=, begin = tr.begin](const std::vector<uint64_t> & want, float * out) {
         std::vector<uint16_t> row(stride / 2);
+        float grp[kGroup];
         for (size_t i = 0; i < want.size(); ++i) {
             if (want[i] >= rows) throw std::runtime_error("hf: token table row out of range");
             std::memcpy(row.data(), file->data() + begin + want[i] * stride, size_t(stride));
-            for (uint64_t g = 0; g < groups; ++g)
-                x3dec::rotated_row(row.data() + g * kWords, reinterpret_cast<const uint16_t *>(signs->data()) + g * kGroup, out + i * cols + g * kGroup);
+            for (uint64_t g = 0; g < groups; ++g) {
+                x3dec::rotated_row(row.data() + g * words,
+                                   reinterpret_cast<const uint16_t *>(signs->data()) + g * kGroup,
+                                   grp, k);
+                const uint64_t off = g * kGroup;
+                const uint64_t take = std::min<uint64_t>(kGroup, out_cols - off);
+                std::memcpy(out + i * out_cols + off, grp, size_t(take * sizeof(float)));
+            }
         }
     };
-    t.make = [gather = t.gather, rows, cols] {
+    t.make = [gather = t.gather, rows, out_cols] {
         std::vector<uint64_t> all(static_cast<size_t>(rows)); for (uint64_t r = 0; r < rows; ++r) all[size_t(r)] = r;
-        std::vector<char> out(size_t(rows * cols * 4)); gather(all, reinterpret_cast<float *>(out.data()));
+        std::vector<char> out(size_t(rows * out_cols * 4)); gather(all, reinterpret_cast<float *>(out.data()));
         return out;
     };
     return t;

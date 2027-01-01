@@ -5,6 +5,7 @@
 // (KH = 2K; 32-bit words, most significant bit first), value = bytesum(window * 0x83DCD12D) / 147.7 + offset.
 #include <cstdint>
 #include <cstring>
+#include <stdexcept>
 #include <vector>
 
 namespace tqllm::x3dec {
@@ -55,6 +56,28 @@ inline void rows128(const uint16_t * trellis, const uint16_t * suh, const uint16
     }
 }
 
+// N values of a K-bit row (K in 1..8, N >= 16 multiple of 8): an FP16 scale, then N * K / 8 bytes holding N K-bit symbols
+// in a little-endian bitstream ring shifted left by K bits per step into a 16-bit trellis state.
+template <int N> inline void row_k(const uint16_t * row, int k, float * out) {
+    static_assert(N >= 16 && (N % 8) == 0, "row_k requires N >= 16 and multiple of 8");
+    if (k < 1 || k > 8) throw std::invalid_argument("x3dec: k must be in [1, 8]");
+    const float scale = half(row[0]);
+    const int nbytes = N * k / 8;
+    const uint32_t mask = (1u << k) - 1u;
+    const auto * b = reinterpret_cast<const uint8_t *>(row + 1);
+    auto sym = [&](int idx) -> uint32_t {
+        const int bit = idx * k, b0 = bit >> 3, sh = bit & 7;
+        const uint32_t pair = uint32_t(b[b0]) | (uint32_t(b[(b0 + 1) % nbytes]) << 8);
+        return (pair >> sh) & mask;
+    };
+    uint32_t state = 0;
+    const int warm = (16 + k - 1) / k;
+    for (int idx = N - warm; idx < N; ++idx) state = ((state << k) | sym(idx)) & 0xffffu;
+    for (int t = 0; t < N; ++t) {
+        state = ((state << k) | sym(t)) & 0xffffu;
+        out[t] = scale * code(state);
+    }
+}
 // N values of an 8-bit row: a FP16 scale, then N bytes; value t reads bytes t - 1 (high) and t (low) of the ring.
 template <int N> inline void row8(const uint16_t * row, float * out) {
     const float scale = half(row[0]);
@@ -66,9 +89,10 @@ inline void ng8_row(const uint16_t * row, const uint16_t * head_bias, float * ou
     row8<128>(row, out);
     for (int t = 0; t < 128; ++t) out[t] += half(head_bias[t]);
 }
-// One group of a rotated 8-bit table: 256 values, through the Hadamard-256 (scaled by 1/16), times the group's signs.
-inline void rotated_row(const uint16_t * row, const uint16_t * signs, float * out) {
-    row8<256>(row, out);
+// One group of a rotated K-bit table (K in 1..8): 256 values, through the Hadamard-256 (scaled by 1/16), times the group's signs.
+inline void rotated_row(const uint16_t * row, const uint16_t * signs, float * out, int k = 8) {
+    if (k == 8) row8<256>(row, out);
+    else row_k<256>(row, k, out);
     for (int step = 1; step < 256; step *= 2)
         for (int b = 0; b < 256; b += 2 * step)
             for (int j = b; j < b + step; ++j) { const float x = out[j], y = out[j + step]; out[j] = x + y; out[j + step] = x - y; }
