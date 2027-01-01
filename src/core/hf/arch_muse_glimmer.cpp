@@ -213,7 +213,8 @@ void hf_map_muse_glimmer(const HfFolder & h, GgufFile & f) {
     }
 
     const std::string P = (h.has("model.language_model.embed_tokens.weight") ||
-                           h.has("model.language_model.embed_tokens.weight_packed"))
+                           h.has("model.language_model.embed_tokens.weight_packed") ||
+                           h.has("model.language_model.embed_tokens.trellis"))
         ? "model.language_model."
         : "model.";
     // Pre-quantized MLX affine/MXFP4 checkpoints store U32 packed weights + .scales/.biases;
@@ -224,9 +225,11 @@ void hf_map_muse_glimmer(const HfFolder & h, GgufFile & f) {
         return;
     }
     auto & T = f.tensors;
-    T["token_embd.weight"] = (h.has(P + "embed_tokens.weight_packed") || h.has(P + "embed_tokens.weight_scale_2"))
-        ? h.matrix(P + "embed_tokens")
-        : h.plain(P + "embed_tokens.weight");
+    T["token_embd.weight"] = h.has(P + "embed_tokens.trellis")
+        ? h.rotated_table(P + "embed_tokens", n_embd)
+        : (h.has(P + "embed_tokens.weight_packed") || h.has(P + "embed_tokens.weight_scale_2"))
+            ? h.matrix(P + "embed_tokens")
+            : h.plain(P + "embed_tokens.weight");
     // Final norm is unfolded MuseGlimmerRMSNorm (w, NOT 1 + w).
     T["output_norm.weight"] = h.norm(P + "norm.weight", false);
     std::string head = P + "embed_tokens";  // tied, unless the folder stores a head
