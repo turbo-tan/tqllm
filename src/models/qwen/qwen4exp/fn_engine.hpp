@@ -21,8 +21,13 @@
 #include "expert_read_pool.hpp"
 #include "expert_fetch_queue.hpp"
 #include "fn_host_tier.hpp"
+#include "host_staging.hpp"
+#if TQLLM_ENABLE_MONGRELKV
+#include "mongrelkv_cache.hpp"
+#endif
 #include "core/pinned_host.hpp"
 #include <atomic>
+#include <list>
 #include <thread>
 
 namespace tqllm::flashnext {
@@ -40,7 +45,66 @@ struct FnServe {
         if (dfl_d_ids) { (void) cudaFree(dfl_d_ids); dfl_d_ids = nullptr; dfl_d_ids_cap = 0; }
         if (dfl_h_ids) { (void) cudaFreeHost(dfl_h_ids); dfl_h_ids = nullptr; dfl_h_ids_cap = 0; }
     }
-    ~FnServe() { release_dfl_ids(); }
+#if TQLLM_ENABLE_MONGRELKV
+    struct MkQsaGpuSlab {
+        uint32_t layer_id = 0;
+        size_t k_bytes = 0;
+        size_t v_bytes = 0;
+        std::unique_ptr<Device<uint16_t>> k;
+        std::unique_ptr<Device<uint16_t>> v;
+        bool has_indexer = false;
+        int normalized_blocks = 0;
+        bool pass_pooled = false;
+        bool pass_normalized = false;
+        std::vector<float> idx_raw_host;
+        std::vector<float> idx_pooled_host;
+    };
+    struct MkGdnGpuSlab {
+        uint32_t layer_id = 0;
+        size_t state_bytes = 0;
+        size_t conv_bytes = 0;
+        std::unique_ptr<Device<float>> state;
+        std::unique_ptr<Device<float>> conv;
+    };
+    struct MkGpuCacheEntry {
+        tqllm::MongrelKvGpuCacheKey key;
+        int n_pos = 0;
+        std::vector<uint32_t> tok_hist;
+        std::vector<MkQsaGpuSlab> qsa;
+        std::vector<MkGdnGpuSlab> gdn;
+        bool has_ple = false;
+        uint32_t ple_index = 0;
+        size_t ple_bytes = 0;
+        std::unique_ptr<Device<float>> ple_conv;
+        size_t total_device_bytes = 0;
+    };
+    tqllm::StripedCopy mk_upload_;
+    std::list<MkGpuCacheEntry> mk_gpu_cache_;
+    size_t mk_gpu_cache_bytes_ = 0;
+    tqllm::MongrelKvGpuCacheLimits mk_gpu_cache_limits_{
+        tqllm::kMongrelKvGpuCacheMaxEntries, tqllm::kMongrelKvGpuCacheMaxBytes, tqllm::kMongrelKvGpuCacheMinFreeBytes};
+    tqllm::MongrelKvGpuCacheStats mk_gpu_cache_stats_{};
+    int mk_test_fault_ = 0;
+#endif
+    struct LastPlanDiag {
+        bool planned = false;
+        bool from_budget = false;
+        size_t room = 0;
+        size_t have = 0;
+        int chunk = 0;
+        int block = 0;
+        size_t raw_plan_need = 0;
+        size_t ledger_plan_need = 0;
+    };
+    LastPlanDiag last_plan_diag_{};
+    ~FnServe() {
+#if TQLLM_ENABLE_MONGRELKV
+        mk_gpu_cache_.clear();
+        mk_gpu_cache_bytes_ = 0;
+        mk_upload_.reset();
+#endif
+        release_dfl_ids();
+    }
     std::string layer_slots;  // manifest layer_slots=: per-layer expert slots when no experts file carries a .slots plan
     std::string loop_adapter; int loop_passes = 0; float loop_cd_omega = -1.f; bool self_spec = false;
     std::unique_ptr<ColdExpertStore> cold_store;
@@ -222,11 +286,20 @@ class FlashNextEngine final : public tqllm::Engine, public tqllm::ConversationSt
     bool park_out(bool consume_slot = false) { return park_out(S(), consume_slot); }
     // Park or release idle done_ slots LRU-first while short_now(fr) > 0; returns updated device_free_bytes().
     size_t reclaim_idle_cached_slots(size_t fr, const std::function<size_t(size_t)> & short_now);
+    size_t mk_gpu_cache_bytes() const noexcept;
+    size_t reclaim_mk_gpu_cache(size_t target_bytes = SIZE_MAX);
+    void reclaim_mk_gpu_cache_for_plan(size_t plan_need, size_t headroom, size_t extra_free);
     void park_note(const char * what, tqllm::ConversationStateStore::Put put) const;
 public:
+    FnServe::LastPlanDiag last_plan_diag() const noexcept { return f_.last_plan_diag_; }
+    size_t plan_budget() const noexcept { return f_.plan_budget; }
+    void make_prefill_room(size_t short_bytes);
     tqllm::ConversationStates * conversation_states() override { return this; }
     tqllm::MongrelKvInjector * mongrel_kv_injector() override;
     tqllm::MongrelKvCapabilities mongrel_kv_capabilities() const override;
+    tqllm::MongrelKvGpuCacheStats mongrel_kv_gpu_cache_stats() const override;
+    void set_mongrel_kv_gpu_cache_limits(const tqllm::MongrelKvGpuCacheLimits & limits) override;
+    void inject_mongrel_kv_test_fault(int mode) override;
     std::string inject_mongrel_kv(int slot, const tqllm::MongrelKvVerifiedPage & page) override;
     void clear_mongrel_kv(int slot) noexcept override;
     void set_cache_salt(int slot, const std::string & salt) override;
