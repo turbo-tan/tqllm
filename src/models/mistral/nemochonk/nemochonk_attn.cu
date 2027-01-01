@@ -427,6 +427,20 @@ __device__ __forceinline__ void score_indexer_tok(
     }
 }
 
+__device__ __forceinline__ void fill_indexer_tail_neginf(
+        float * __restrict__ scores_buf, int t0, int nt, int seq_len, uint32_t active_keys, uint32_t tid) {
+    const int64_t tail_n = int64_t(seq_len) - int64_t(active_keys);
+    if (tail_n > 0) {
+        const int64_t stride = int64_t(gridDim.x) * 128;
+        for (int t = 0; t < nt; ++t) {
+            float * row = scores_buf + size_t(t0 + t) * size_t(seq_len) + size_t(active_keys);
+            for (int64_t j = int64_t(blockIdx.x) * 128 + int64_t(tid); j < tail_n; j += stride) {
+                row[size_t(j)] = kNegInf;
+            }
+        }
+    }
+}
+
 // Lightweight single-token (n == 1) zero-shuffle persistent indexer scoring (NemoChonk Nano kIdxH=4 & Flash kIdxH=8).
 // Uses warp-private 8 KiB uint4[16][32] SMEM tiles (16 KiB/CTA, 0 CTA barriers) and the exact same c = 0..15
 // unpack_bf16x4 + acc_f4 FMA chain as dsa_indexer_scores_128_k so n == 1 and n = 2..8 are bit-identical.
@@ -521,6 +535,204 @@ __global__ void __launch_bounds__(64) dsa_indexer_scores_128_n1_k(
     }
 }
 
+template <int kIdxH>
+__device__ __forceinline__ void store_indexer_scores_u2(
+        const float (&dot)[2][kIdxH], const float * __restrict__ iw, float * __restrict__ scores_buf,
+        uint32_t j_base, uint32_t active_keys, int tok, int base_pos, int seq_len) {
+    const float w_scale = rsqrtf(float(kIdxH * 128));
+    const float * iw_t = iw + size_t(tok) * size_t(kIdxH);
+    float * score_row = scores_buf + size_t(tok) * size_t(seq_len);
+    const int64_t max_j_t = int64_t(base_pos) + int64_t(tok);
+    float iw_s[kIdxH];
+#pragma unroll
+    for (int h = 0; h < kIdxH; ++h) iw_s[h] = __ldg(iw_t + h) * w_scale;
+#pragma unroll
+    for (int u = 0; u < 2; ++u) {
+        const uint32_t j = j_base + uint32_t(u) * 32u;
+        if (j < active_keys) {
+            float total = 0.0f;
+#pragma unroll
+            for (int h = 0; h < kIdxH; ++h) {
+                if (dot[u][h] > 0.0f) total = fmaf(dot[u][h], iw_s[h], total);
+            }
+            score_row[size_t(j)] = (int64_t(j) <= max_j_t) ? total : kNegInf;
+        }
+    }
+}
+
+// Two-token (n == 2, MTP=1 decode) 16 KiB half-striped persistent indexer scoring.
+// Stages each 128-key tile in two 128B cache-line halves (uint2[16][128], 16 KiB -> 2x occupancy vs 32 KiB,
+// 0 bank conflicts on 64-bit R/W) with wave-uniform token branching so query loads stay scalar/uniform (bit-exact with n == 1).
+template <int kIdxH>
+__global__ void __launch_bounds__(128) dsa_indexer_scores_128_n2_k(
+        const float * __restrict__ iq, const float * __restrict__ iw,
+        const __nv_bfloat16 * __restrict__ ik_cache, float * __restrict__ scores_buf,
+        int pos, int seq_len, const int * __restrict__ d_pos) {
+    constexpr uint32_t kTileKeys = 128u;
+    const int base_pos = d_pos ? *d_pos : pos;
+    const uint32_t tid = uint32_t(threadIdx.x);
+    const uint32_t warp = tid >> 5;   // 0..3 (warps 0..1 -> token 0, warps 2..3 -> token 1)
+    const uint32_t lane = tid & 31u;  // 0..31
+
+    __shared__ __align__(16) uint2 s_k[16][128];  // 16 KiB exact (0 bank conflicts on 64-bit R/W)
+
+    const int64_t max_j_tile = int64_t(base_pos) + 1;
+    const uint32_t active_keys =
+        (max_j_tile < 0) ? 0u : ((max_j_tile + 1 < int64_t(seq_len)) ? uint32_t(max_j_tile + 1) : uint32_t(seq_len));
+    const uint32_t active_tiles = (active_keys > 0u) ? (1u + (active_keys - 1u) / kTileKeys) : 0u;
+
+    const uint32_t r0 = tid >> 3;     // 0..15 (16 keys per load pass)
+    const uint32_t col8 = tid & 7u;   // 0..7 (8 uint4 = 128B cache line per half)
+    const uint32_t swz_w = col8 << 1;
+    const uint32_t kc = (warp & 1u) * 2u;
+
+    for (uint32_t tile = uint32_t(blockIdx.x); tile < active_tiles; tile += uint32_t(gridDim.x)) {
+        const uint32_t j_tile = tile * kTileKeys;
+        const bool full_tile = (j_tile + kTileKeys <= active_keys);
+        float dot[2][kIdxH] = {};
+
+        for (int ch = 0; ch < 2; ++ch) {
+            const uint32_t c_base = uint32_t(ch * 8);
+            if (full_tile) {
+#pragma unroll 4
+                for (uint32_t rk = 0u; rk < 8u; ++rk) {
+                    const uint32_t k_loc = rk * 16u + r0;
+                    const uint4 v =
+                        __ldg(reinterpret_cast<const uint4 *>(ik_cache + size_t(j_tile + k_loc) * 128u) + (c_base + col8));
+                    s_k[swz_w][k_loc ^ swz_w] = make_uint2(v.x, v.y);
+                    s_k[swz_w + 1u][k_loc ^ swz_w] = make_uint2(v.z, v.w);
+                }
+            } else {
+                for (uint32_t rk = 0u; rk < 8u; ++rk) {
+                    const uint32_t k_loc = rk * 16u + r0;
+                    uint4 v = make_uint4(0u, 0u, 0u, 0u);
+                    if (j_tile + k_loc < active_keys) {
+                        v = __ldg(reinterpret_cast<const uint4 *>(ik_cache + size_t(j_tile + k_loc) * 128u) + (c_base + col8));
+                    }
+                    s_k[swz_w][k_loc ^ swz_w] = make_uint2(v.x, v.y);
+                    s_k[swz_w + 1u][k_loc ^ swz_w] = make_uint2(v.z, v.w);
+                }
+            }
+            __syncthreads();
+
+            auto step_half = [&](const float4 * iq4) {
+#pragma unroll 1
+                for (int c = 0; c < 16; ++c) {
+                    const uint32_t swz = uint32_t(c) & ~1u;
+                    const uint2 r0v = s_k[c][(kc * 32u + lane) ^ swz];
+                    const uint2 r1v = s_k[c][((kc + 1u) * 32u + lane) ^ swz];
+                    float2 k0a, k1a, k0b, k1b;
+                    unpack_bf16x4(r0v.x, r0v.y, k0a, k1a);
+                    unpack_bf16x4(r1v.x, r1v.y, k0b, k1b);
+                    const int cg = ch * 16 + c;
+#pragma unroll
+                    for (int h = 0; h < kIdxH; ++h) {
+                        const float4 qv = __ldg(iq4 + h * 32 + cg);
+                        dot[0][h] = acc_f4(dot[0][h], qv, k0a, k1a);
+                        dot[1][h] = acc_f4(dot[1][h], qv, k0b, k1b);
+                    }
+                }
+            };
+            if (warp < 2u) step_half(reinterpret_cast<const float4 *>(iq));
+            else step_half(reinterpret_cast<const float4 *>(iq + size_t(kIdxH * 128)));
+            __syncthreads();
+        }
+
+        const uint32_t j_base = j_tile + kc * 32u + lane;
+        if (warp < 2u) store_indexer_scores_u2<kIdxH>(dot, iw, scores_buf, j_base, active_keys, 0, base_pos, seq_len);
+        else store_indexer_scores_u2<kIdxH>(dot, iw, scores_buf, j_base, active_keys, 1, base_pos, seq_len);
+    }
+
+    fill_indexer_tail_neginf(scores_buf, 0, 2, seq_len, active_keys, tid);
+}
+
+template <int kIdxH>
+__device__ __forceinline__ void score_indexer_tok_n34(
+        const uint2 (&s_k)[32][64], const float * __restrict__ iq, const float * __restrict__ iw,
+        float * __restrict__ scores_buf, uint32_t lane, uint32_t j_tile, uint32_t active_keys,
+        int tok, int base_pos, int seq_len) {
+    const float4 * iq4 = reinterpret_cast<const float4 *>(iq + size_t(tok) * size_t(kIdxH * 128));
+    float dot[2][kIdxH] = {};
+#pragma unroll 1
+    for (int c = 0; c < 32; ++c) {
+        const uint32_t swz = uint32_t(c >> 1);
+        uint2 raw[2];
+#pragma unroll
+        for (int u = 0; u < 2; ++u) raw[u] = s_k[c][(uint32_t(u) * 32u + lane) ^ swz];
+        float2 k0[2], k1[2];
+#pragma unroll
+        for (int u = 0; u < 2; ++u) unpack_bf16x4(raw[u].x, raw[u].y, k0[u], k1[u]);
+#pragma unroll
+        for (int h = 0; h < kIdxH; ++h) {
+            const float4 qv = __ldg(iq4 + h * 32 + c);
+#pragma unroll
+            for (int u = 0; u < 2; ++u) dot[u][h] = acc_f4(dot[u][h], qv, k0[u], k1[u]);
+        }
+    }
+    store_indexer_scores_u2<kIdxH>(dot, iw, scores_buf, j_tile + lane, active_keys, tok, base_pos, seq_len);
+}
+
+// Small-batch (n in {3, 4}) 64-key 16 KiB single-pass kU=2 persistent indexer scoring.
+// Each warp scores one token across all 64 keys with wave-uniform token branching (0 extra passes at n == 3,
+// half the SMEM/VGPR footprint of dsa_indexer_scores_128_k, bit-exact with n == 1).
+template <int kIdxH>
+__global__ void __launch_bounds__(128) dsa_indexer_scores_128_n34_k(
+        const float * __restrict__ iq, const float * __restrict__ iw,
+        const __nv_bfloat16 * __restrict__ ik_cache, float * __restrict__ scores_buf,
+        int pos, int n, int seq_len, const int * __restrict__ d_pos) {
+    constexpr uint32_t kTileKeys = 64u;
+    const int base_pos = d_pos ? *d_pos : pos;
+    const uint32_t tid = uint32_t(threadIdx.x);
+    const uint32_t warp = tid >> 5;   // 0..3 -> token 0..3
+    const uint32_t lane = tid & 31u;  // 0..31
+
+    __shared__ __align__(16) uint2 s_k[32][64];  // 16 KiB exact (0 bank conflicts on 64-bit R/W)
+
+    const int64_t max_j_tile = int64_t(base_pos) + int64_t(n - 1);
+    const uint32_t active_keys =
+        (max_j_tile < 0) ? 0u : ((max_j_tile + 1 < int64_t(seq_len)) ? uint32_t(max_j_tile + 1) : uint32_t(seq_len));
+    const uint32_t active_tiles = (active_keys > 0u) ? (1u + (active_keys - 1u) / kTileKeys) : 0u;
+
+    const uint32_t r0 = tid >> 4;     // 0..7 (8 keys per load pass)
+    const uint32_t col8 = tid & 15u;  // 0..15
+
+    for (uint32_t tile = uint32_t(blockIdx.x); tile < active_tiles; tile += uint32_t(gridDim.x)) {
+        const uint32_t j_tile = tile * kTileKeys;
+        if (j_tile + kTileKeys <= active_keys) {
+#pragma unroll 4
+            for (uint32_t rk = 0u; rk < 8u; ++rk) {
+                const uint32_t k_loc = rk * 8u + r0;
+                const uint4 v =
+                    __ldg(reinterpret_cast<const uint4 *>(ik_cache + size_t(j_tile + k_loc) * 128u) + col8);
+                s_k[col8 * 2u][k_loc ^ col8] = make_uint2(v.x, v.y);
+                s_k[col8 * 2u + 1u][k_loc ^ col8] = make_uint2(v.z, v.w);
+            }
+        } else {
+            for (uint32_t rk = 0u; rk < 8u; ++rk) {
+                const uint32_t k_loc = rk * 8u + r0;
+                uint4 v = make_uint4(0u, 0u, 0u, 0u);
+                if (j_tile + k_loc < active_keys) {
+                    v = __ldg(reinterpret_cast<const uint4 *>(ik_cache + size_t(j_tile + k_loc) * 128u) + col8);
+                }
+                s_k[col8 * 2u][k_loc ^ col8] = make_uint2(v.x, v.y);
+                s_k[col8 * 2u + 1u][k_loc ^ col8] = make_uint2(v.z, v.w);
+            }
+        }
+        __syncthreads();
+
+        auto score_tok = [&](int tok) {
+            score_indexer_tok_n34<kIdxH>(s_k, iq, iw, scores_buf, lane, j_tile, active_keys, tok, base_pos, seq_len);
+        };
+        if (warp == 0u) score_tok(0);
+        else if (warp == 1u) score_tok(1);
+        else if (warp == 2u) score_tok(2);
+        else if (n == 4) score_tok(3);
+        __syncthreads();
+    }
+
+    fill_indexer_tail_neginf(scores_buf, 0, n, seq_len, active_keys, tid);
+}
+
 // Zero-shuffle 128-key shared-tile persistent indexer scoring for NemoChonk Nano (kIdxH=4) & Flash (kIdxH=8).
 // 4 warps cooperatively transpose 128 BF16 ik_cache rows via coalesced uint4 loads into a bank-conflict-free
 // XOR-swizzled 32 KiB uint4[16][128] SMEM tile (STS.128 / LDS.128), then reuse each uniform float4 iq broadcast
@@ -603,16 +815,7 @@ __global__ void __launch_bounds__(128) dsa_indexer_scores_128_k(
         __syncthreads();
     }
 
-    const int64_t tail_n = int64_t(seq_len) - int64_t(active_keys);
-    if (tail_n > 0) {
-        const int64_t stride = int64_t(gridDim.x) * int64_t(kTileKeys);
-        for (int t = 0; t < nt; ++t) {
-            float * row = scores_buf + size_t(t0 + t) * size_t(seq_len) + size_t(active_keys);
-            for (int64_t j = int64_t(blockIdx.x) * int64_t(kTileKeys) + int64_t(tid); j < tail_n; j += stride) {
-                row[size_t(j)] = kNegInf;
-            }
-        }
-    }
+    fill_indexer_tail_neginf(scores_buf, t0, nt, seq_len, active_keys, tid);
 }
 
 // Alignment-safe fallback for idx_dim == 128 (idx_n_head in {4, 8}) matching the exact sequential d = 0..127
@@ -962,6 +1165,36 @@ void launch_dsa_mqa(const float * q, const __nv_bfloat16 * k_cache, const __nv_b
     check_attn_launch(tag);
 }
 
+template <int kIdxH>
+void launch_dsa_indexer_scores_128(
+        const float * iq, const float * iw, const __nv_bfloat16 * ik_cache, float * scores_buf,
+        int pos, int n, int seq_len, cudaStream_t s, const int * d_pos) {
+    const int sm_count = tqllm::device_caps().sm_count;
+    auto persistent_grid_x = [&](int tile_keys, int ctas_per_sm) -> unsigned {
+        const int key_tiles = 1 + (seq_len - 1) / tile_keys;
+        const int persistent = (sm_count > 0) ? (ctas_per_sm * sm_count) : key_tiles;
+        return unsigned((key_tiles < persistent) ? key_tiles : persistent);
+    };
+    if (n == 1) {
+        dsa_indexer_scores_128_n1_k<kIdxH><<<persistent_grid_x(64, 8), 64, 0, s>>>(
+            iq, iw, ik_cache, scores_buf, pos, seq_len, d_pos);
+        check_attn_launch(kIdxH == 4 ? "dsa_indexer_scores_128x4_n1" : "dsa_indexer_scores_128x8_n1");
+    } else if (n == 2) {
+        dsa_indexer_scores_128_n2_k<kIdxH><<<persistent_grid_x(128, 8), 128, 0, s>>>(
+            iq, iw, ik_cache, scores_buf, pos, seq_len, d_pos);
+        check_attn_launch(kIdxH == 4 ? "dsa_indexer_scores_128x4_n2" : "dsa_indexer_scores_128x8_n2");
+    } else if (n == 3 || (n == 4 && seq_len >= 32768)) {
+        dsa_indexer_scores_128_n34_k<kIdxH><<<persistent_grid_x(64, 8), 128, 0, s>>>(
+            iq, iw, ik_cache, scores_buf, pos, n, seq_len, d_pos);
+        check_attn_launch(kIdxH == 4 ? "dsa_indexer_scores_128x4_n34" : "dsa_indexer_scores_128x8_n34");
+    } else {
+        const dim3 grid(persistent_grid_x(128, 4), unsigned((n + 7) / 8));
+        dsa_indexer_scores_128_k<kIdxH, 8><<<grid, 128, 0, s>>>(
+            iq, iw, ik_cache, scores_buf, pos, n, seq_len, d_pos);
+        check_attn_launch(kIdxH == 4 ? "dsa_indexer_scores_128x4" : "dsa_indexer_scores_128x8");
+    }
+}
+
 }  // namespace
 
 void dsa_kv_write(const float * k_in, const float * v_in, const float * ik_in,
@@ -998,30 +1231,10 @@ void dsa_indexer_topk(const float * iq, const float * iw, const __nv_bfloat16 * 
         check_attn_launch("dsa_indexer_scores_tc128");
     } else if (fast_idx_shape && ((reinterpret_cast<uintptr_t>(iq) & 15u) == 0u) &&
                ((reinterpret_cast<uintptr_t>(ik_cache) & 15u) == 0u)) {
-        const int sm_count = tqllm::device_caps().sm_count;
-        if (n == 1) {
-            const int key_tiles = 1 + (seq_len - 1) / 64;
-            const int persistent = (sm_count > 0) ? (8 * sm_count) : key_tiles;
-            const unsigned grid_x = unsigned((key_tiles < persistent) ? key_tiles : persistent);
-            if (idx_n_head == 4) {
-                dsa_indexer_scores_128_n1_k<4><<<grid_x, 64, 0, s>>>(iq, iw, ik_cache, scores_buf, pos, seq_len, d_pos);
-                check_attn_launch("dsa_indexer_scores_128x4_n1");
-            } else {
-                dsa_indexer_scores_128_n1_k<8><<<grid_x, 64, 0, s>>>(iq, iw, ik_cache, scores_buf, pos, seq_len, d_pos);
-                check_attn_launch("dsa_indexer_scores_128x8_n1");
-            }
+        if (idx_n_head == 4) {
+            launch_dsa_indexer_scores_128<4>(iq, iw, ik_cache, scores_buf, pos, n, seq_len, s, d_pos);
         } else {
-            const int key_tiles = 1 + (seq_len - 1) / 128;
-            const int persistent = (sm_count > 0) ? (4 * sm_count) : key_tiles;
-            const unsigned grid_x = unsigned((key_tiles < persistent) ? key_tiles : persistent);
-            const dim3 grid(grid_x, unsigned((n + 7) / 8));
-            if (idx_n_head == 4) {
-                dsa_indexer_scores_128_k<4, 8><<<grid, 128, 0, s>>>(iq, iw, ik_cache, scores_buf, pos, n, seq_len, d_pos);
-                check_attn_launch("dsa_indexer_scores_128x4");
-            } else {
-                dsa_indexer_scores_128_k<8, 8><<<grid, 128, 0, s>>>(iq, iw, ik_cache, scores_buf, pos, n, seq_len, d_pos);
-                check_attn_launch("dsa_indexer_scores_128x8");
-            }
+            launch_dsa_indexer_scores_128<8>(iq, iw, ik_cache, scores_buf, pos, n, seq_len, s, d_pos);
         }
     } else if (fast_idx_shape) {
         const dim3 grid(unsigned(1 + (seq_len - 1) / 256), unsigned(n));
