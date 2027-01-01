@@ -305,6 +305,10 @@ void exl3_parts(const fs::path & dir) {
         rt["bad_k9.signs"] = {"F16", {1, 256}, std::vector<char>(256 * 2, 0)};
         rt["bad_sg.trellis"] = {"I16", {2, 65}, std::vector<char>(2 * 65 * 2, 0)};
         rt["bad_sg.signs"] = {"F16", {2, 128}, std::vector<char>(256 * 2, 0)};
+        rt["bad_sg_bytes.trellis"] = {"I16", {2, 65}, std::vector<char>(2 * 65 * 2, 0)};
+        rt["bad_sg_bytes.signs"] = {"F16", {1, 128}, std::vector<char>(128 * 2, 0)};
+        rt["bad_grp_div.trellis"] = {"I16", {2, 65}, std::vector<char>(2 * 65 * 2, 0)};
+        rt["bad_grp_div.signs"] = {"F16", {2, 256}, std::vector<char>(2 * 256 * 2, 0)};
         fs::create_directories(dir / "rot_k");
         write_safetensors(dir / "rot_k" / "model.safetensors", rt);
         std::ofstream(dir / "rot_k" / "config.json") << "{\"architectures\":[\"none\"]}";
@@ -356,11 +360,50 @@ void exl3_parts(const fs::path & dir) {
             check(ok, "rotated K=4 trims padded last group without writing past cols");
             check(refused([&] { float tmp[600]; rk.gather({rrows}, tmp); }, "row out of range"), "rotated table refuses row out of range");
         }
+        // Verify row_k<16> at k=1 (warm=16, idx=0..15) stays in bounds and matches bit-by-bit reference.
+        {
+            uint16_t row16[2]{uint16_t(0x3c00u), uint16_t(0x95a3u)};
+            float got16[16]{};
+            x3dec::row_k<16>(row16, 1, got16);
+            uint8_t b[2]{};
+            std::memcpy(b, row16 + 1, 2);
+            auto read_b = [&](int pos) -> uint32_t {
+                const int p = (pos % 16 + 16) % 16;
+                return (uint32_t(b[size_t(p / 8)]) >> (p % 8)) & 1u;
+            };
+            bool ok16 = true;
+            for (int t = 0; t < 16; ++t) {
+                uint32_t state = 0;
+                for (int s = 15; s >= 0; --s) state = ((state << 1) | read_b(t - s)) & 0xffffu;
+                const uint32_t p = state * 0x83DCD12Du;
+                const double want = f16f(row16[0]) * ((1024. + (p & 255) + ((p >> 8) & 255) + ((p >> 16) & 255) + (p >> 24)) * 0.00676727294921875 - 10.3828125);
+                ok16 &= std::fabs(got16[t] - want) < 1e-4;
+            }
+            check(ok16, "row_k<16>(k=1) stays in bounds and matches bit-by-bit reference");
+        }
         check(refused([&] { (void) rh.rotated_table("bad_w"); }, "not a K 1..8"), "rotated table refuses non-K trellis width");
         check(refused([&] { (void) rh.rotated_table("bad_k9"); }, "not a K 1..8"), "rotated table refuses K=9");
+        check(refused([&] { (void) rh.rotated_table("bad_sg_bytes"); }, "is not F16 groups of 256"), "rotated table refuses signs byte count not multiple of 512");
         check(refused([&] { (void) rh.rotated_table("bad_sg"); }, "signs shape"), "rotated table refuses bad signs shape");
+        check(refused([&] { (void) rh.rotated_table("bad_grp_div"); }, "is not a rotated EXL3 table"), "rotated table refuses trellis width not divisible by groups");
         check(refused([&] { (void) rh.rotated_table("rk4", 512); }, "requested cols"), "rotated table refuses cols shorter than groups-1");
         check(refused([&] { (void) rh.rotated_table("rk4", 769); }, "requested cols"), "rotated table refuses cols wider than groups");
+        // Hand-crafted safetensors header where trellis data_offsets span differs from rows * stride while staying in bounds.
+        {
+            fs::create_directories(dir / "bad_tr_bytes");
+            std::string hdr = "{\"rk.signs\":{\"dtype\":\"F16\",\"shape\":[1,256],\"data_offsets\":[0,512]},\"rk.trellis\":{\"dtype\":\"I16\",\"shape\":[2,65],\"data_offsets\":[512,770]}}";
+            while (hdr.size() % 8) hdr += " ";
+            const uint64_t hlen = hdr.size();
+            std::ofstream o(dir / "bad_tr_bytes" / "model.safetensors", std::ios::binary);
+            o.write(reinterpret_cast<const char *>(&hlen), 8);
+            o.write(hdr.data(), std::streamsize(hdr.size()));
+            const std::vector<char> pad(1024, 0);
+            o.write(pad.data(), std::streamsize(pad.size()));
+            o.close();
+            std::ofstream(dir / "bad_tr_bytes" / "config.json") << "{\"architectures\":[\"none\"]}";
+            const HfFolder rbad((dir / "bad_tr_bytes").string());
+            check(refused([&] { (void) rbad.rotated_table("rk"); }, "trellis size mismatch"), "rotated table refuses mismatched trellis byte span");
+        }
         fs::create_directories(dir / "cut_only");
         std::map<std::string, T> cut_ts;
         cut_ts["rk4.signs"] = rt["rk4.signs"];
@@ -369,6 +412,13 @@ void exl3_parts(const fs::path & dir) {
         fs::resize_file(dir / "cut_only" / "model.safetensors", fs::file_size(dir / "cut_only" / "model.safetensors") - 32);
         std::ofstream(dir / "cut_only" / "config.json") << "{\"architectures\":[\"none\"]}";
         check(refused([&] { const HfFolder rcut_only((dir / "cut_only").string()); (void) rcut_only.rotated_table("rk4"); }, "out of shard bounds"), "truncated file is refused by the index reader");
+        // Truncate after HfFolder opens the header so rotated_table hits the mapped-file bound check.
+        fs::create_directories(dir / "cut_after_open");
+        write_safetensors(dir / "cut_after_open" / "model.safetensors", cut_ts);
+        std::ofstream(dir / "cut_after_open" / "config.json") << "{\"architectures\":[\"none\"]}";
+        const HfFolder rcut_after((dir / "cut_after_open").string());
+        fs::resize_file(dir / "cut_after_open" / "model.safetensors", fs::file_size(dir / "cut_after_open" / "model.safetensors") - 32);
+        check(refused([&] { (void) rcut_after.rotated_table("rk4"); }, "ends before its data"), "rotated table refuses file truncated after open");
     }
 
     const GgufTensor t = h.ng8_table("ngram.safetensors", "n.");
@@ -501,6 +551,40 @@ void exl3_folder(const fs::path & dir) {
                 }
             }
         } catch (const std::exception & e) { check(false, what + ": " + e.what()); }
+    }
+    // End-to-end Qwen4 EXL3 folder with padded rotated embed_tokens (1 group = 256 > hidden_size = 128).
+    {
+        ts = body;
+        ts.erase(p + "embed_tokens.weight");
+        std::vector<uint16_t> tr(128 * 65);
+        for (auto & x : tr) x = uint16_t(rng());
+        for (size_t r = 0; r < 128; ++r) tr[r * 65] = uint16_t(0x3c00u);
+        std::vector<uint16_t> sg(256);
+        for (auto & x : sg) x = (rng() & 1) ? 0x3c00u : 0xbc00u;
+        ts[p + "embed_tokens.trellis"] = {"I16", {128, 65}, bytes_of(tr)};
+        ts[p + "embed_tokens.signs"] = {"F16", {1, 256}, bytes_of(sg)};
+        packed("lm_head", 128, D, 96);
+        write_safetensors(dir / "model.safetensors", ts);
+        try {
+            const MappedGguf f(dir.string());
+            const auto & emb = f.file().tensors.at("token_embd.weight");
+            check(emb.ne == std::vector<uint64_t>({D, 128}) && emb.bytes == 128 * D * 4,
+                  "exl3_folder trims rotated embed_tokens to hidden_size");
+            if (emb.gather && emb.ne == std::vector<uint64_t>({D, 128})) {
+                constexpr uint64_t guard = 16;
+                std::vector<float> buf(size_t(2 * D + guard), 9876.0f);
+                emb.gather({3, 0}, buf.data());
+                bool match = true;
+                for (uint64_t i = 0; i < guard; ++i) match &= buf[size_t(2 * D + i)] == 9876.0f;
+                for (size_t i = 0; i < 2; ++i) {
+                    const size_t r = i == 0 ? 3 : 0;
+                    float ref[256];
+                    x3dec::rotated_row(tr.data() + r * 65, sg.data(), ref, 4);
+                    for (uint64_t c = 0; c < D; ++c) match &= std::memcmp(&buf[i * D + c], &ref[c], sizeof(float)) == 0;
+                }
+                check(match, "exl3_folder rotated embed_tokens gather matches rotated_row without writing past hidden_size");
+            }
+        } catch (const std::exception & e) { check(false, std::string("exl3_folder rotated embed: ") + e.what()); }
     }
 }
 }  // namespace

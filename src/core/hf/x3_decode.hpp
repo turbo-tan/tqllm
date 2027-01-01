@@ -56,10 +56,10 @@ inline void rows128(const uint16_t * trellis, const uint16_t * suh, const uint16
     }
 }
 
-// N values of a K-bit row (K in 1..8, N multiple of 8): an FP16 scale, then N * K / 8 bytes holding N K-bit symbols
+// N values of a K-bit row (K in 1..8, N >= 16 multiple of 8): an FP16 scale, then N * K / 8 bytes holding N K-bit symbols
 // in a little-endian bitstream ring shifted left by K bits per step into a 16-bit trellis state.
 template <int N> inline void row_k(const uint16_t * row, int k, float * out) {
-    static_assert(N > 0 && (N % 8) == 0, "row_k requires N multiple of 8");
+    static_assert(N >= 16 && (N % 8) == 0, "row_k requires N >= 16 and multiple of 8");
     if (k < 1 || k > 8) throw std::invalid_argument("x3dec: k must be in [1, 8]");
     const float scale = half(row[0]);
     const int nbytes = N * k / 8;

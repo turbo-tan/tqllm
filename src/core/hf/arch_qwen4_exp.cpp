@@ -97,7 +97,7 @@ void map_exl3(const HfFolder & h, GgufFile & f, const std::string & P, const std
     auto rows_bf16 = [&](const std::string & m, uint64_t row0, uint64_t n) {  // rows of an exl3 or plain matrix
         return h.has(m + ".trellis") ? h.trellis_values(m, GGML_BF16, {}, {}, row0, n) : h.dequant(m, GGML_BF16, {}, row0, n);
     };
-    T["token_embd.weight"] = h.has(P + "embed_tokens.trellis") ? h.rotated_table(P + "embed_tokens") : h.plain(P + "embed_tokens.weight");
+    T["token_embd.weight"] = h.has(P + "embed_tokens.trellis") ? h.rotated_table(P + "embed_tokens", uint64_t(h.count("hidden_size", 1))) : h.plain(P + "embed_tokens.weight");
     T["output.weight"] = matrix(LM);
     const std::string mix = P + "hyper_connection_mixer.";
     T["output_hc_down.weight"] = same(mix + "input_mix_weight_down");
