@@ -16,6 +16,7 @@
 #include "nemochonk_cuda_test_util.hpp"
 #include "nemochonk_hc_split_tests.hpp"
 #include "nemochonk_hip_fp_tests.hpp"
+#include "nemochonk_hip_wmma_tests.hpp"
 #include "nemochonk_kernels.cuh"
 #include "nemochonk_mini_model.hpp"
 #include "nvfp4_mma_experts.cuh"
@@ -1566,6 +1567,8 @@ void test_moe_and_gumbel_and_dsa() {
             }
         }
     }
+
+    nemochonk_hip_tests::run_dsa_wmma_opt_tests();
 
     // 4. GumbelGpuSampler parity vs host gumbel.hpp
     {

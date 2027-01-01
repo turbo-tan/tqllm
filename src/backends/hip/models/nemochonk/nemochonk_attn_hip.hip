@@ -4,6 +4,7 @@
 #include "device_caps.hpp"
 #include "hip_wmma.cuh"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -18,27 +19,50 @@ __device__ __forceinline__ float max_nan(float a, float b) {
     return (isnan(a) || isnan(b)) ? NAN : fmaxf(a, b);
 }
 
+__device__ __forceinline__ int read_uniform_lane(int val, int src_lane) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    return __builtin_amdgcn_readlane(val, src_lane);
+#else
+    return tqllm_hip::shfl(tqllm_hip::kWave32Mask, val, src_lane);
+#endif
+}
+
+template <typename T>
+__device__ __forceinline__ uint4 load_u4_aligned16(const T * __restrict__ ptr) {
+    uint4 v;
+    __builtin_memcpy(&v, __builtin_assume_aligned(ptr, 16), sizeof(v));
+    return v;
+}
+
+template <typename T>
+__device__ __forceinline__ void store_u4_aligned16(T * ptr, uint4 v) {
+    __builtin_memcpy(ptr, &v, sizeof(v));
+}
+
 // Native wave32 BF16 WMMA NoPE MQA for prefill (n > kDsaMqaMaxSplitTokens, head_dim == 256, n_head % 16 == 0).
-// - Processes kHeads in {16, 32} Q heads of one token per CTA over 32-key tiles:
-//   * 4 D-warps split head_dim=256 (64 dims/warp), kMGroups in {1, 2} split kHeads (16 heads/group).
-//   * Q stays in registers (4 BF16Frags/warp) across all K/V tiles with zero Q LDS staging.
-//   * K/V tiles [32][264] and Q@K^T partial sums [kMGroups][4][16][32] share one 16,896 B union ->
-//     total LDS 18.1 KiB (kHeads=16) / 19.5 KiB (kHeads=32), enabling high CTA occupancy on RDNA3/4.
-//   * Softmax assigns 4 heads per warp with 1 key per lane (32 lanes = 32 keys), exact NaN propagation,
-//     and masked -1 slot handling.
-//   * P @ V reads V^T directly from row-major s_u.kv via bank-conflict-free load_bf16_frag_col<264>.
+// - Always runs 8 warps (256 threads) per CTA over 32-key tiles:
+//   * kHeads=16 (used when n_head % 32 != 0 or n <= 2*sm_count): 2 K-halves (16 keys each) x 4 D-warps
+//     (64 dims each). Keeps kv[32][264] and part[1][4][16][32] disjoint at 26.0 KiB LDS (2 CTAs/CU) so
+//     V[ti] overlaps Q@K^T and K[ti+32] overlaps P@V; all 32 key indices load in one coalesced wave load
+//     (zero s_j LDS traffic) and the two K-halves merge once at epilogue.
+//   * kHeads=32 (used when n_head % 32 == 0 and n > 2*sm_count): 2 M-groups (16 heads each) x 4 D-warps
+//     (64 dims each). Unions kv[32][264] and part[2][4][16][32] at 19.5 KiB LDS and <= 128 VGPR (3 CTAs/CU
+//     on gfx12) while halving KV cache bandwidth; separated index loading + 4 parallel branchless
+//     global_load_b128s eliminate serialized per-row VMEM waits.
 template <bool kSparse, int kHeads>
-__global__ void __launch_bounds__(kHeads * 8) dsa_mqa_16x256_wmma_k(
+__global__ void __launch_bounds__(256) dsa_mqa_16x256_wmma_k(
         const float * __restrict__ q, const __nv_bfloat16 * __restrict__ k_cache,
         const __nv_bfloat16 * __restrict__ v_cache, const int * __restrict__ topk_ids,
         float * __restrict__ out, int n_head, int pos, int top_k, float scale, const int * __restrict__ d_pos) {
     static_assert(kHeads == 16 || kHeads == 32, "dsa_mqa_16x256_wmma_k supports kHeads in {16, 32}");
     namespace wmma = tqllm_hip::wmma;
-    constexpr int kMGroups = kHeads / 16;          // 1 (Nano) or 2 (Flash)
-    constexpr int kWarps = kMGroups * 4;           // 4 (128 threads) or 8 (256 threads)
+    constexpr int kWarps = 8;
     constexpr int kThreads = kWarps * 32;
+    constexpr int kMGroups = kHeads / 16;          // 1 (kHeads=16) or 2 (kHeads=32)
+    constexpr int kKHalves = (kHeads == 16) ? 2 : 1;
+    constexpr int kHeadsPerWarp = kHeads / kWarps; // 2 (kHeads=16) or 4 (kHeads=32)
     constexpr int BN = 32;                         // 32 keys per tile (2 x 16-key WMMA tiles)
-    constexpr int kLoadIters = BN / kWarps;        // 8 (kHeads=16) or 4 (kHeads=32)
+    constexpr int kLoadIters = BN / kWarps;        // 4 uint4s/thread for both kHeads=16 and kHeads=32
     constexpr int LDS_D = 256 + 8;                 // 264 bf16 (528 B: 16B aligned, 0% bank conflicts)
     constexpr int LDS_P = BN + 8;                  // 40 bf16 (80 B: 16B aligned, 0% bank conflicts)
     constexpr int PART_LD = BN;                    // 32 floats (contiguous 32-lane read, 0% bank conflicts)
@@ -48,7 +72,8 @@ __global__ void __launch_bounds__(kHeads * 8) dsa_mqa_16x256_wmma_k(
     const int tid = int(threadIdx.x);
     const uint32_t warp = uint32_t(tid) >> 5;
     const uint32_t lane = uint32_t(tid) & 31u;
-    const int wm = int(warp >> 2);                 // 0..kMGroups-1
+    const int wm = (kMGroups == 2) ? int(warp >> 2) : 0;
+    const int wk = (kKHalves == 2) ? int(warp >> 2) : 0;
     const int wn = int(warp & 3u);                 // 0..3
     const int d_warp = wn * 64;
     const int r_lane = wmma::out_b_idx(lane);
@@ -63,11 +88,20 @@ __global__ void __launch_bounds__(kHeads * 8) dsa_mqa_16x256_wmma_k(
     }
     const int * sel_row = use_sparse ? (topk_ids + size_t(t) * size_t(top_k)) : nullptr;
 
-    alignas(16) __shared__ union {
-        uint16_t kv[BN][LDS_D];                    // 16,896 B
-        float part[kMGroups][4][16][PART_LD];      //  8,192 B (kHeads=16) or 16,384 B (kHeads=32)
-    } s_u;
-    alignas(16) __shared__ uint16_t s_p[kHeads][LDS_P];  // 1,280 B (16) or 2,560 B (32)
+    struct SeparateSmem {
+        alignas(16) union {
+            uint16_t kv[BN][LDS_D];
+            float o_merge[4][16][64];
+        };
+        alignas(16) float part[1][4][16][PART_LD];
+    };
+    union UnionSmem {
+        alignas(16) uint16_t kv[BN][LDS_D];
+        alignas(16) float part[kMGroups][4][16][PART_LD];
+    };
+    using MainSmem = typename std::conditional<(kHeads == 16), SeparateSmem, UnionSmem>::type;
+    alignas(16) __shared__ MainSmem s_u;
+    alignas(16) __shared__ uint16_t s_p[kHeads][LDS_P];
     __shared__ float s_m[kHeads];
     __shared__ float s_l[kHeads];
     __shared__ float s_alpha[kHeads];
@@ -91,49 +125,124 @@ __global__ void __launch_bounds__(kHeads * 8) dsa_mqa_16x256_wmma_k(
 #pragma unroll
     for (int nt = 0; nt < 4; ++nt) o_acc[nt] = wmma::zero_f32();
 
-    for (int64_t ti = 0; ti < n_sel; ti += BN) {
-        // 1. Cooperatively stage K[ti..ti+31, 0..255] into s_u.kv and record normalized key indices in s_j.
+    // kHeads=16 coalesced 32-key wave load (zero s_j LDS traffic).
+    auto load_tile_j = [&](int64_t ti_base) -> int {
+        const int64_t idx = ti_base + int64_t(lane);
+        int j = -1;
+        if (idx < n_sel) {
+            const int raw_j = use_sparse ? sel_row[idx] : int(idx);
+            if (raw_j >= 0 && int64_t(raw_j) < valid_len) j = raw_j;
+        }
+        return j;
+    };
+    auto extract_j_rows = [&](int j_lane_in, int (&jr_out)[kLoadIters]) {
+#pragma unroll
+        for (int it = 0; it < kLoadIters; ++it) {
+            jr_out[it] = read_uniform_lane(j_lane_in, int(warp) + it * kWarps);
+        }
+    };
+    // kHeads=32 wave-uniform index load staged into s_j so live VGPRs stay <= 128 on gfx12 (3 CTAs/CU).
+    auto load_j_rows_uniform = [&](int64_t ti_base, int (&jr_out)[kLoadIters]) {
 #pragma unroll
         for (int it = 0; it < kLoadIters; ++it) {
             const int r = int(warp) + it * kWarps;
-            const int64_t idx = ti + r;
+            const int64_t idx = ti_base + r;
             const int raw_j = (idx < n_sel) ? (use_sparse ? sel_row[idx] : int(idx)) : -1;
-            const int j = (raw_j >= 0 && int64_t(raw_j) < valid_len) ? raw_j : -1;
-            if (lane == 0u) s_j[r] = j;
-            *reinterpret_cast<uint4 *>(&s_u.kv[r][lane * 8u]) = (j >= 0)
-                ? reinterpret_cast<const uint4 *>(k_cache + size_t(j) * 256u)[lane]
-                : make_uint4(0u, 0u, 0u, 0u);
+            jr_out[it] = (raw_j >= 0 && int64_t(raw_j) < valid_len) ? raw_j : -1;
         }
-        __syncthreads();
-
-        // 2. Partial Q @ K^T across warp's 64 dims: S_part[wm][wn][16 heads][32 keys].
-        wmma::F32Acc s_acc[2] = {wmma::zero_f32(), wmma::zero_f32()};
+        if (lane == 0u) {
 #pragma unroll
-        for (int ks = 0; ks < 4; ++ks) {
-            const int d0 = d_warp + ks * 16;
-            const wmma::BF16Frag fq = q_frag[ks];
-            const wmma::BF16Frag fk0 = wmma::load_bf16_frag_row(&s_u.kv[r_lane][d0], lane);
-            const wmma::BF16Frag fk1 = wmma::load_bf16_frag_row(&s_u.kv[16 + r_lane][d0], lane);
-            s_acc[0] = wmma::mma_bf16(fq, fk0, s_acc[0]);
-            s_acc[1] = wmma::mma_bf16(fq, fk1, s_acc[1]);
+            for (int it = 0; it < kLoadIters; ++it) s_j[int(warp) + it * kWarps] = jr_out[it];
         }
-        // Wait until all warps finish reading s_u.kv before reusing s_u for s_u.part.
-        __syncthreads();
-
+    };
+    // n_sel > 0 guarantees valid_len >= 1, so row 0 is always in-bounds for branchless masked loads.
+    auto load_kv_regs = [&](const __nv_bfloat16 * cache, const int (&jr_in)[kLoadIters], uint4 (&reg)[kLoadIters]) {
 #pragma unroll
-        for (int i = 0; i < wmma::kAccRegs; ++i) {
-            const int h_loc = wmma::out_a_idx(lane, i);
-            s_u.part[wm][wn][h_loc][r_lane] = s_acc[0][i];
-            s_u.part[wm][wn][h_loc][16 + r_lane] = s_acc[1][i];
+        for (int it = 0; it < kLoadIters; ++it) {
+            const int safe_j = (jr_in[it] >= 0) ? jr_in[it] : 0;
+            reg[it] = load_u4_aligned16(cache + size_t(safe_j) * 256u + size_t(lane) * 8u);
         }
-        __syncthreads();
-
-        // 3. Online softmax: each warp handles 4 heads; all 32 lanes map 1-to-1 to the 32 keys.
-        const bool valid_r = (s_j[lane] >= 0);
+    };
+    auto store_kv_lds = [&](const int (&jr_in)[kLoadIters], const uint4 (&reg)[kLoadIters]) {
 #pragma unroll
-        for (int hi = 0; hi < 4; ++hi) {
-            const int h = int(warp) * 4 + hi;
-            const int hm = h >> 4;
+        for (int it = 0; it < kLoadIters; ++it) {
+            const int r = int(warp) + it * kWarps;
+            store_u4_aligned16(&s_u.kv[r][lane * 8u], (jr_in[it] >= 0) ? reg[it] : make_uint4(0u, 0u, 0u, 0u));
+        }
+    };
+
+    // Prologue: stage K[0..31] for kHeads=16 (pipelined K_next) before entering the tile loop.
+    int j_lane = 0;
+    int jr[kLoadIters];
+    if constexpr (kHeads == 16) {
+        j_lane = load_tile_j(0);
+        extract_j_rows(j_lane, jr);
+        uint4 k0_reg[kLoadIters];
+        load_kv_regs(k_cache, jr, k0_reg);
+        store_kv_lds(jr, k0_reg);
+        __syncthreads();
+    }
+
+    for (int64_t ti = 0; ti < n_sel; ti += BN) {
+        uint4 v_reg[kLoadIters];
+        if constexpr (kHeads == 16) {
+            // kHeads=16 has half the Q@K^T VGPR footprint, so overlap V[ti] loads directly behind Q@K^T.
+            load_kv_regs(v_cache, jr, v_reg);
+        } else {
+            int jr_k[kLoadIters];
+            load_j_rows_uniform(ti, jr_k);
+            uint4 k_reg[kLoadIters];
+            load_kv_regs(k_cache, jr_k, k_reg);
+            store_kv_lds(jr_k, k_reg);
+            __syncthreads();
+        }
+
+        // 1. Partial Q @ K^T across warp's 64 dims -> s_u.part.
+        if constexpr (kKHalves == 2) {
+            wmma::F32Acc s_acc = wmma::zero_f32();
+            const int k_row = wk * 16 + r_lane;
+#pragma unroll
+            for (int ks = 0; ks < 4; ++ks) {
+                const int d0 = d_warp + ks * 16;
+                const wmma::BF16Frag fk = wmma::load_bf16_frag_row(&s_u.kv[k_row][d0], lane);
+                s_acc = wmma::mma_bf16(q_frag[ks], fk, s_acc);
+            }
+#pragma unroll
+            for (int i = 0; i < wmma::kAccRegs; ++i) {
+                s_u.part[0][wn][wmma::out_a_idx(lane, i)][k_row] = s_acc[i];
+            }
+            // Barrier 1: s_u.part ready AND all warps finished reading K from s_u.kv.
+            __syncthreads();
+            // Stage V[ti] into s_u.kv concurrently with softmax (disjoint from s_u.part).
+            store_kv_lds(jr, v_reg);
+        } else {
+            wmma::F32Acc s_acc[2] = {wmma::zero_f32(), wmma::zero_f32()};
+#pragma unroll
+            for (int ks = 0; ks < 4; ++ks) {
+                const int d0 = d_warp + ks * 16;
+                const wmma::BF16Frag fq = q_frag[ks];
+                const wmma::BF16Frag fk0 = wmma::load_bf16_frag_row(&s_u.kv[r_lane][d0], lane);
+                const wmma::BF16Frag fk1 = wmma::load_bf16_frag_row(&s_u.kv[16 + r_lane][d0], lane);
+                s_acc[0] = wmma::mma_bf16(fq, fk0, s_acc[0]);
+                s_acc[1] = wmma::mma_bf16(fq, fk1, s_acc[1]);
+            }
+            // Wait until all warps finish reading s_u.kv before writing unioned s_u.part.
+            __syncthreads();
+#pragma unroll
+            for (int i = 0; i < wmma::kAccRegs; ++i) {
+                const int h_loc = wmma::out_a_idx(lane, i);
+                s_u.part[wm][wn][h_loc][r_lane] = s_acc[0][i];
+                s_u.part[wm][wn][h_loc][16 + r_lane] = s_acc[1][i];
+            }
+            __syncthreads();
+        }
+
+        // 2. Online softmax: each warp handles kHeadsPerWarp (2 for kHeads=16, 4 for kHeads=32); 32 lanes = 32 keys.
+        const bool valid_r = ((kHeads == 16) ? j_lane : s_j[lane]) >= 0;
+#pragma unroll
+        for (int hi = 0; hi < kHeadsPerWarp; ++hi) {
+            const int h = int(warp) * kHeadsPerWarp + hi;
+            const int hm = (kMGroups == 2) ? (h >> 4) : 0;
             const int hl = h & 15;
             const float dot = (s_u.part[hm][0][hl][lane] + s_u.part[hm][1][hl][lane]) +
                               (s_u.part[hm][2][hl][lane] + s_u.part[hm][3][hl][lane]);
@@ -160,17 +269,14 @@ __global__ void __launch_bounds__(kHeads * 8) dsa_mqa_16x256_wmma_k(
                 s_alpha[h] = alpha;
             }
         }
-        // Wait until all warps finish reading s_u.part and writing s_p/s_alpha before staging V into s_u.kv.
+        // Barrier: for kHeads=16, s_u.kv (V) and s_p/s_alpha are ready; for kHeads=32, s_u.part is dead & s_p/s_alpha ready.
         __syncthreads();
 
-        // 4. Stage V[ti..ti+31, 0..255] into s_u.kv while rescaling o_acc with s_alpha.
+        int jr_v[kLoadIters];
+        if constexpr (kHeads == 32) {
 #pragma unroll
-        for (int it = 0; it < kLoadIters; ++it) {
-            const int r = int(warp) + it * kWarps;
-            const int j = s_j[r];
-            *reinterpret_cast<uint4 *>(&s_u.kv[r][lane * 8u]) = (j >= 0)
-                ? reinterpret_cast<const uint4 *>(v_cache + size_t(j) * 256u)[lane]
-                : make_uint4(0u, 0u, 0u, 0u);
+            for (int it = 0; it < kLoadIters; ++it) jr_v[it] = s_j[int(warp) + it * kWarps];
+            load_kv_regs(v_cache, jr_v, v_reg);
         }
 #pragma unroll
         for (int i = 0; i < wmma::kAccRegs; ++i) {
@@ -178,12 +284,29 @@ __global__ void __launch_bounds__(kHeads * 8) dsa_mqa_16x256_wmma_k(
 #pragma unroll
             for (int nt = 0; nt < 4; ++nt) o_acc[nt][i] *= a;
         }
-        __syncthreads();
+        if constexpr (kHeads == 32) {
+            store_kv_lds(jr_v, v_reg);
+            __syncthreads();
+        }
 
-        // 5. O[wm*16..+15, d_warp..+63] += P[wm*16..+15, 0..31] @ V[0..31, d_warp..+63].
+        // 3. For kHeads=16, prefetch K[ti+32] right behind P@V; kHeads=32 stages K at top of next tile.
+        const bool has_next = (ti + BN < n_sel);
+        int j_next = -1;
+        int jr_next[kLoadIters];
+        uint4 k_reg[kLoadIters];
+        if constexpr (kHeads == 16) {
+            if (has_next) {
+                j_next = load_tile_j(ti + BN);
+                extract_j_rows(j_next, jr_next);
+                load_kv_regs(k_cache, jr_next, k_reg);
+            }
+        }
+
+        // 4. O[wm*16..+15, d_warp..+63] += P @ V from s_p and s_u.kv.
+        constexpr int kPvSteps = 2 / kKHalves;
 #pragma unroll
-        for (int ks = 0; ks < 2; ++ks) {
-            const int k0 = ks * 16;
+        for (int ks = 0; ks < kPvSteps; ++ks) {
+            const int k0 = (wk + ks) * 16;
             const wmma::BF16Frag fp = wmma::load_bf16_frag_row(&s_p[wm * 16 + r_lane][k0], lane);
 #pragma unroll
             for (int nt = 0; nt < 4; ++nt) {
@@ -191,10 +314,34 @@ __global__ void __launch_bounds__(kHeads * 8) dsa_mqa_16x256_wmma_k(
                 o_acc[nt] = wmma::mma_bf16(fp, fv, o_acc[nt]);
             }
         }
-        if (ti + BN < n_sel) __syncthreads();
+
+        if (has_next) {
+            if constexpr (kHeads == 16) {
+                // Wait until all warps finish reading V from s_u.kv before staging K[ti+32].
+                __syncthreads();
+                store_kv_lds(jr_next, k_reg);
+                j_lane = j_next;
+#pragma unroll
+                for (int it = 0; it < kLoadIters; ++it) jr[it] = jr_next[it];
+            }
+            __syncthreads();
+        }
     }
 
-    // 6. Final normalization and coalesced 64B stores.
+    // 5. Final normalization (merging the 2 K-halves once for kHeads=16) and coalesced 64B stores.
+    if constexpr (kKHalves == 2) {
+        __syncthreads();
+        if (wk == 1) {
+#pragma unroll
+            for (int i = 0; i < wmma::kAccRegs; ++i) {
+                const int h_loc = wmma::out_a_idx(lane, i);
+#pragma unroll
+                for (int nt = 0; nt < 4; ++nt) s_u.o_merge[wn][h_loc][nt * 16 + r_lane] = o_acc[nt][i];
+            }
+        }
+        __syncthreads();
+        if (wk != 0) return;
+    }
 #pragma unroll
     for (int i = 0; i < wmma::kAccRegs; ++i) {
         const int h_loc = wm * 16 + wmma::out_a_idx(lane, i);
@@ -203,14 +350,19 @@ __global__ void __launch_bounds__(kHeads * 8) dsa_mqa_16x256_wmma_k(
         const float inv = (isnan(mh) || isnan(lh)) ? NAN : ((lh > 0.0f) ? (1.0f / lh) : 0.0f);
         float * oh = out + (size_t(t) * size_t(n_head) + size_t(hg * kHeads + h_loc)) * 256u + size_t(d_warp);
 #pragma unroll
-        for (int nt = 0; nt < 4; ++nt) oh[nt * 16 + r_lane] = o_acc[nt][i] * inv;
+        for (int nt = 0; nt < 4; ++nt) {
+            const int col = nt * 16 + r_lane;
+            float acc = o_acc[nt][i];
+            if constexpr (kKHalves == 2) acc += s_u.o_merge[wn][h_loc][col];
+            oh[col] = acc * inv;
+        }
     }
 }
 
 // Persistent wave32 BF16 WMMA Lightning Indexer scoring for idx_dim == 128, idx_n_head in {4, 8}.
 // Keeps 128 flattened (token, head) query rows in registers (8 BF16Frags/warp) across strided 64-key
-// LDS tiles (17 KiB LDS, 0% bank conflicts), reducing weighted ReLU heads in registers (gfx12) or
-// one half-wave shuffle (gfx11) and emitting coalesced 64B score stores.
+// LDS tiles (17 KiB LDS, 0% bank conflicts), software-pipelining the next tile's 4 branchless
+// global_load_b128s behind the current tile's 32 WMMAs (16 per pass) and emitting coalesced 64B score stores.
 template <int kIdxH>
 __global__ void __launch_bounds__(256) dsa_indexer_scores_wmma128_k(
         const float * __restrict__ iq, const float * __restrict__ iw,
@@ -220,9 +372,9 @@ __global__ void __launch_bounds__(256) dsa_indexer_scores_wmma128_k(
     namespace wmma = tqllm_hip::wmma;
     constexpr int kWarps = 8;
     constexpr int BM = kWarps * 16;                // 128 flattened (token, head) rows per CTA
-    constexpr int kPassT = BM / kIdxH;             // 32 tokens (Nano) or 16 tokens (Flash)
-    constexpr int kToksPerWarp = 16 / kIdxH;       // 4 tokens/warp (Nano) or 2 tokens/warp (Flash)
-    constexpr int BN = 64;                         // 64 keys per tile (4 x 16-key WMMA tiles)
+    constexpr int kPassT = BM / kIdxH;             // 32 tokens (idx_h=4) or 16 tokens (idx_h=8)
+    constexpr int kToksPerWarp = 16 / kIdxH;       // 4 tokens/warp (idx_h=4) or 2 tokens/warp (idx_h=8)
+    constexpr uint32_t BN = 64u;                   // 64 keys per tile (4 x 16-key WMMA tiles)
     constexpr int LDS_K = 128 + 8;                 // 136 bf16 (272 B: 16B aligned, 0% bank conflicts)
 
     const int pt0 = int(blockIdx.y) * kPassT;
@@ -237,14 +389,15 @@ __global__ void __launch_bounds__(256) dsa_indexer_scores_wmma128_k(
     const int p_q_rows = pnt * kIdxH;
     const float w_scale = rsqrtf(float(kIdxH * 128));
 
-    // Preload per-register scaled head weights once.
+    // Preload per-register scaled head weights without per-element branching stalls.
     float w_reg[wmma::kAccRegs];
+    const float * iw_base = iw + size_t(pt0) * size_t(kIdxH);
 #pragma unroll
     for (int i = 0; i < wmma::kAccRegs; ++i) {
         const int r = wm + wmma::out_a_idx(lane, i);
-        const int lt = r / kIdxH;
-        const int h = r % kIdxH;
-        w_reg[i] = (lt < pnt) ? (iw[size_t(pt0 + lt) * size_t(kIdxH) + size_t(h)] * w_scale) : 0.0f;
+        const int safe_r = (r < p_q_rows) ? r : 0;
+        const float wv = iw_base[safe_r];
+        w_reg[i] = (r < p_q_rows) ? (wv * w_scale) : 0.0f;
     }
 
     // Load flattened query rows [wm..wm+15, 0..127] into 8 BF16 WMMA fragments (persists across all key tiles).
@@ -260,30 +413,65 @@ __global__ void __launch_bounds__(256) dsa_indexer_scores_wmma128_k(
 
     alignas(16) __shared__ uint16_t s_k[BN][LDS_K];  // 17,408 B (17 KiB)
 
-    const int key_tiles = 1 + (seq_len - 1) / BN;
+    const uint32_t key_tiles = 1u + uint32_t(seq_len - 1) / BN;
     const int64_t max_j = int64_t(pos) + int64_t(pt0) + int64_t(pnt) - 1;
-    const int active_tiles = (max_j < 0) ? 0 : int(min<int64_t>(key_tiles, max_j / BN + 1));
+    const uint32_t active_keys = (max_j < 0) ? 0u : uint32_t(min<int64_t>(seq_len, max_j + 1));
+    const uint32_t active_tiles = (active_keys == 0u) ? 0u : (1u + (active_keys - 1u) / BN);
 
     const int half = int(lane >> 4);
     const int tw_lo = half * (kToksPerWarp / 2);
+    const uint32_t stride_tiles = uint32_t(gridDim.x);
 
-    int kt = int(blockIdx.x);
-    for (; kt < active_tiles; kt += int(gridDim.x)) {
-        const int64_t j0 = int64_t(kt) * BN;
-        // Bound ik_cache loads by both seq_len and causal max_j so padded score strides never read past history.
-        const int jn = int(min<int64_t>(min<int64_t>(BN, int64_t(seq_len) - j0), max_j - j0 + 1));
-        // Cooperatively stage up to 64 keys x 128 bf16 (1024 uint4s across 256 threads = 4 uint4s/thread).
+    // Precompute per-thread (lj, c8) coordinates for the 4 uint4 loads covering 64 keys x 128 bf16.
+    const uint32_t lj0 = uint32_t(tid) >> 4;
+    const uint32_t c8 = (uint32_t(tid) & 15u) << 3;
+
+    // active_keys > 0 whenever kt < active_tiles, so row 0 is always in-bounds for branchless masked loads.
+    auto load_k_regs = [&](uint32_t tile, uint4 (&buf)[4]) {
+        const uint32_t j0 = tile * BN;
+        const uint32_t jn = min(BN, active_keys - j0);
+        if (jn == BN) {
 #pragma unroll
-        for (int it = 0; it < 4; ++it) {
-            const int idx = tid + it * 256;
-            const int lj = idx >> 4;
-            const int c8 = (idx & 15) << 3;
-            *reinterpret_cast<uint4 *>(&s_k[lj][c8]) = (lj < jn)
-                ? *reinterpret_cast<const uint4 *>(ik_cache + size_t(j0 + lj) * 128u + size_t(c8))
-                : make_uint4(0u, 0u, 0u, 0u);
+            for (uint32_t it = 0; it < 4u; ++it) {
+                const uint32_t lj = lj0 + it * 16u;
+                buf[it] = load_u4_aligned16(ik_cache + size_t(j0 + lj) * 128u + size_t(c8));
+            }
+        } else {
+#pragma unroll
+            for (uint32_t it = 0; it < 4u; ++it) {
+                const uint32_t lj = lj0 + it * 16u;
+                const uint32_t row = (lj < jn) ? (j0 + lj) : 0u;
+                buf[it] = load_u4_aligned16(ik_cache + size_t(row) * 128u + size_t(c8));
+            }
         }
-        __syncthreads();
+    };
+    auto store_k_lds = [&](uint32_t tile, const uint4 (&buf)[4]) {
+        const uint32_t j0 = tile * BN;
+        const uint32_t jn = min(BN, active_keys - j0);
+#pragma unroll
+        for (uint32_t it = 0; it < 4u; ++it) {
+            const uint32_t lj = lj0 + it * 16u;
+            store_u4_aligned16(&s_k[lj][c8], (lj < jn) ? buf[it] : make_uint4(0u, 0u, 0u, 0u));
+        }
+    };
 
+    uint32_t kt = uint32_t(blockIdx.x);
+    if (kt < active_tiles) {
+        uint4 k0_buf[4];
+        load_k_regs(kt, k0_buf);
+        store_k_lds(kt, k0_buf);
+        __syncthreads();
+    }
+
+    for (; kt < active_tiles; kt += stride_tiles) {
+        const uint32_t kt_next = kt + stride_tiles;
+        const bool has_next = (kt_next < active_tiles);
+        uint4 k_next[4];
+        if (has_next) {
+            load_k_regs(kt_next, k_next);
+        }
+
+        const int64_t j0 = int64_t(kt) * int64_t(BN);
         // Process 64 keys as two 32-key WMMA passes (acc[2]) to keep VGPRs well below 256 with 0 spills on gfx11/gfx12.
 #pragma unroll 1
         for (int nb2 = 0; nb2 < 2; ++nb2) {
@@ -345,31 +533,22 @@ __global__ void __launch_bounds__(256) dsa_indexer_scores_wmma128_k(
                 }
             }
         }
-        if (kt + int(gridDim.x) < active_tiles) __syncthreads();
+        if (has_next) {
+            __syncthreads();
+            store_k_lds(kt_next, k_next);
+            __syncthreads();
+        }
     }
 
-    for (; kt < key_tiles; kt += int(gridDim.x)) {
-        const int64_t j0 = int64_t(kt) * BN;
-        const int jn = int(min<int64_t>(BN, int64_t(seq_len) - j0));
+    for (int64_t kt_tail = int64_t(kt); kt_tail < int64_t(key_tiles); kt_tail += int64_t(stride_tiles)) {
+        const int64_t j0 = kt_tail * int64_t(BN);
+        const int jn = int(min<int64_t>(int64_t(BN), int64_t(seq_len) - j0));
         const int total_out = pnt * jn;
         for (int idx = tid; idx < total_out; idx += 256) {
             const int lt = idx / jn;
             const int lj = idx % jn;
             scores_buf[size_t(pt0 + lt) * size_t(seq_len) + size_t(j0 + lj)] = kNegInf;
         }
-    }
-}
-
-template <bool kSparse>
-void launch_dsa_mqa_wmma(const float * q, const __nv_bfloat16 * k_cache, const __nv_bfloat16 * v_cache,
-                         const int * topk_ids, float * out, int n_head, int pos, int n, int top_k, float scale,
-                         cudaStream_t s, const int * d_pos) {
-    if ((n_head % 32) == 0) {
-        dsa_mqa_16x256_wmma_k<kSparse, 32><<<dim3(unsigned(n_head / 32), unsigned(n)), 256, 0, s>>>(
-            q, k_cache, v_cache, topk_ids, out, n_head, pos, top_k, scale, d_pos);
-    } else {
-        dsa_mqa_16x256_wmma_k<kSparse, 16><<<dim3(unsigned(n_head / 16), unsigned(n)), 128, 0, s>>>(
-            q, k_cache, v_cache, topk_ids, out, n_head, pos, top_k, scale, d_pos);
     }
 }
 
@@ -391,10 +570,25 @@ void dsa_mqa_16x256_tc(bool sparse, const float * q, const __nv_bfloat16 * k_cac
     }
     if (n > 65535)
         throw std::invalid_argument("dsa_mqa_16x256_tc: token count exceeds grid.y limit");
-    if (uint64_t(n_head) * 8u > uint64_t(std::numeric_limits<uint32_t>::max()))
+    // For small token counts (n <= 2*sm_count), prefer kHeads=16 to double grid CTAs and use pipelined K/V
+    // with 2 K-halves; for larger batches, kHeads=32 halves KV cache bandwidth by sharing K/V across 32 Q heads.
+    const int sm_count = tqllm::device_caps().sm_count;
+    const bool use_32 = ((n_head % 32) == 0) && (sm_count <= 0 || n > 2 * sm_count);
+    const uint64_t gx = uint64_t(use_32 ? (n_head / 32) : (n_head / 16));
+    if (gx * 256u > uint64_t(std::numeric_limits<uint32_t>::max()))
         throw std::invalid_argument("dsa_mqa_16x256_tc: launch grid overflows uint32");
-    if (sparse) launch_dsa_mqa_wmma<true>(q, k_cache, v_cache, topk_ids, out, n_head, pos, n, top_k, scale, s, d_pos);
-    else launch_dsa_mqa_wmma<false>(q, k_cache, v_cache, topk_ids, out, n_head, pos, n, top_k, scale, s, d_pos);
+    const dim3 grid{unsigned(gx), unsigned(n)};
+    auto launch = [&]<bool kSparse, int kHeads>() {
+        dsa_mqa_16x256_wmma_k<kSparse, kHeads><<<grid, 256, 0, s>>>(
+            q, k_cache, v_cache, topk_ids, out, n_head, pos, top_k, scale, d_pos);
+    };
+    if (sparse) {
+        if (use_32) launch.template operator()<true, 32>();
+        else launch.template operator()<true, 16>();
+    } else {
+        if (use_32) launch.template operator()<false, 32>();
+        else launch.template operator()<false, 16>();
+    }
     tqllm_hip::check_launch("dsa_mqa_16x256_tc");
 }
 
@@ -410,10 +604,14 @@ void dsa_indexer_scores_tc128(const float * iq, const float * iw, const __nv_bfl
     const int64_t gy = (int64_t(n) + pass_t - 1) / pass_t;
     if (gy > 65535)
         throw std::invalid_argument("dsa_indexer_scores_tc128: token count exceeds grid.y limit");
-    const int key_tiles = int((int64_t(seq_len) + 63) / 64);
+    const int key_tiles = 1 + (seq_len - 1) / 64;
     const int sm_count = tqllm::device_caps().sm_count;
-    const int persistent = (sm_count > 0) ? 4 * sm_count : key_tiles;
-    const int grid_x = (key_tiles < persistent) ? key_tiles : persistent;
+    // Scale grid_x with gy so total CTAs stay near 8*sm_count instead of multiplying redundant iq/iw loads by gy.
+    int grid_x = key_tiles;
+    if (sm_count > 0) {
+        const int64_t persistent_x = (int64_t(8) * sm_count + gy - 1) / gy;
+        grid_x = int(std::min<int64_t>(key_tiles, persistent_x));
+    }
     if (grid_x <= 0 || uint64_t(grid_x) * 256u > uint64_t(std::numeric_limits<uint32_t>::max()))
         throw std::invalid_argument("dsa_indexer_scores_tc128: launch grid overflows uint32");
     const dim3 grid{unsigned(grid_x), unsigned(gy)};
