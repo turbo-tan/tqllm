@@ -727,7 +727,19 @@ void run_mode_suite(const std::string & manifest, bool exact_mode) {
     check(stream_healthy(), tag + "CUDA device healthy");
 }
 
-void run_mtp_suite(const std::string & manifest_mtp, const std::string & manifest_mtp_c64, bool exact_mode) {
+std::vector<uint32_t> run_decode_prefix(
+    FlashNextEngine & eng, const std::vector<uint32_t> & prompt, uint32_t count,
+    uint32_t stop_after, int drafts, float temp = 0.0f, uint64_t seed = 1u, uint64_t * stats_out = nullptr) {
+    eng.select_slot(0);
+    eng.set_sampling(temp, temp > 0.0f ? 0.95f : 1.0f, temp > 0.0f ? 40 : 0, seed);
+    eng.spec_begin(prompt, count, drafts);
+    while (eng.spec_tokens(0).size() < stop_after && eng.spec_advance()) {}
+    eng.spec_stop();
+    return eng.spec_finish(stats_out);
+}
+
+void run_mtp_suite(const std::string & manifest_mtp, const std::string & manifest_mtp_c64,
+                   const std::string & manifest_mtp_c256, bool exact_mode) {
     const std::string tag = exact_mode ? "[mtp exact=on] " : "[mtp exact=off] ";
     constexpr uint32_t kCtx = 2048u;
     FnConfig opts;
@@ -894,7 +906,179 @@ void run_mtp_suite(const std::string & manifest_mtp, const std::string & manifes
         }
     }
 
-    // 7. Multi-slot (nslots == 2) must fail closed on MHSP requests (native_mtp()==false, offered==0).
+    // 6b. Multi-chunk layer-major inline suffix (chunk=256, T=320 > chunk -> host_res && kv_inline, no res_host):
+    //     exercises per-chunk mtp_kv_prefill + final mtp_batch({out_[0]}, last_res) across both gpu_embd and
+    //     host prompt_emb (indexed relative to P0, including P0=512 > T=320).
+    {
+        const auto page_p128 = make_verified_mhsp(kCtx, 128u, 620u, "fn-mtp-c256-p128", 1u);
+        const auto page_p512 = make_verified_mhsp(kCtx, 512u, 625u, "fn-mtp-c256-p512", 1u);
+        FnConfig opts_c256 = opts;
+        opts_c256.tune.chunk = 256;
+        opts_c256.tune.chunk_set = true;
+        FlashNextEngine eng_c256(manifest_mtp_c256, kCtx, 1, opts_c256);
+        auto * mk256 = eng_c256.mongrel_kv_injector();
+        check(mk256 != nullptr, tag + "chunk=256 engine must expose MongrelKvInjector");
+        if (mk256) {
+            for (const auto & pg : {page_p128, page_p512}) {
+                const std::string ptag = tag + "chunk=256 P0=" + std::to_string(pg.n_tokens) + " ";
+                uint64_t st_p[5] = {}, st_m[5] = {};
+                check(mk256->inject_mongrel_kv(0, pg).empty(), ptag + "plain MHSP inject failed");
+                const auto out_p = run_decode(eng_c256, suffix_t320, 8u, 0, 0.0f, 1u, st_p);
+                mk256->clear_mongrel_kv(0);
+
+                check(mk256->inject_mongrel_kv(0, pg).empty(), ptag + "MTP MHSP inject failed");
+                const auto out_m = run_decode(eng_c256, suffix_t320, 8u, 3, 0.0f, 1u, st_m);
+                const auto diag_m = eng_c256.last_plan_diag();
+                mk256->clear_mongrel_kv(0);
+                check(diag_m.planned && diag_m.chunk == 256 && st_p[1] == 0u && st_m[1] > 0u,
+                      ptag + "host_res && kv_inline MHSP MTP must run planned chunk=256 and draft");
+                check(out_m == out_p, ptag + "host_res && kv_inline MHSP MTP must match plain bit-for-bit");
+            }
+
+            // Release GPU token_embd on an empty GPU cache so keep_embeddings == true exercises relative prompt_emb
+            // across 2 chunks (P0=512 > T=320: [512, 768) and [768, 832) plus boundary token 768).
+            mk256->set_mongrel_kv_gpu_cache_limits({0u, 0u, 0u});
+            eng_c256.make_prefill_room(1u);
+            uint64_t st_p_he[5] = {}, st_m_he[5] = {};
+            check(mk256->inject_mongrel_kv(0, page_p512).empty(), tag + "chunk=256 host-emb plain inject failed");
+            const auto out_p_he = run_decode(eng_c256, suffix_t320, 8u, 0, 0.0f, 1u, st_p_he);
+            mk256->clear_mongrel_kv(0);
+
+            check(mk256->inject_mongrel_kv(0, page_p512).empty(), tag + "chunk=256 host-emb MTP inject failed");
+            const auto out_m_he = run_decode(eng_c256, suffix_t320, 8u, 3, 0.0f, 1u, st_m_he);
+            const auto diag_he = eng_c256.last_plan_diag();
+            mk256->clear_mongrel_kv(0);
+            check(diag_he.planned && diag_he.chunk == 256 && st_m_he[1] > 0u,
+                  tag + "chunk=256 host-emb MHSP MTP must draft");
+            check(diag_he.prompt_emb_floats == suffix_t320.size() * size_t(kH),
+                  tag + "chunk=256 prompt_emb must size to T*hidden (" +
+                      std::to_string(suffix_t320.size() * size_t(kH)) + "), got " +
+                      std::to_string(diag_he.prompt_emb_floats));
+            check(out_m_he == out_p_he,
+                  tag + "chunk=256 host-emb relative prompt_emb MHSP MTP must match plain bit-for-bit");
+        }
+    }
+
+    // 7. Long-prefix / short-suffix bounded MTP capacity, QSA indexer cap, planner ctx_b, O(T*hidden)
+    //    prompt_emb, grow_kept preservation, and MHSP <-> non-MHSP CUDA graph epoch transitions.
+    {
+        constexpr uint32_t kLongCtx = 16384u;
+        constexpr uint32_t kLongPos = 8192u;
+        const auto page_long = make_verified_mhsp(kLongCtx, kLongPos, 730u, "fn-mtp-long", 1u);
+        FlashNextEngine eng_long(manifest_mtp, kLongCtx, 1, opts);
+        auto * mkl = eng_long.mongrel_kv_injector();
+        check(mkl != nullptr, tag + "long-prefix engine must expose MongrelKvInjector");
+        if (mkl) {
+            // 7a. Plain vs MTP on long prefix (n_pos=8192 -> trunk_kv_cap=13312) + short suffix (T=320, count=12):
+            //     verify bounded mtp_kv_cap, actual KvBuf alloc rows, QsaIndexer max_cells, and planner ctx_b delta.
+            uint64_t st_lp[5] = {}, st_lm[5] = {};
+            check(mkl->inject_mongrel_kv(0, page_long).empty(), tag + "long plain MHSP inject failed");
+            const auto out_lp = run_decode(eng_long, suffix_t320, 12u, 0, 0.0f, 1u, st_lp);
+            const auto diag_lp = eng_long.last_plan_diag();
+            mkl->clear_mongrel_kv(0);
+
+            check(mkl->inject_mongrel_kv(0, page_long).empty(), tag + "long MTP MHSP inject failed");
+            const auto out_lm = run_decode(eng_long, suffix_t320, 12u, 3, 0.0f, 1u, st_lm);
+            const auto diag_lm = eng_long.last_plan_diag();
+            mkl->clear_mongrel_kv(0);
+
+            check(st_lp[1] == 0u && st_lm[1] > 0u, tag + "long-prefix MHSP MTP must draft tokens");
+            check(out_lm == out_lp, tag + "long-prefix MHSP MTP must match plain bit-for-bit");
+            check(diag_lm.trunk_kv_cap >= int(kLongPos) + 4096 && diag_lm.mtp_kv_cap == 1024 &&
+                      diag_lm.mtp_kv_cap * 8 < diag_lm.trunk_kv_cap,
+                  tag + "long-prefix MTP cap must stay bounded to suffix+reply (mtp=" +
+                      std::to_string(diag_lm.mtp_kv_cap) + ", trunk=" + std::to_string(diag_lm.trunk_kv_cap) + ")");
+            check(diag_lm.mtp_kv_alloc_rows == diag_lm.mtp_kv_cap && diag_lm.mtp_qsa_cap == diag_lm.mtp_kv_cap,
+                  tag + "allocated MTP KvBuf rows (" + std::to_string(diag_lm.mtp_kv_alloc_rows) +
+                      ") and QsaIndexer max_cells (" + std::to_string(diag_lm.mtp_qsa_cap) +
+                      ") must match bounded mtp_kv_cap (" + std::to_string(diag_lm.mtp_kv_cap) + ")");
+
+            const size_t bf16_row = size_t(2) * size_t(kAKVH) * size_t(kAD) * sizeof(uint16_t);
+            const size_t bounded_mtp_ctx = tqllm::prefill_context_bytes(
+                diag_lm.mtp_kv_cap, diag_lm.block, 1, kAKVH, kAD, kID, 4, 2048, bf16_row, false, 0);
+            const size_t full_mtp_ctx = tqllm::prefill_context_bytes(
+                diag_lm.trunk_kv_cap, diag_lm.block, 1, kAKVH, kAD, kID, 4, 2048, bf16_row, false, 0);
+            const size_t delta_ctx = diag_lm.sized_context_bytes > diag_lp.sized_context_bytes
+                ? diag_lm.sized_context_bytes - diag_lp.sized_context_bytes : 0u;
+            check(diag_lp.planned && diag_lm.planned && delta_ctx > 0u &&
+                      delta_ctx <= bounded_mtp_ctx && delta_ctx * 4u < full_mtp_ctx,
+                  tag + "planner sized_context_bytes delta (" + std::to_string(delta_ctx) +
+                      ") must reflect bounded MTP (" + std::to_string(bounded_mtp_ctx) +
+                      ") rather than full-context MTP (" + std::to_string(full_mtp_ctx) + ")");
+
+            // 7b. MHSP (mtp_cap=1024) -> non-MHSP (mtp_cap=trunk_kv_cap) -> MHSP (mtp_cap=2048) -> MHSP (mtp_cap=1024):
+            //     verifies MTP CUDA graph epoch separation across changing MTP capacities and transitions.
+            uint64_t st_np[5] = {}, st_nm[5] = {};
+            const auto out_np = run_decode(eng_long, suffix_t320, 12u, 0, 0.0f, 1u, st_np);
+            const auto out_nm = run_decode(eng_long, suffix_t320, 12u, 3, 0.0f, 1u, st_nm);
+            const auto diag_nm = eng_long.last_plan_diag();
+            check(st_nm[1] > 0u && out_nm == out_np,
+                  tag + "MHSP -> non-MHSP transition must draft and match non-MHSP plain bit-for-bit");
+            check(diag_nm.mtp_kv_cap == diag_nm.trunk_kv_cap && diag_nm.mtp_qsa_cap == diag_nm.trunk_kv_cap,
+                  tag + "non-MHSP request after MHSP must restore full trunk_kv_cap for MTP");
+
+            uint64_t st_b2[5] = {};
+            check(mkl->inject_mongrel_kv(0, page_long).empty(), tag + "MHSP mtp_cap=2048 inject failed");
+            const auto out_b2 = run_decode_prefix(eng_long, suffix_t320, 1200u, 12u, 3, 0.0f, 1u, st_b2);
+            const auto diag_b2 = eng_long.last_plan_diag();
+            mkl->clear_mongrel_kv(0);
+            check(st_b2[1] > 0u && diag_b2.mtp_kv_cap == 2048 &&
+                      diag_b2.mtp_kv_alloc_rows == 2048 && diag_b2.mtp_qsa_cap == 2048 &&
+                      out_b2.size() >= out_lp.size() && std::equal(out_lp.begin(), out_lp.end(), out_b2.begin()),
+                  tag + "non-MHSP -> MHSP (mtp_cap=2048) transition must preserve bound and exact tokens");
+
+            uint64_t st_back[5] = {};
+            check(mkl->inject_mongrel_kv(0, page_long).empty(), tag + "MHSP return mtp_cap=1024 inject failed");
+            const auto out_back = run_decode(eng_long, suffix_t320, 12u, 3, 0.0f, 1u, st_back);
+            const auto diag_back = eng_long.last_plan_diag();
+            mkl->clear_mongrel_kv(0);
+            check(st_back[1] > 0u && diag_back.mtp_kv_cap == 1024 && out_back == out_lp,
+                  tag + "MHSP (2048) -> MHSP (1024) return transition must match baseline bit-for-bit");
+
+            // 7c. grow_kept under MHSP: count=5000 exceeds initial trunk_kv_cap=13312 under default
+            //     reserve (grows trunk to 16384 while bounding MTP to 6144); under TQFN_KV_GROW_REPLY=1
+            //     reply_reserve caps at 2048 so trunk stays 13312 and MTP stays bounded to 3072.
+            uint64_t st_gp[5] = {}, st_gm[5] = {};
+            check(mkl->inject_mongrel_kv(0, page_long).empty(), tag + "grow_kept plain MHSP inject failed");
+            const auto out_gp = run_decode_prefix(eng_long, suffix_t320, 5000u, 10u, 0, 0.0f, 1u, st_gp);
+            mkl->clear_mongrel_kv(0);
+
+            check(mkl->inject_mongrel_kv(0, page_long).empty(), tag + "grow_kept MTP MHSP inject failed");
+            const auto out_gm = run_decode_prefix(eng_long, suffix_t320, 5000u, 10u, 3, 0.0f, 1u, st_gm);
+            const auto diag_gm = eng_long.last_plan_diag();
+            mkl->clear_mongrel_kv(0);
+            const size_t grow_res = tqllm::flashnext::reply_reserve_rows(5000u, tqllm::flashnext::kv_grow_reply_on());
+            const int exp_trunk = tqllm::flashnext::kv_grow_reply_on() ? diag_lm.trunk_kv_cap : int(kLongCtx);
+            const int exp_mtp = tqllm::mhsp_mtp_capacity_rows(true, suffix_t320.size(), grow_res, 3, exp_trunk);
+            check(st_gm[1] > 0u && diag_gm.trunk_kv_cap == exp_trunk &&
+                      diag_gm.mtp_kv_cap == exp_mtp && diag_gm.mtp_kv_alloc_rows == exp_mtp &&
+                      diag_gm.mtp_qsa_cap == exp_mtp && diag_gm.mtp_kv_cap < diag_gm.trunk_kv_cap,
+                  tag + "grow_kept under MHSP must set trunk=" + std::to_string(exp_trunk) +
+                      " and bound MTP=" + std::to_string(exp_mtp) + " (got trunk=" +
+                      std::to_string(diag_gm.trunk_kv_cap) + ", mtp=" + std::to_string(diag_gm.mtp_kv_cap) + ")");
+            const size_t cmp_n = std::min(out_gp.size(), out_gm.size());
+            check(cmp_n >= 1u && cmp_n >= std::min<size_t>(10u, out_gp.size()) &&
+                      std::equal(out_gp.begin(), out_gp.begin() + long(cmp_n), out_gm.begin()),
+                  tag + "grow_kept under MHSP MTP must match plain bit-for-bit");
+
+            // 7d. O(T * hidden) prompt_emb allocation on long prefix (P0=8192, T=320) when gpu_embd() == nullptr.
+            mkl->set_mongrel_kv_gpu_cache_limits({0u, 0u, 0u});
+            eng_long.make_prefill_room(1u);
+            uint64_t st_lhe[5] = {};
+            check(mkl->inject_mongrel_kv(0, page_long).empty(), tag + "long host-emb MHSP inject failed");
+            const auto out_lhe = run_decode(eng_long, suffix_t320, 12u, 3, 0.0f, 1u, st_lhe);
+            const auto diag_lhe = eng_long.last_plan_diag();
+            mkl->clear_mongrel_kv(0);
+            check(st_lhe[1] > 0u && out_lhe == out_lp,
+                  tag + "long-prefix host-emb relative prompt_emb must match plain bit-for-bit");
+            check(diag_lhe.prompt_emb_floats == suffix_t320.size() * size_t(kH),
+                  tag + "long-prefix prompt_emb must allocate T*hidden (" +
+                      std::to_string(suffix_t320.size() * size_t(kH)) + "), NOT (P0+T)*hidden, got " +
+                      std::to_string(diag_lhe.prompt_emb_floats));
+        }
+    }
+
+    // 8. Multi-slot (nslots == 2) must fail closed on MHSP requests (native_mtp()==false, offered==0).
     if (!exact_mode) {
         FnConfig opts_np2 = opts;
         opts_np2.parallel = true;
@@ -956,11 +1140,13 @@ int main() {
         write_manifest(manifest_mtp_path, gguf_path, pack_path, /*drafts=*/3, /*chunk=*/16384);
         const std::string manifest_mtp_c64_path = (tmp / "tiny_qwen4_mk_mtp_c64.tqfn").string();
         write_manifest(manifest_mtp_c64_path, gguf_path, pack_path, /*drafts=*/3, /*chunk=*/64);
+        const std::string manifest_mtp_c256_path = (tmp / "tiny_qwen4_mk_mtp_c256.tqfn").string();
+        write_manifest(manifest_mtp_c256_path, gguf_path, pack_path, /*drafts=*/3, /*chunk=*/256);
 
         run_mode_suite(manifest_path, /*exact_mode=*/false);
         run_mode_suite(manifest_path, /*exact_mode=*/true);
-        run_mtp_suite(manifest_mtp_path, manifest_mtp_c64_path, /*exact_mode=*/false);
-        run_mtp_suite(manifest_mtp_path, manifest_mtp_c64_path, /*exact_mode=*/true);
+        run_mtp_suite(manifest_mtp_path, manifest_mtp_c64_path, manifest_mtp_c256_path, /*exact_mode=*/false);
+        run_mtp_suite(manifest_mtp_path, manifest_mtp_c64_path, manifest_mtp_c256_path, /*exact_mode=*/true);
     } catch (const std::exception & e) {
         std::fprintf(stderr, "  FAIL: exception: %s\n", e.what());
         ++g_failures;

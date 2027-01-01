@@ -152,26 +152,32 @@ void FlashNextEngine::take_snapshot(SlotState & s) {
     for (size_t l = 0; l < L; ++l) { copy(s.snap_state_[l], m.rec[l].state); copy(s.snap_conv_[l], m.rec[l].history); copy(s.snap_ple_[l], m.ple_past[l]); }
 }
 
-bool FlashNextEngine::grow_kept(DecodeModel & m, size_t rows, bool lend) {
-    const int cap = int((rows + 1023) / 1024 * 1024), old = m.kv_capacity;
-    if (cap <= old) return true;
+bool FlashNextEngine::grow_kept(DecodeModel & m, size_t rows, bool lend, size_t mtp_rows) {
+    const int old = m.kv_capacity, cap = std::max(old, int((rows + 1023) / 1024 * 1024)), mtp_old = kv_cap(m.mtp_att, old);
+    const bool mtp_alloc = bool(m.mtp_att.k) || bool(m.mtp_att.v) || bool(m.mtp_att.qsa);
+    const int mtp_req = mtp_rows > 0 ? std::min(cap, int((mtp_rows + 1023) / 1024 * 1024)) : cap;
+    const int mtp_cap = mtp_alloc ? std::max(mtp_old, mtp_req) : mtp_req;
+    const bool grow_trunk = cap > old, grow_mtp = mtp_cap > mtp_old;
+    if (!grow_trunk && !grow_mtp) { if (!mtp_alloc) m.mtp_att.cap = mtp_cap; return true; }
     auto & cp = *f_.cp; const auto & c = cp.config;
     using clk = std::chrono::steady_clock; const auto t0 = clk::now();
     const auto & kvf = kv_fmt(&cp);
-    const size_t k_row = kvf.key_bytes(1, cp.attention_kvheads, cp.attention_dim);
-    const size_t v_row = kvf.value_bytes(1, cp.attention_kvheads, cp.attention_dim);
-    bool vmm = false; for (const auto & a : m.att) vmm = vmm || (a.k && a.k->vmm);
+    const size_t k_row = kvf.key_bytes(1, cp.attention_kvheads, cp.attention_dim), v_row = kvf.value_bytes(1, cp.attention_kvheads, cp.attention_dim);
+    bool vmm = !grow_trunk && m.mtp_att.k && m.mtp_att.k->vmm;
+    if (grow_trunk) for (const auto & a : m.att) vmm = vmm || (a.k && a.k->vmm);
     // the BF16 copy of the first rows grows with a buffer that was shorter than it needs (grow_dense_kv)
     const int dense_from = std::max(2048, cp.run.qsa_from);  // as in attention_core
     const size_t dense_row = size_t(cp.attention_kvheads) * size_t(cp.attention_dim);
     size_t dense = 0;
-    for (const auto & a : m.att) if (a.dense_k) dense += size_t(std::max(0, tqllm::flashnext::dense_kv_caps(cap, dense_from).alloc_rows - a.dense_alloc_cap)) * dense_row * 2 * sizeof(__nv_bfloat16);
+    if (grow_trunk) for (const auto & a : m.att) if (a.dense_k) dense += size_t(std::max(0, tqllm::flashnext::dense_kv_caps(cap, dense_from).alloc_rows - a.dense_alloc_cap)) * dense_row * 2 * sizeof(__nv_bfloat16);
     // room: the larger state, plus one layer's new buffers while its old ones still live (a plain K/V buffer is copied);
     // what is short comes from the banks, as for a new sequence beside running ones (never below the verify floor)
     {
         auto one = f_.mem_shape; one.attention_layers = 1;
-        const size_t grow = tqllm::flashnext::sequence_kv_bytes(f_.mem_shape, cap) - tqllm::flashnext::sequence_kv_bytes(f_.mem_shape, old);
-        const size_t layer = vmm ? size_t(cap) / 4 * size_t(one.index_dim) * 4 * 2 : tqllm::flashnext::sequence_kv_bytes(one, cap);
+        const size_t grow = grow_trunk ? tqllm::flashnext::sequence_kv_bytes(f_.mem_shape, cap) - tqllm::flashnext::sequence_kv_bytes(f_.mem_shape, old)
+                                       : tqllm::flashnext::sequence_kv_bytes(one, mtp_cap) - tqllm::flashnext::sequence_kv_bytes(one, mtp_old);
+        const int lcap = grow_trunk ? cap : mtp_cap;
+        const size_t layer = vmm ? size_t(lcap) / 4 * size_t(one.index_dim) * 4 * 2 : tqllm::flashnext::sequence_kv_bytes(one, lcap);
         const size_t need = grow + dense + layer + (size_t(256) << 20);
         ck(cudaDeviceSynchronize());
         trim_default_mempool();
@@ -195,34 +201,34 @@ bool FlashNextEngine::grow_kept(DecodeModel & m, size_t rows, bool lend) {
     lap("room");
     try {
         ck(cudaDeviceSynchronize());  // the QSA host mirrors' queued copies have landed
-        // the device share a new buffer of this capacity gets (#267)
-        const size_t dev_rows = kv_init_device_rows(cp, size_t(cap), size_t(fn_kv_host_keep(cp)));
-        auto grow = [&](AttentionState & a, size_t k_row, size_t v_row) {
-            if (a.k && !a.k->grow(size_t(cap) * k_row, size_t(a.len) * k_row, dev_rows * k_row)) return false;
-            if (a.v && !a.v->grow(size_t(cap) * v_row, size_t(a.len) * v_row, dev_rows * v_row)) return false;
+        const size_t kv_keep = size_t(fn_kv_host_keep(cp));
+        auto grow = [&](AttentionState & a, size_t k_row, size_t v_row, int tcap) {
+            const size_t dev_rows = kv_init_device_rows(cp, size_t(tcap), kv_keep);
+            if (a.k && !a.k->grow(size_t(tcap) * k_row, size_t(a.len) * k_row, dev_rows * k_row)) return false;
+            if (a.v && !a.v->grow(size_t(tcap) * v_row, size_t(a.len) * v_row, dev_rows * v_row)) return false;
             if (a.qsa) {  // the indexer keys in a larger indexer: the same cells, blocks and ring tail (import_cells)
                 PersistentAlloc keep;
-                auto q = std::make_unique<tqllm_cuda::QsaIndexer>(cap, 4, 2048, 4, 128, std::min(cp.rotary, 128), cp.theta, float(cp.epsilon));
+                auto q = std::make_unique<tqllm_cuda::QsaIndexer>(tcap, 4, 2048, 4, 128, std::min(cp.rotary, 128), cp.theta, float(cp.epsilon));
                 q->keys().import_from(a.qsa->keys(), a.qsa->size(), nullptr);
                 ck(cudaStreamSynchronize(nullptr)); a.qsa = std::move(q);
             }
-            grow_dense_kv(a, cap, dense_from, dense_row);
-            a.cap = cap;
+            grow_dense_kv(a, tcap, dense_from, dense_row);
+            a.cap = tcap;
             return true;
         };
-        for (auto & a : m.att) if (!grow(a, k_row, v_row)) return false;
+        if (grow_trunk) for (auto & a : m.att) if (!grow(a, k_row, v_row, cap)) return false;
         const auto & mkf = attn_kv_fmt(cp, c.layers);  // the MTP block's rows stay BF16
-        if (!grow(m.mtp_att, mkf.key_bytes(1, cp.attention_kvheads, cp.attention_dim), mkf.value_bytes(1, cp.attention_kvheads, cp.attention_dim))) return false;
+        if (grow_mtp && !grow(m.mtp_att, mkf.key_bytes(1, cp.attention_kvheads, cp.attention_dim), mkf.value_bytes(1, cp.attention_kvheads, cp.attention_dim), mtp_cap)) return false;
+        if (!grow_mtp && !mtp_alloc) m.mtp_att.cap = mtp_cap;
         lap("K/V + indexers");
     } catch (const std::exception & e) {
         std::fprintf(stderr, "tqllm: prompt cache: growing the kept K/V failed (%s)\n", e.what());
         cudaDeviceSynchronize(); cudaGetLastError();
         return false;
     }
-    m.kv_capacity = cap; m.history.reserve(size_t(cap));
-    m.full_graphs.clear();
-    m.clear_accept_graphs();
-    std::fprintf(stderr, "tqllm: prompt cache: kept K/V grown from %d to %d rows in %.0f ms\n", old, cap,
+    if (grow_trunk) { m.kv_capacity = cap; m.history.reserve(size_t(cap)); m.full_graphs.clear(); m.clear_accept_graphs(); }
+    if (grow_mtp) { m.mtp_graphs.clear(); ++cp.rt.kv_epoch; }
+    std::fprintf(stderr, "tqllm: prompt cache: kept K/V grown from %d to %d rows (MTP %d -> %d) in %.0f ms\n", old, cap, mtp_old, mtp_cap,
                  std::chrono::duration<double, std::milli>(clk::now() - t0).count());
     return true;
 }
@@ -560,7 +566,8 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
             const size_t rows = kept_sequence_rows(full_prompt_len, reserve, size_t(S().model_->kv_capacity), size_t(slot_context()));
             // one sequence and a long new part: its plan borrows banks, so the growth takes whole banks lent to it
             const bool lend = split && f_.cp->run.head_only && full_prompt_len >= size_t(P0) + 4096;
-            ok = rows && grow_kept(*S().model_, rows, lend);
+            const size_t mtp_rows = mk_active && rows ? size_t(tqllm::mhsp_mtp_capacity_rows(true, prompt.size(), reserve, mtp_drafts, int((rows + 1023) / 1024 * 1024))) : 0u;
+            ok = rows && grow_kept(*S().model_, rows, lend, mtp_rows);
         });
         if (two_rank_single_slot) {
             int ranks[2] = {};
@@ -867,6 +874,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
             S().model_ = std::make_unique<DecodeModel>(checkpoint, *f_.fixtures, *f_.cache, seq_rows);
         }
         S().model_->mtp_experts = f_.mtp_cache.get();
+        if (mk_active) bound_mk_mtp_cap(prompt.size(), reserve, mtp_drafts);
         bind();
         if (!cur_imgs.empty()) attach_images(*S().model_, images, prompt);
         else {
@@ -1150,7 +1158,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         }
     });
     finalize_schedule(planned);
-    f_.last_plan_diag_ = {planned, base_room.from_budget, base_room.room, base_room.have, chunk, block, 0u, 0u};
+    f_.last_plan_diag_ = {planned, base_room.from_budget, base_room.room, base_room.have, chunk, block, 0u, 0u, 0u, 0, 0, 0, 0, 0u};
     // The schedule exchange rejects mixed planned/unplanned proposals before the planned-only collectives.
     if (planned) {
         prepare([&] {
@@ -1256,33 +1264,33 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
                 const size_t fr = tqllm::prefill_add_sat(free_now(), mk_gpu_cache_bytes());
                 const int one_pass_max = tqllm::flashnext::prefill_one_pass_max(sub, all_res, fr);
                 const bool qsa_active = P0 + T > sparse_from_plan;
-                int unalloc_kv = 0, unalloc_idx = 0;
+                int unalloc_kv = 0, unalloc_idx = 0, unalloc_mtp_kv = 0, unalloc_mtp_idx = 0;
                 size_t host_kv_back = 0, host_kv_all = 0, host_kv_fresh = 0;
-                auto check_att = [&](const AttentionState & a, bool has_idx) {
-                    if (!a.k) { ++unalloc_kv; if (has_idx) ++unalloc_idx; return; }
-                    if (has_idx && !a.qsa) ++unalloc_idx;
-                    // Count written host pages (when move_kv_back) plus unwritten host pages in [a.len, P) to promote (#267).
+                auto check_att = [&](const AttentionState & a, bool has_idx, int & u_kv, int & u_idx, size_t end_pos) {
+                    if (!a.k) { ++u_kv; if (has_idx) ++u_idx; return; }
+                    if (has_idx && !a.qsa) ++u_idx;
+                    // Count written host pages (when move_kv_back) plus unwritten host pages in [a.len, end_pos) to promote (#267).
                     if (a.k->vmm) {
                         const size_t cap = size_t(kv_cap(a, S().model_->kv_capacity));
                         for (const KvBuf * b : {a.k.get(), a.v.get()})
                             host_kv_back += tqllm::flashnext::kv_prefill_host_promote_bytes(
                                 b->on_host, b->page, b->bytes, cap, size_t(std::max(0, a.len)),
-                                size_t(P), b->device_bytes(), b->device_share, move_kv_back);
+                                end_pos, b->device_bytes(), b->device_share, move_kv_back);
                         // kv_to_device brings written pages back past the share, as far as the memory it keeps free allows
                         if (move_kv_back)
                             for (const KvBuf * b : {a.k.get(), a.v.get()}) {
                                 const auto kb = tqllm::flashnext::kv_back(b->on_host, b->page, b->bytes, cap, size_t(std::max(0, a.len)),
-                                                                          size_t(P), b->device_bytes(), b->device_share);
+                                                                          end_pos, b->device_bytes(), b->device_share);
                                 host_kv_all += kb.all(); host_kv_fresh += kb.fresh;
                             }
                     }
                 };
                 for (int sl = 0; sl < S().model_->state_slots(); ++sl)
                     if (checkpoint.has_tensor("blk." + std::to_string(S().model_->phys_layer(sl)) + ".indexer.k_proj.weight"))
-                        check_att(S().model_->att[size_t(sl)], true);
-                if (need_mtp)
-                    check_att(S().model_->mtp_att, checkpoint.has_tensor("blk." + std::to_string(c.layers) + ".indexer.k_proj.weight"));
-                const int unalloc_attn = std::max(unalloc_kv, unalloc_idx);
+                        check_att(S().model_->att[size_t(sl)], true, unalloc_kv, unalloc_idx, size_t(P));
+                if (need_mtp) check_att(S().model_->mtp_att, checkpoint.has_tensor("blk." + std::to_string(c.layers) + ".indexer.k_proj.weight"), unalloc_mtp_kv, unalloc_mtp_idx, size_t(mk_active ? T : P));
+                const int unalloc_trunk_attn = std::max(unalloc_kv, unalloc_idx), unalloc_mtp = std::max(unalloc_mtp_kv, unalloc_mtp_idx), mtp_plan_cap = kv_cap(S().model_->mtp_att, plan_cap);
+                const bool exact_sized_ctx = (unalloc_trunk_attn == 0) && (!unalloc_mtp || (!S().model_->mtp_att.k && !S().model_->mtp_att.qsa));
                 tqllm::PrefillTuning tn = tu;
                 tn.chunk = T <= chunk ? std::max(256, chunk) : chunk;
                 tn.sub = sub;
@@ -1300,9 +1308,9 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
                                                                             size_t(64) << 20, false) : areq;
                 const size_t kv_dev_rows = kv_host ? tqllm::flashnext::kv_plan_buffer_rows(kv_keep, kv_cards, chunk) : 0;
                 const size_t gather_bytes = planned_host_gather_bytes(checkpoint, kv_host, qsa_active, plan_cap, kv_keep, false, gather_rb);
-                const size_t ctx_b = tqllm::prefill_add_sat(tqllm::prefill_context_bytes(plan_cap, block, unalloc_attn, checkpoint.attention_kvheads,
-                                                                checkpoint.attention_dim, c.index_dim, 4, 2048,
-                                                                f_.mem_shape.kv_pos_bytes, qsa_active, kv_dev_rows), host_kv_back);
+                const size_t trunk_ctx_b = tqllm::prefill_context_bytes(plan_cap, block, unalloc_trunk_attn, checkpoint.attention_kvheads, checkpoint.attention_dim, c.index_dim, 4, 2048, f_.mem_shape.kv_pos_bytes, qsa_active, kv_dev_rows);
+                const size_t mtp_ctx_b = unalloc_mtp ? tqllm::prefill_context_bytes(mtp_plan_cap, block, unalloc_mtp, checkpoint.attention_kvheads, checkpoint.attention_dim, c.index_dim, 4, 2048, f_.mem_shape.kv_pos_bytes, false, kv_dev_rows) : 0;
+                const size_t ctx_b = tqllm::prefill_add_sat(tqllm::prefill_add_sat(trunk_ctx_b, mtp_ctx_b), host_kv_back);
                 tn.context_bytes = tqllm::prefill_add_sat(ctx_b, gather_bytes);
                 tn.workspace_bytes = tqllm::flashnext::select_prefill_reserve_bytes(
                     f_.cp->run.tune.reserve_set, f_.cp->run.tune.reserve_mb, qsa_active, tqllm::has_mma_m16n8());
@@ -1324,8 +1332,8 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
                     p_sized = tqllm::prefill_plan(sh, tn, T, fr);
                 }
                 if (tqllm::debug_on("mem"))
-                    std::fprintf(stderr, "LEDGER plan context: %.0f MB (%d attention layers to allocate, host K/V back %.0f MB, gathers %.0f MB)\n",
-                                 tn.context_bytes / 1048576.0, unalloc_attn, host_kv_back / 1048576.0, gather_bytes / 1048576.0);
+                    std::fprintf(stderr, "LEDGER plan context: %.0f MB (%d trunk + %d MTP(%d) attention layers to allocate, host K/V back %.0f MB, gathers %.0f MB)\n",
+                                 tn.context_bytes / 1048576.0, unalloc_trunk_attn, unalloc_mtp, mtp_plan_cap, host_kv_back / 1048576.0, gather_bytes / 1048576.0);
                 // An interior <256-token turn piece followed by a >=256-token piece runs while layer-major buffers are kept;
                 // trailing <256-token tails (such as <|im_start|>assistant\n) release prefill buffers before stepping below.
                 // Keep <=16K prompts resident (down to kLayerMajorChunkMin) when a smaller chunk fits without borrowing
@@ -1371,7 +1379,8 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
                         const auto p_live = tqllm::prefill_plan(sh, tn_try, T, live_avail > kNoBorrowHeadroom ? live_avail - kNoBorrowHeadroom : 0);
                         if (tqllm::should_commit_resident_no_borrow(f_.cp->run.exact, p_live)) {
                             picked_no_borrow = true;
-                            plan_sized_context = (unalloc_attn == 0);
+                            plan_sized_context = exact_sized_ctx;
+                            f_.last_plan_diag_.sized_context_bytes = tn_try.context_bytes;
                             clear_mtp_for_resident = drop_mtp;
                             chunk = picked.chunk;
                             f_.last_plan_diag_.chunk = chunk;
@@ -1384,7 +1393,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
                     }
                 }
                 if (!picked_no_borrow && (T <= chunk ? (!has_interior_short_turn || p_sized.release == 0) : (all_res && p_sized.release == 0))) {
-                    plan = p_sized; plan_sized_context = (unalloc_attn == 0);
+                    plan = p_sized; plan_sized_context = exact_sized_ctx; f_.last_plan_diag_.sized_context_bytes = tn.context_bytes;
                     written_host_kv = tqllm::flashnext::kv_back_written(written_host_kv, host_kv_back, host_kv_all, host_kv_fresh);
                     arena_req = std::max(tn.arena_bytes, tqllm::prefill_arena_bytes(std::max(256, n)));
                     f_.cp->rt.dhc.one_pass_max = one_pass_max; f_.cp->rt.dhc.req = sized_dense; f_.cp->rt.prefill_stage = tn.stage;
@@ -1442,12 +1451,12 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
             const size_t fr = tqllm::prefill_add_sat(tqllm::prefill_add_sat(free_now(), mk_gpu_cache_bytes()), mtp_b);
             tqllm::count_short_chunk_scratch(plan, arena_req, sh, int(plan.chunk.tokens), fr, fr + banks_total - banks_total / 64);
         }
-        int idx_layers = 0;
-        if (S().model_)
-            for (size_t l = 0; l <= S().model_->att.size(); ++l)
-                if ((l < S().model_->att.size() ? S().model_->att[l] : S().model_->mtp_att).qsa) ++idx_layers;
-        const size_t idx_resident = size_t(idx_layers) * tqllm::prefill_index_bytes(plan_cap, c.index_dim, 4, f_.mem_shape.kv_pos_bytes,
-            kv_host ? tqllm::flashnext::kv_plan_buffer_rows(kv_keep, kv_cards, chunk) : 0);
+        size_t idx_resident = 0;
+        const size_t idx_dev_rows = kv_host ? tqllm::flashnext::kv_plan_buffer_rows(kv_keep, kv_cards, chunk) : 0;
+        if (S().model_) for (size_t l = 0; l <= S().model_->att.size(); ++l) {
+            const auto & a = l < S().model_->att.size() ? S().model_->att[l] : S().model_->mtp_att;
+            if (a.qsa) idx_resident += tqllm::prefill_index_bytes(l < S().model_->att.size() ? plan_cap : kv_cap(a, plan_cap), c.index_dim, 4, f_.mem_shape.kv_pos_bytes, idx_dev_rows);
+        }
         const size_t kv_resident = tqllm::flashnext::ledger_resident_credit(
             plan_sized_context, S().model_ ? S().model_->kv_device_bytes() : 0, idx_resident, plan.need, std::max(plan.trunk_peak, plan.catchup_peak));
         if (tqllm::debug_on("mem")) std::fprintf(stderr, "LEDGER plan credit: %.0f MB of the need already allocated (K/V %.0f MB, indexer keys %.0f MB)\n",
@@ -1602,9 +1611,10 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         g_arena_overflow.reset();
         stamp("KV + arena ready");
         mem_note("prefill arena ready");
-        S().model_->keep_embeddings = kv_inline && P <= tqllm::flashnext::kKeptEmbeddingsMax && (host_res || T >= kLayerMajorChunkMin) && (!checkpoint.gpu_embd() || !cur_imgs.empty());
-        S().model_->prompt_emb.clear();  // indexed by position
-        if (S().model_->keep_embeddings) S().model_->prompt_emb.alloc(size_t(P) * size_t(c.hidden));
+        S().model_->keep_embeddings = kv_inline && T <= tqllm::flashnext::kKeptEmbeddingsMax && (host_res || T >= kLayerMajorChunkMin) && (!checkpoint.gpu_embd() || !cur_imgs.empty());
+        S().model_->prompt_emb.clear();  // indexed relative to P0
+        if (S().model_->keep_embeddings) S().model_->prompt_emb.alloc(size_t(T) * size_t(c.hidden), P0);
+        f_.last_plan_diag_.prompt_emb_floats = S().model_->prompt_emb.size();
         if (two_rank_single_slot) {
             auto * m = S().model_.get();
             const int e = chunk_end(P0, step_rows);
@@ -1692,7 +1702,8 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
             auto toks = [&](int x, int y) { return std::vector<int>(ids.begin() + x + 1, ids.begin() + y + 1); };
             if (g_arena) g_arena->used = 0;
             if (split > b) {
-                const float * emb = pemb.size() == size_t(P) * hd ? pemb.data() + size_t(b + 1) * hd : nullptr;
+                const float * emb = (pemb.pos0 == P0 && pemb.size() == size_t(T) * hd && b >= P0)
+                    ? pemb.data() + size_t(b + 1 - P0) * hd : nullptr;
                 S().model_->mtp_kv_prefill(toks(b, split), res, b + 1, emb);
             }
             if (ke > split) {
@@ -1898,6 +1909,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         if (f_.cp->release_fp8_if_needed(tqllm::flashnext::keep_prefill_buffers(f_.cp->run.unified_memory, free_now())) > 0) ++f_.cp->rt.kv_epoch;
     }
     S().model_->prompt_emb.clear(); S().model_->keep_embeddings = false;
+    record_mtp_diag();
     const bool arena_grew = f_.arena.size > f_.arena_decode;
     arena_resize(f_.arena_decode);
     if (host_res || arena_grew || P >= 256) trim_default_mempool();

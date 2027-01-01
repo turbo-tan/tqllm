@@ -1494,6 +1494,24 @@ int FlashNextEngine::prepare_mk_begin(bool has_imgs) {
     return mk_pos;
 }
 
+void FlashNextEngine::bound_mk_mtp_cap(size_t suffix_len, size_t reply_reserve, int drafts) {
+    if (!S().mk_guard_.active() || !S().model_) return;
+    auto & m = *S().model_;
+    require(!m.mtp_att.k && !m.mtp_att.v && !m.mtp_att.qsa,
+            "mongrel_kv_invalid: MHSP hydrated model must start with unallocated suffix MTP KV");
+    m.mtp_att.cap = tqllm::mhsp_mtp_capacity_rows(true, suffix_len, reply_reserve, drafts, m.kv_capacity);
+}
+
+void FlashNextEngine::record_mtp_diag() {
+    if (!S().model_ || !f_.cp) return;
+    const auto & m = *S().model_;
+    f_.last_plan_diag_.trunk_kv_cap = m.kv_capacity;
+    f_.last_plan_diag_.mtp_kv_cap = kv_cap(m.mtp_att, m.kv_capacity);
+    const size_t mtp_row = size_t(f_.cp->attention_kvheads) * size_t(f_.cp->attention_dim) * sizeof(__nv_bfloat16);
+    f_.last_plan_diag_.mtp_kv_alloc_rows = (m.mtp_att.k && mtp_row > 0u) ? int(m.mtp_att.k->bytes / mtp_row) : 0;
+    f_.last_plan_diag_.mtp_qsa_cap = m.mtp_att.qsa ? m.mtp_att.qsa->max_cells() : 0;
+}
+
 void FlashNextEngine::assign_mk_ids(const std::vector<uint32_t> & prompt, std::vector<int> & ids) const {
     const auto & sl = slots_[size_t(cur_)];
     if (sl.mk_guard_.active()) {

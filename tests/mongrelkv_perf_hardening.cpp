@@ -1351,4 +1351,27 @@ void test_mongrelkv_perf_hardening() {
                   dummy_calls == 0,
               "agree_split_drafts must honor explicit req_drafts when spec enabled and zero when mk_no_spec");
     }
+
+    // 8. Bounded MHSP suffix + reply MTP capacity rules (non-MHSP unchanged, MHSP bounded, clamped, overflow-safe)
+    {
+        using namespace tqllm::flashnext;
+        CHECK(mhsp_mtp_capacity_rows(false, 16u, 32u, 3, 136192) == 136192,
+              "non-MHSP must keep full trunk_cap unchanged");
+        CHECK(mhsp_mtp_capacity_rows(true, 16u, 32u, 3, 136192) == 1024,
+              "long-prefix / short-suffix MHSP must bound MTP cap to 1024 rows");
+        CHECK(mhsp_mtp_capacity_rows(true, 320u, 2048u, 3, 136192) == 3072,
+              "MHSP suffix + 2048 reply reserve must round up to 3072 rows");
+        CHECK(mhsp_mtp_capacity_rows(true, 320u, 5000u, 3, 16384) == 6144,
+              "MHSP grow_kept suffix + 5000 reply must bound to 6144 rows (< 16384)");
+        CHECK(mhsp_mtp_capacity_rows(true, 4000u, 2000u, 3, 4096) == 4096,
+              "MHSP MTP cap must clamp to trunk_cap");
+        CHECK(mhsp_mtp_capacity_rows(true, SIZE_MAX, 16u, 3, 8192) == 8192 &&
+                  mhsp_mtp_capacity_rows(true, 16u, 16u, 3, 0) == 0,
+              "MHSP MTP cap must guard overflow and non-positive trunk_cap");
+        // Verify bounded reply_grow_rows for suffix-scoped MTP when trunk still fits.
+        const size_t mtp_limit = 262144u - 131072u;
+        CHECK(reply_grow_rows(3010u, 4u, 2000u, 3072u, mtp_limit) > 3072u &&
+                  reply_grow_rows(3010u, 4u, 2000u, 3072u, mtp_limit) <= 3010u + 2000u + 68u,
+              "MHSP reply_grow_rows must grow bounded MTP cap on demand without full-context allocation");
+    }
 }

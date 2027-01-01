@@ -95,6 +95,12 @@ struct FnServe {
         int block = 0;
         size_t raw_plan_need = 0;
         size_t ledger_plan_need = 0;
+        size_t sized_context_bytes = 0;
+        int trunk_kv_cap = 0;
+        int mtp_kv_cap = 0;
+        int mtp_kv_alloc_rows = 0;
+        int mtp_qsa_cap = 0;
+        size_t prompt_emb_floats = 0;
     };
     LastPlanDiag last_plan_diag_{};
     ~FnServe() {
@@ -253,7 +259,7 @@ class FlashNextEngine final : public tqllm::Engine, public tqllm::ConversationSt
     // lend: a long prompt follows (its plan borrows banks): what is short comes from whole banks lent to that prompt
     // (banks(): refilled with the others after it) instead of banks rebuilt smaller first (RTX 3090 split, 64K after
     // 32K: 8 banks rebuilt in 1.3 s, then 12 lent to the prompt anyway)
-    bool grow_kept(DecodeModel & m, size_t rows, bool lend = false);
+    bool grow_kept(DecodeModel & m, size_t rows, bool lend = false, size_t mtp_rows = 0);
     bool grow_reply(SlotState & sl);  // TQFN_KV_GROW_REPLY: map the reply's next rows before a step needs them
     // every loan, shrink and regrow of the trunk's expert banks goes through it: it marks the recorded graphs stale
     tqllm::BankOwner & banks();
@@ -305,6 +311,8 @@ public:
     void clear_mongrel_kv(int slot) noexcept override;
     void set_cache_salt(int slot, const std::string & salt) override;
     int prepare_mk_begin(bool has_imgs);
+    void bound_mk_mtp_cap(size_t suffix_len, size_t reply_reserve, int drafts);
+    void record_mtp_diag();
     void assign_mk_ids(const std::vector<uint32_t> & prompt, std::vector<int> & ids) const;
     std::unique_ptr<StateBlob> export_state(int slot) override;
     std::string import_state(int slot, const StateBlob & blob) override;
@@ -444,6 +452,7 @@ public:
         bind();
         while (spec_advance()) {}
         if (S().model_ && S().model_->mtp_pending) S().d1_ = S().model_->mtp_batch_end();
+        record_mtp_diag();
         // steps, drafted, accepted drafts, decode us, prefill us (tqserve timings)
         if (stats) reply_timings(stats, S());
         std::vector<uint32_t> r(S().out_.begin(), S().out_.end());

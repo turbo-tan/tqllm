@@ -745,6 +745,22 @@ inline bool mhsp_prefill_uses_dflash(bool mk_active, bool request_uses_dflash) n
     return !mk_active && request_uses_dflash;
 }
 
+// Bounded suffix + reply MTP KV / QSA indexer capacity under active MHSP (rounded up to 1024
+// rows and clamped to trunk_cap). Non-MHSP requests keep full trunk_cap unchanged.
+inline int mhsp_mtp_capacity_rows(
+    bool mk_active, size_t suffix_len, size_t reply_reserve, int drafts, int trunk_cap) noexcept {
+    if (trunk_cap <= 0) return 0;
+    if (!mk_active) return trunk_cap;
+    const size_t cap = static_cast<size_t>(trunk_cap);
+    const size_t ahead = static_cast<size_t>(drafts > 0 ? drafts : 0) + 16u;
+    if (suffix_len >= cap || reply_reserve >= cap - suffix_len || ahead >= cap - suffix_len - reply_reserve) {
+        return trunk_cap;
+    }
+    const size_t need = suffix_len + reply_reserve + ahead;
+    const size_t rounded = ((need > 0u ? need : 1u) + 1023u) / 1024u * 1024u;
+    return static_cast<int>(std::min<size_t>(cap, rounded));
+}
+
 // Verify suffix-scoped MTP KV alignment with trunk position under active MHSP:
 //   trunk_pos == mk_pos + mtp_len, mtp_len >= mtp_floor >= 1.
 inline bool mhsp_mtp_offset_invariant_ok(

@@ -291,18 +291,31 @@ void from_head(FnConfig & run, std::vector<int> & v) {
 bool FlashNextEngine::grow_reply(SlotState & sl) {
     if (!tqllm::flashnext::kv_grow_reply_on() || !sl.model_ || sl.model_->rope_mm || sl.done_) return true;
     auto & m = *sl.model_;
+    const bool mk_active = sl.mk_guard_.active();
     const size_t ahead = size_t(std::max(0, f_.drafts)) + 1, pos = size_t(m.position), cap = size_t(m.kv_capacity);
     const size_t remaining = sl.generate_ > int(sl.out_.size()) ? size_t(sl.generate_ - int(sl.out_.size())) : 0;
     const size_t rows = tqllm::flashnext::reply_grow_rows(pos, ahead, remaining, cap, size_t(slot_context()));
-    if (!rows) return true;
-    int ok = grow_kept(m, rows, false) ? 1 : 0;
+    size_t mtp_rows = 0;
+    if (mk_active && !sl.mk_no_spec_) {
+        const size_t mk_pos = size_t(sl.mk_guard_.injected_prefix_end());
+        const size_t mtp_limit = size_t(slot_context()) > mk_pos ? size_t(slot_context()) - mk_pos : 0;
+        const size_t mtp_cap = size_t(kv_cap(m.mtp_att, m.kv_capacity));
+        mtp_rows = tqllm::flashnext::reply_grow_rows(size_t(m.mtp_att.len), ahead, remaining, mtp_cap, mtp_limit);
+    }
+    if (!rows && !mtp_rows) return true;
+    const size_t target_rows = rows ? rows : cap;
+    const size_t target_mtp = mk_active ? (mtp_rows ? mtp_rows : size_t(kv_cap(m.mtp_att, m.kv_capacity))) : 0;
+    int ok = grow_kept(m, target_rows, false, target_mtp) ? 1 : 0;
     if (f_.cp->run.split) DecodeModel::split_min(*f_.cp->run.split, &ok);
     if (ok) {
         std::fprintf(stderr, "tqllm: reply K/V grown from %zu to %d rows at position %zu\n", cap, m.kv_capacity, pos);
         return true;
     }
     // a rank that grew keeps the larger buffers; the reply stops at the capacity every rank holds
-    const size_t left = tqllm::flashnext::reply_tokens_left(pos, ahead, cap);
+    const size_t left_trunk = tqllm::flashnext::reply_tokens_left(pos, ahead, cap);
+    const size_t left = (mk_active && !sl.mk_no_spec_)
+        ? std::min(left_trunk, tqllm::flashnext::reply_tokens_left(size_t(m.mtp_att.len), ahead, size_t(kv_cap(m.mtp_att, m.kv_capacity))))
+        : left_trunk;
     sl.generate_ = std::min(sl.generate_, int(sl.out_.size() + left));
     std::fprintf(stderr, "tqllm: reply K/V could not grow past %zu rows: the reply ends after %zu more tokens\n", cap, left);
     return false;
@@ -641,10 +654,19 @@ void FlashNextEngine::spec_step(const int * ids, int n, bool * done) {
     std::vector<int> act;
     for (int i = 0; i < n; ++i) {
         auto & sl = slots_[size_t(ids[i])];
-        if (!sl.done_ && sl.model_ && sl.model_->mtp_pending && tqllm::flashnext::kv_grow_reply_on() &&
-            tqllm::flashnext::reply_grow_rows(size_t(sl.model_->position), size_t(std::max(0, f_.drafts)) + 1,
-                                              size_t(std::max(0, sl.generate_ - int(sl.out_.size()))), size_t(sl.model_->kv_capacity), size_t(slot_context()))) {
-            select_slot(ids[i]); sl.d1_ = sl.model_->mtp_batch_end();  // the pending MTP rows land before the K/V moves
+        if (!sl.done_ && sl.model_ && sl.model_->mtp_pending && tqllm::flashnext::kv_grow_reply_on()) {
+            const size_t ahead = size_t(std::max(0, f_.drafts)) + 1;
+            const size_t rem = size_t(std::max(0, sl.generate_ - int(sl.out_.size())));
+            const bool need_trunk = tqllm::flashnext::reply_grow_rows(size_t(sl.model_->position), ahead, rem, size_t(sl.model_->kv_capacity), size_t(slot_context())) > 0;
+            bool need_mtp_grow = false;
+            if (sl.mk_guard_.active() && !sl.mk_no_spec_) {
+                const size_t mk_pos = size_t(sl.mk_guard_.injected_prefix_end());
+                const size_t mtp_limit = size_t(slot_context()) > mk_pos ? size_t(slot_context()) - mk_pos : 0;
+                need_mtp_grow = tqllm::flashnext::reply_grow_rows(size_t(sl.model_->mtp_att.len), ahead, rem, size_t(kv_cap(sl.model_->mtp_att, sl.model_->kv_capacity)), mtp_limit) > 0;
+            }
+            if (need_trunk || need_mtp_grow) {
+                select_slot(ids[i]); sl.d1_ = sl.model_->mtp_batch_end();  // the pending MTP rows land before the K/V moves
+            }
         }
         grow_reply(sl);
         done[i] = sl.done_; if (!done[i]) act.push_back(i);
