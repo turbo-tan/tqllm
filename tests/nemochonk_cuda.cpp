@@ -10,7 +10,6 @@
 #include "device_caps.hpp"
 #include "gguf.hpp"
 #include "host_tier_cpu_exec.hpp"
-#include "moe_common.cuh"
 #include "nemochonk_cuda_test_util.hpp"
 #include "nemochonk_cuda_impl.hpp"
 #include "nemochonk_kernels.cuh"
@@ -130,77 +129,6 @@ void test_wide_residual_and_clamped_relu() {
         }
     }
     std::fprintf(stderr, "nemochonk-cuda: wide_residual + clamped_relu_sqr OK\n");
-}
-
-void test_router_topk() {
-    Rng rng;
-    const int T = 3, E = 512, K = 10;
-    const auto logits = rng.vec(size_t(T * E), 2.0f);
-    const auto bias = rng.vec(E, 0.2f);
-    DevBuf<float> d_l(logits.size()), d_b(E), d_w(size_t(T * K));
-    DevBuf<int> d_id(size_t(T * K));
-    d_l.upload(logits); d_b.upload(bias);
-
-    for (bool bias_on_logits : {false, true}) {
-        tqllm_cuda::moe_common::route_sigmoid_topk(d_l.p, d_b.p, d_id.p, d_w.p, E, K, true, 3.16f, bias_on_logits, T, nullptr);
-        CHECK(cudaDeviceSynchronize() == cudaSuccess);
-        const auto ids = d_id.download(size_t(T * K));
-        const auto wts = d_w.download(size_t(T * K));
-        for (int t = 0; t < T; ++t) {
-            std::vector<float> probs(E), sel(E);
-            std::vector<int> ord(E);
-            for (int e = 0; e < E; ++e) {
-                const float l = logits[size_t(t * E + e)];
-                probs[size_t(e)] = 1.0f / (1.0f + std::exp(-l));
-                sel[size_t(e)] = (bias_on_logits ? l : probs[size_t(e)]) + bias[size_t(e)];
-                ord[size_t(e)] = e;
-            }
-            std::partial_sort(ord.begin(), ord.begin() + K, ord.end(), [&](int a, int b) {
-                if (sel[size_t(a)] != sel[size_t(b)]) return sel[size_t(a)] > sel[size_t(b)];
-                return a < b;
-            });
-            double ws = 0.0;
-            for (int k = 0; k < K; ++k) ws += double(probs[size_t(ord[size_t(k)])]);
-            for (int k = 0; k < K; ++k) {
-                CHECK(ids[size_t(t * K + k)] == ord[size_t(k)]);
-                const float exp_w = float(double(probs[size_t(ord[size_t(k)])]) / ws * 3.16);
-                CHECK(std::fabs(wts[size_t(t * K + k)] - exp_w) < 1e-5f);
-            }
-        }
-    }
-    std::fprintf(stderr, "nemochonk-cuda: router_topk (E=512, K=10) OK\n");
-}
-
-void test_router_topk_nan_and_neginf() {
-    const int T = 3, E = 128, K = 10;
-    std::vector<float> logits(size_t(T * E), 0.0f);
-    std::vector<float> bias(E, 0.0f);
-    // Token 0: all NaN; Token 1: all -Inf; Token 2: 3 finite + rest -Inf/-FLT_MAX
-    for (int e = 0; e < E; ++e) {
-        logits[size_t(e)] = std::numeric_limits<float>::quiet_NaN();
-        logits[size_t(E + e)] = -std::numeric_limits<float>::infinity();
-        logits[size_t(2 * E + e)] = (e == 7 || e == 19 || e == 100) ? float(e) * 0.01f : -3.402823466e+38f;
-    }
-    DevBuf<float> d_l(logits.size()), d_b(E), d_w(size_t(T * K));
-    DevBuf<int> d_id(size_t(T * K));
-    d_l.upload(logits);
-    d_b.upload(bias);
-    tqllm_cuda::moe_common::route_sigmoid_topk(d_l.p, d_b.p, d_id.p, d_w.p, E, K, true, 3.16f, true, T, nullptr);
-    CHECK(cudaDeviceSynchronize() == cudaSuccess);
-    const auto ids = d_id.download(size_t(T * K));
-    const auto wts = d_w.download(size_t(T * K));
-    for (int t = 0; t < T; ++t) {
-        std::vector<uint8_t> seen(size_t(E), 0);
-        for (int k = 0; k < K; ++k) {
-            const int id = ids[size_t(t * K + k)];
-            CHECK(id >= 0 && id < E);
-            CHECK(!seen[size_t(id)]);
-            seen[size_t(id)] = 1;
-            CHECK(std::isfinite(wts[size_t(t * K + k)]));
-        }
-    }
-    CHECK(ids[size_t(2 * K + 0)] == 100 && ids[size_t(2 * K + 1)] == 19 && ids[size_t(2 * K + 2)] == 7);
-    std::fprintf(stderr, "nemochonk-cuda: router_topk NaN/-Inf safety OK\n");
 }
 
 void test_argmax_finite_rows() {
@@ -1971,8 +1899,8 @@ int main() {
     tqllm::skip_test_without_mma("nemochonk-cuda");
 
     test_wide_residual_and_clamped_relu();
-    test_router_topk();
-    test_router_topk_nan_and_neginf();
+    nemochonk_cuda_test::run_router_sigmoid_topk_tests("nemochonk-cuda");
+    nemochonk_cuda_test::run_router_sigmoid_topk_edge_tests("nemochonk-cuda");
     test_argmax_finite_rows();
     test_layernorm_production_dim();
     test_gdp_128x64_production_shape();

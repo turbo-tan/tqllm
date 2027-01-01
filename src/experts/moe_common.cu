@@ -346,78 +346,84 @@ __global__ void route_sigmoid_topk_k(const float * __restrict__ logits, const fl
 }
 
 // Fast zero-SMEM, zero-barrier warp-per-token exact top-K sigmoid router for n_expert <= 1024, top_k <= 32.
-// Each warp (32 lanes) keeps SLOTS = ceil(n_expert / 32) experts in registers across all top_k selections.
+// Each warp (32 lanes) keeps up to SLOTS bucketed per-lane candidates in registers across all top_k selections.
 template <int SLOTS>
 __global__ void __launch_bounds__(256)
 route_sigmoid_topk_warp_k(const float * __restrict__ logits, const float * __restrict__ bias,
                             int * __restrict__ top_ids, float * __restrict__ top_weights,
                             int n_expert, int top_k, bool norm_weights, float routed_scale,
                             bool bias_on_logits, int n_tokens) {
+    static_assert(SLOTS >= 4 && SLOTS <= 32 && (SLOTS % 4) == 0);
     const int warp_global = int(blockIdx.x) * 8 + (int(threadIdx.x) >> 5);
     if (warp_global >= n_tokens) return;
     const int lane = int(threadIdx.x) & 31;
     const float * lt = logits + size_t(warp_global) * size_t(n_expert);
 
-    float my_probs[SLOTS];
+    // Keep only selection scores in registers (halves per-slot storage vs storing probs[SLOTS] too);
+    // winning probabilities are recomputed once in parallel for the top_k winners from L1-hot logits.
+    // Separate coalesced logit loads, warp-uniform sigmoid/bias passes (4-wide chunked bias loads),
+    // and NaN sanitization so compilers overlap global loads without per-slot branches around expf.
     float my_sel[SLOTS];
     uint32_t picked_mask = 0u;
 #pragma unroll
     for (int s = 0; s < SLOTS; ++s) {
         const int e = s * 32 + lane;
         if (e < n_expert) {
-            const float l = lt[e];
-            const float p = sigm(l);
-            const float b = bias ? bias[e] : 0.0f;
-            const float sv = (bias_on_logits ? l : p) + b;
-            my_probs[s] = isnan(p) ? 0.0f : p;
-            my_sel[s] = isnan(sv) ? -INFINITY : sv;
+            my_sel[s] = lt[e];
         } else {
-            my_probs[s] = 0.0f;
-            my_sel[s] = -INFINITY;
+            my_sel[s] = 0.0f;
             picked_mask |= (1u << s);
         }
     }
+    if (!bias_on_logits) {
+#pragma unroll
+        for (int s = 0; s < SLOTS; ++s) my_sel[s] = sigm(my_sel[s]);
+    }
+    if (bias) {
+#pragma unroll
+        for (int base = 0; base < SLOTS; base += 4) {
+            float btmp[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int e = (base + j) * 32 + lane;
+                btmp[j] = (e < n_expert) ? bias[e] : 0.0f;
+            }
+#pragma unroll
+            for (int j = 0; j < 4; ++j) my_sel[base + j] += btmp[j];
+        }
+    }
+#pragma unroll
+    for (int s = 0; s < SLOTS; ++s) {
+        if (isnan(my_sel[s])) my_sel[s] = -INFINITY;
+    }
 
     int out_id = -1;
-    float out_prob = 0.0f;
     for (int k = 0; k < top_k; ++k) {
         float best_v = -INFINITY;
         int best_i = -1;
-        int best_s = -1;
-        float best_p = 0.0f;
 #pragma unroll
         for (int s = 0; s < SLOTS; ++s) {
             if (picked_mask & (1u << s)) continue;
             const int e = s * 32 + lane;
             const float v = my_sel[s];
-            if (route_better_gen(v, e, best_v, best_i)) {
-                best_v = v;
-                best_i = e;
-                best_s = s;
-                best_p = my_probs[s];
-            }
+            if (route_better_gen(v, e, best_v, best_i)) { best_v = v; best_i = e; }
         }
-        float rv = best_v;
-        int ri = best_i;
 #pragma unroll
         for (int off = 16; off > 0; off >>= 1) {
-            const float ov = __shfl_xor_sync(0xffffffffu, rv, off);
-            const int oi = __shfl_xor_sync(0xffffffffu, ri, off);
-            if (route_better_gen(ov, oi, rv, ri)) { rv = ov; ri = oi; }
+            const float ov = __shfl_xor_sync(0xffffffffu, best_v, off);
+            const int oi = __shfl_xor_sync(0xffffffffu, best_i, off);
+            if (route_better_gen(ov, oi, best_v, best_i)) { best_v = ov; best_i = oi; }
         }
-        const float win_p = __shfl_sync(0xffffffffu, best_p, uint32_t(ri) & 31u);
-        if (best_i == ri && best_s >= 0) picked_mask |= (1u << best_s);
-        if (lane == k) {
-            out_id = ri;
-            out_prob = win_p;
-        }
+        if (best_i >= 0 && (best_i & 31) == lane) picked_mask |= (1u << (uint32_t(best_i) >> 5));
+        if (lane == k) out_id = best_i;
     }
 
-    float wsum = (lane < top_k) ? out_prob : 0.0f;
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        wsum += __shfl_xor_sync(0xffffffffu, wsum, off);
+    float out_prob = 0.0f;
+    if (lane < top_k && out_id >= 0) {
+        const float p = sigm(lt[out_id]);
+        out_prob = isnan(p) ? 0.0f : p;
     }
+    const float wsum = warp_sum(out_prob);
     if (lane < top_k) {
         const float inv = (norm_weights && wsum > 1e-20f) ? (1.0f / wsum) : 1.0f;
         top_ids[size_t(warp_global) * size_t(top_k) + size_t(lane)] = out_id;
