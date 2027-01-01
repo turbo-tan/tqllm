@@ -1162,8 +1162,8 @@ void test_host_tier_cpu_exec_fitq2_and_hetero_ff() {
             }
         }
 
-        // Exercise wrap-around prefetch and 4-tile (< 6) tail sub-blocks across M=1..6 for both
-        // tb <= 48 (fq1p5, kPfDist=10) and tb > 48 (fq3p5/fq5/fq6, kPfDist=6):
+        // Exercise wrap-around prefetch (kPfDist=10) and 4-tile (< 16) tail sub-blocks across M=1..6 for both
+        // tb <= 48 (fq1p5) and tb > 48 (fq3p5/fq5/fq6):
         // rt_hi=228 (224+4) for M=1,2, rt_hi=196 (2*96+4) for M=3,4, and rt_hi=132 (2*64+4) for M=5,6,
         // completing the final 128-row band with [rt_hi, rt_hi+4) so every row is verified bitwise.
         {
@@ -1185,7 +1185,7 @@ void test_host_tier_cpu_exec_fitq2_and_hetero_ff() {
                 std::vector<cpu::Fitq2ActBlock> acts(6u * size_t(Cw >> 7));
                 cpu::fitq2_quantize_rows(xw.data(), nullptr, 6, Cw, w.in_signs, acts.data());
                 for (int m : {1, 2, 3, 4, 5, 6}) {
-                    const int rt_hi = (m <= 2) ? 228 : (m <= 4) ? 196 : 132;  // 4-tile < 6 tail past kRtBlk
+                    const int rt_hi = (m <= 2) ? 228 : (m <= 4) ? 196 : 132;  // 4-tile < 16 tail past kRtBlk
                     const int rt_end = rt_hi + 4;                             // completes the final 128-row band
                     const int n_bands = rt_end >> 3;
                     std::vector<std::vector<float>> y_fast(size_t(m), std::vector<float>(size_t(rt_end) * 16u, -1.f));
@@ -1215,17 +1215,18 @@ void test_host_tier_cpu_exec_fitq2_and_hetero_ff() {
 
         // Helper for 2-matrix ClampedReluSqr (gate_code==0) or 3-matrix SwiGLU (gate_code!=0) FITQ 2.0 fixtures.
         auto make_fitq2_layer = [&](int ne, int H_l, int F_l, uint8_t up_code, uint8_t dn_code, uint32_t seed0,
-                                    std::vector<std::vector<char>> & out_exps, uint8_t gate_code = 0) -> HostTierCpuLayerDesc {
+                                    std::vector<std::vector<char>> & out_exps, uint8_t gate_code = 0,
+                                    bool rot_out = true) -> HostTierCpuLayerDesc {
             out_exps.resize(size_t(ne));
             size_t g_b = 0, u_b = 0, d_b = 0;
             for (int e = 0; e < ne; ++e) {
                 std::vector<char> g;
                 if (gate_code) {
-                    g = make_v2_slot(gate_code, F_l, H_l, true, seed0 + uint32_t(e * 3));
+                    g = make_v2_slot(gate_code, F_l, H_l, rot_out, seed0 + uint32_t(e * 3));
                     g_b = g.size();
                 }
-                auto u = make_v2_slot(up_code, F_l, H_l, true, seed0 + uint32_t(e * 3 + 1));
-                auto d = make_v2_slot(dn_code, H_l, F_l, true, seed0 + uint32_t(e * 3 + 2));
+                auto u = make_v2_slot(up_code, F_l, H_l, rot_out, seed0 + uint32_t(e * 3 + 1));
+                auto d = make_v2_slot(dn_code, H_l, F_l, rot_out, seed0 + uint32_t(e * 3 + 2));
                 u_b = u.size();
                 d_b = d.size();
                 out_exps[size_t(e)].resize(g_b + u_b + d_b);
@@ -1356,6 +1357,60 @@ void test_host_tier_cpu_exec_fitq2_and_hetero_ff() {
             check(std::memcmp(yh1.data() + unsplit_off, yh16a.data() + unsplit_off,
                               8u * size_t(Hw2) * sizeof(uint16_t)) == 0,
                   "wide-F het10 unsplit experts (ns==1 bypass) match 1t bitwise");
+        }
+
+        // Wide-F 2-mat fused single-dispatch (F=5632 -> f_blks=44 >= 3*14): exercises shared_u==true,
+        // min_band=7 (ne=1), min_band=14 (ne=2..5), hetero M>kFitq2SubM in both ns>1 and ns==1, all-unsplit
+        // [1,1,1], fused+par composition (grp.off!=poff), parallel reduce_split_down (work>=256), non-shared
+        // in_signs + rot_out=0, and split_slots > kMaxKSliceRowSlots fallback.
+        {
+            constexpr int Hwf = 256, Fwf = 5632, NEwf = 5, NTwf = 64;
+            std::vector<std::vector<char>> fexps;
+            const auto dwf = make_fitq2_layer(NEwf, Hwf, Fwf, 3, 3, 9720u, fexps);
+            for (int e = 1; e < NEwf; ++e)
+                std::memcpy(fexps[size_t(e)].data() + sizeof(FitqMat),
+                            fexps[0].data() + sizeof(FitqMat), size_t(Hwf >> 3));
+            std::vector<float> xwf(size_t(NTwf) * size_t(Hwf));
+            for (size_t i = 0; i < xwf.size(); ++i) xwf[i] = std::sin(float(i) * 0.017f) * 0.35f;
+            HostTierCpuExec ef1(Hwf, Fwf, 1), ef4(Hwf, Fwf, 4), ef16(Hwf, Fwf, 16);
+            auto check_wf = [&](HostTierCpuExec & em, const HostTierCpuLayerDesc & d,
+                                const std::vector<std::vector<char>> & exps, const std::vector<int> & nts,
+                                const char * tag, int bitwise_tail = 0) {
+                std::vector<HostTierCpuAssignment> a;
+                for (size_t e = 0; e < nts.size(); ++e) {
+                    for (int k = 0; k < nts[e]; ++k)
+                        a.push_back({k % NTwf, int(a.size()), int(e), exps[e].data()});
+                }
+                std::vector<uint16_t> y1(a.size() * size_t(Hwf), 0u), ya(a.size() * size_t(Hwf), 1u),
+                    yb(a.size() * size_t(Hwf), 2u);
+                ef1.run(d, xwf.data(), NTwf, a.data(), int(a.size()), y1.data());
+                em.run(d, xwf.data(), NTwf, a.data(), int(a.size()), ya.data());
+                em.run(d, xwf.data(), NTwf, a.data(), int(a.size()), yb.data());
+                check(ya == yb, std::string(tag) + " is bit-deterministic");
+                if (!cpu::fitq2_cpu_fast()) check(y1 == ya, std::string(tag) + " scalar matches 1t bitwise");
+                else check(max_bf16_ulp(y1, ya) <= 1, std::string(tag) + " matches 1t <= 1 BF16 ULP");
+                if (bitwise_tail > 0) {
+                    const size_t off = (a.size() - size_t(bitwise_tail)) * size_t(Hwf);
+                    check(std::memcmp(y1.data() + off, ya.data() + off,
+                                      size_t(bitwise_tail) * size_t(Hwf) * sizeof(uint16_t)) == 0,
+                          std::string(tag) + " unsplit ns==1 experts match 1t bitwise");
+                }
+            };
+            check_wf(ef16, dwf, fexps, {1}, "fused wide-F ne=1");
+            check_wf(ef16, dwf, fexps, {2, 1}, "fused wide-F ne=2");
+            check_wf(ef16, dwf, fexps, {7, 2, 1}, "fused wide-F ne=3 M=7>SubM", 1);
+            check_wf(ef16, dwf, fexps, {3, 2, 1, 1, 1}, "fused wide-F ne=5 hetero");
+            check_wf(ef4, dwf, fexps, {12, 7, 1}, "fused wide-F 4t mixed ns>1/ns==1 M>SubM", 8);
+            check_wf(ef4, dwf, fexps, {7, 7, 1}, "fused wide-F 4t all-unsplit", 15);
+            check_wf(ef4, dwf, fexps, {1, 1, 1, 1, 5}, "fused wide-F 4t fused+par");
+            check_wf(ef16, dwf, fexps, {16, 16, 16}, "fused wide-F 16t parallel reduction");
+            check_wf(ef16, dwf, fexps, {64, 64, 64}, "fused wide-F split_slots>512 fallback");
+
+            // Non-shared in_signs + unrotated down (rot_out=0) inside fused path.
+            std::vector<std::vector<char>> uexps;
+            const auto duwf = make_fitq2_layer(2, Hwf, Fwf, 3, 3, 9760u, uexps, 0, /*rot_out=*/false);
+            uexps[1][sizeof(FitqMat)] ^= char(0x5A);  // force shared_u == false
+            check_wf(ef16, duwf, uexps, {3, 1}, "fused wide-F non-shared in_signs rot_out=0");
         }
 
         // Wide-H SwiGLU (DS41-proportioned H=2048 -> h_blks=16, F=1152 -> f_blks=9):
