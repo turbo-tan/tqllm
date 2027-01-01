@@ -267,7 +267,7 @@ Ds41Cuda::Ds41Cuda(const GgufFile &g, Ds41Config config, uint32_t ctx, LayerRang
                 uint64_t(initial_host_avail), uint64_t(host_ram_bytes()),
                 target_vram.routed_expert_bytes, target_vram.routed_expert_bytes,
                 /*local_ranks=*/1, /*world_ranks=*/1, min_bytes,
-                ds41_parse_host_tier_env(std::getenv("TQLLM_HOST_TIER")), is_wsl(),
+                read_host_tier_env("deepseek41"), is_wsl(),
                 HostTierCpuExec::default_threads() > 0, uint64_t(engram.cache_bytes()),
                 ds41_os_direct_io_supported());
             const bool model_exceeds_ram =
@@ -830,7 +830,7 @@ void Ds41Cuda::setup_experts(const GgufFile &g, size_t budget, size_t keep_free)
     }
     if (tier_cand) {
         const size_t min_bytes = host_tier_min_blocks * max_slot_b;
-        const auto env = ds41_parse_host_tier_env(std::getenv("TQLLM_HOST_TIER"));
+        const auto env = read_host_tier_env("deepseek41");
         const bool model_exceeds_ram =
             host_ram_bytes() > 0 && std::max(model_all_experts_b, host_tier_model_total_b) > host_ram_bytes();
         double rank_tier_weight = 0.0, total_tier_weight = 0.0;

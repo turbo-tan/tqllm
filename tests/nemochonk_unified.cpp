@@ -57,6 +57,15 @@ int main() {
         check(nemochonk_unified_attach_reserve(tier_res, keep, 40 * kGiB, chunk) == keep + 40 * kGiB - chunk, "attach: banks not built yet are counted");
         check(nemochonk_unified_attach_reserve(20 * kGiB, keep, 0, chunk) == 20 * kGiB, "attach: a larger reserve is kept");
         check(nemochonk_unified_attach_reserve(0, keep, SIZE_MAX, chunk) == SIZE_MAX - chunk, "attach: no overflow");
+        check(nemochonk_unified_attach_reserve(32 * kGiB, keep, 40 * kGiB, chunk, /*explicit_reserve=*/true) ==
+                  32 * kGiB + 40 * kGiB - chunk,
+              "attach: explicit reserve above keep_free accounts for pending unified allocations");
+        check(nemochonk_unified_attach_reserve(8 * kGiB, keep, 40 * kGiB, chunk, /*explicit_reserve=*/true) ==
+                  keep + 40 * kGiB - chunk,
+              "attach: explicit reserve below keep_free still keeps bank reserve + pending allocations");
+        check(nemochonk_unified_attach_reserve(32 * kGiB, keep, SIZE_MAX, chunk, /*explicit_reserve=*/true) ==
+                  SIZE_MAX - chunk,
+              "attach: explicit reserve saturates cleanly on pending overflow");
     }
     check(nemochonk_shared_room(0, kGiB, 0), "room: a card with its own memory is not limited");
     check(nemochonk_shared_room(9 * kGiB, kGiB, 8 * kGiB), "room: exactly the floor stays");
