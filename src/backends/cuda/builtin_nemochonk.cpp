@@ -165,7 +165,8 @@ std::unique_ptr<LockstepEngine> split_nemochonk_engine_rank(const GgufFile & g, 
         const bool high_cap =
             nemochonk_host_tier_high_cap(plan.host_expert_bytes, est_model_total, uint64_t(host_ram_bytes()));
         const double ht_cap_frac = high_cap ? (host_tier_os_direct_io_supported() ? 0.88 : 0.75) : 0.60;
-        const size_t est_host_tier = size_t(double(shared_host_avail) * ht_cap_frac);
+        const size_t est_host_tier =
+            nemochonk_est_host_tier_bytes(shared_host_avail, ht_cap_frac, read_host_tier_env("nemochonk"));
         const bool expect_nvme_spill =
             plan.routed_expert_bytes > 0 && est_vram_exp < size_t(plan.routed_expert_bytes) &&
             (est_host_tier > 0

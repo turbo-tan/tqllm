@@ -37,12 +37,14 @@ inline constexpr size_t nemochonk_unified_overhead(size_t overhead, size_t charg
     return overhead > gone ? overhead - gone : 0;
 }
 
-// Free memory that attaching a chunk must leave: the banks' reserve plus what banks and K/V still take later
-// (`pending_bytes`). One chunk of slack: the plan counts the device's free bytes, this check the system's available ones.
+// Free memory that attaching a chunk must leave: the banks' reserve (or a larger explicit TQLLM_HOST_TIER_RESERVE)
+// plus what banks and K/V still take later (`pending_bytes`). One chunk of slack: the plan counts the device's free
+// bytes, this check the system's available ones.
 inline constexpr size_t nemochonk_unified_attach_reserve(size_t attach_reserve, size_t keep_free, size_t pending_bytes,
-                                                         size_t chunk_bytes) noexcept {
+                                                         size_t chunk_bytes, bool explicit_reserve = false) noexcept {
     const size_t max = std::numeric_limits<size_t>::max();
-    const size_t want = pending_bytes > max - keep_free ? max : keep_free + pending_bytes;
+    const size_t base = explicit_reserve ? std::max(keep_free, attach_reserve) : keep_free;
+    const size_t want = pending_bytes > max - base ? max : base + pending_bytes;
     return std::max(attach_reserve, want > chunk_bytes ? want - chunk_bytes : size_t(0));
 }
 

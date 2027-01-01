@@ -751,6 +751,7 @@ struct NemoChonkCuda final : Engine, MemoryLoans, ChunkedPrefill {
     size_t host_tier_dropped_b = 0;  // RAM of a tier setup_experts() gave up for lack of VRAM (memory_report().dropped_tier)
     size_t host_tier_vram_bank_b = 0;
     size_t host_tier_reserve_b = 0;
+    bool host_tier_reserve_explicit = false;
     int host_tier_min_viable_chunks = 0;
     int host_tier_target_chunks = 0;
     int host_tier_holds_all_chunks = 0;  // files above 60 % of RAM: from this many chunks on RAM and VRAM hold every expert; 0: never

@@ -983,6 +983,26 @@ int main() {
         const auto pc = nemochonk_plan_host_tier(host_avail, host_total, 212 * kGiB, 212 * kGiB, 1, 1, 8 * chunk, chunk,
                                                  size_t(2) << 20, true, cap);
         check(pc.want_bytes <= 100 * kGiB && pc.want_bytes > 90 * kGiB, "host_tier_plan: TQLLM_HOST_TIER=100 caps at 100 GiB");
+        const auto p116 = nemochonk_plan_host_tier(host_avail, host_total, 212 * kGiB, 212 * kGiB, 1, 1, 8 * chunk, chunk,
+                                                   size_t(2) << 20, true, parse_host_tier_env("116", "auto", "nemochonk"));
+        const HostTierEnv low_res = parse_host_tier_env("116", "1.0", "nemochonk");
+        const auto pl = nemochonk_plan_host_tier(host_avail, host_total, 212 * kGiB, 212 * kGiB, 1, 1, 8 * chunk, chunk,
+                                                 size_t(2) << 20, true, low_res);
+        check(pl.reserve_bytes == 1 * kGiB && pl.want_bytes == 116 * kGiB && pl.want_bytes > p116.want_bytes,
+              "host_tier_plan: TQLLM_HOST_TIER_RESERVE=1.0 overrides oversized reserve on NemoChonk");
+        const HostTierEnv hi_res = parse_host_tier_env("auto", "32", "nemochonk");
+        const auto ph = nemochonk_plan_host_tier(host_avail, host_total, 212 * kGiB, 212 * kGiB, 1, 1, 8 * chunk, chunk,
+                                                 size_t(2) << 20, true, hi_res);
+        check(ph.reserve_bytes == 32 * kGiB && ph.want_bytes == 88 * kGiB,
+              "host_tier_plan: TQLLM_HOST_TIER_RESERVE=32 raises reserve in auto mode on NemoChonk");
+        // Split-time tier estimate honors TQLLM_HOST_TIER and TQLLM_HOST_TIER_RESERVE for spill classification.
+        const size_t est_hi = nemochonk_est_host_tier_bytes(120 * kGiB, 0.88, parse_host_tier_env("auto", "64", "nemochonk"));
+        check(est_hi == 56 * kGiB && host_tier_partial_ram(est_hi, 100 * kGiB, 20 * kGiB),
+              "est_host_tier_bytes: large reserve reduces estimate and classifies 76% coverage as NVMe spill");
+        check(nemochonk_est_host_tier_bytes(120 * kGiB, 0.88, parse_host_tier_env("116", "1.0", "nemochonk")) == 116 * kGiB &&
+              nemochonk_est_host_tier_bytes(120 * kGiB, 0.88, parse_host_tier_env("off", "auto", "nemochonk")) == 0u &&
+              nemochonk_est_host_tier_bytes(120 * kGiB, 0.88, parse_host_tier_env("auto", "128", "nemochonk")) == 0u,
+              "est_host_tier_bytes: handles CapGiB + reserve, off, and reserve >= host_avail without underflow");
     }
 
     check(nemochonk_heavy_ram_offload(16 * kGiB, 53 * kGiB),
@@ -1708,6 +1728,15 @@ int main() {
         check(nemochonk_host_tier_attach_reserve(kRes64, kChunkSz, false, 0, 2, std::numeric_limits<size_t>::max()) ==
                   std::numeric_limits<size_t>::max(),
               "attach_reserve: saturates cleanly on huge local_ranks");
+        constexpr size_t kRes1 = size_t(1) << 30;
+        check(nemochonk_host_tier_attach_reserve(kRes1, kChunkSz, false, 0, 2, 3, /*explicit_reserve=*/true) == kRes1,
+              "attach_reserve: explicit_reserve honors 1 GiB override on 3-GPU final rank");
+        check(nemochonk_host_tier_attach_reserve(kRes1, kChunkSz, false, 1, 2, 3, /*explicit_reserve=*/true) ==
+                  kRes1 + 3u * kChunkSz,
+              "attach_reserve: explicit_reserve preserves downstream rank headroom on 3-GPU");
+        check(nemochonk_host_tier_attach_reserve(kRes1, kChunkSz, true, 0, 2, 3, /*explicit_reserve=*/true) ==
+                  kRes1 + kChunkSz,
+              "attach_reserve: explicit_reserve keeps 1-chunk post-first-fit hysteresis");
     }
 
     {
