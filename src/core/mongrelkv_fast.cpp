@@ -1121,19 +1121,15 @@ mk_status_t mkkv_parse_headers(
 
     size_t eff_blob = 0u;
     size_t eff_decoded = 0u;
+    if (const mk_status_t lst = mk_resolve_max_page_bytes(&eff_blob); lst != MK_OK) return lst;
+    if (const mk_status_t lst = mk_resolve_max_decoded_bytes(&eff_decoded); lst != MK_OK) return lst;
     if (max_blob_bytes > 0u) {
         if (max_blob_bytes > MK_HARD_MAX_PAGE_BYTES) return MK_ERR_SIZE_LIMIT;
         eff_blob = max_blob_bytes;
-    } else {
-        const mk_status_t lst = mk_resolve_max_page_bytes(&eff_blob);
-        if (lst != MK_OK) return lst;
     }
     if (max_decoded_bytes > 0u) {
         if (max_decoded_bytes > MK_HARD_MAX_DECODED_BYTES) return MK_ERR_SIZE_LIMIT;
         eff_decoded = max_decoded_bytes;
-    } else {
-        const mk_status_t lst = mk_resolve_max_decoded_bytes(&eff_decoded);
-        if (lst != MK_OK) return lst;
     }
 
     if (len > eff_blob) {
@@ -1206,10 +1202,22 @@ mk_status_t mkkv_parse_headers(
                                   ? MK_MKKV_V1_LAYER_DESC_BYTES
                                   : MK_MKKV_V2_LAYER_DESC_BYTES;
 
+    auto fail_truncated_or_limit = [&]() -> mk_status_t {
+        if (expanded_fp32_bytes > static_cast<uint64_t>(eff_decoded)) {
+            if (out_limit_info) {
+                out_limit_info->required_bytes = expanded_fp32_bytes;
+                out_limit_info->limit_bytes = static_cast<uint64_t>(eff_decoded);
+                out_limit_info->decoded_exceeded = true;
+            }
+            return MK_ERR_SIZE_LIMIT;
+        }
+        return MK_ERR_TRUNCATED;
+    };
+
     uint16_t prev_lid = 0u;
     for (size_t i = 0; i < exp_count; ++i) {
         size_t desc_end = 0u;
-        if (!add_size(pos, desc_bytes, desc_end) || desc_end > len) return MK_ERR_TRUNCATED;
+        if (!add_size(pos, desc_bytes, desc_end) || desc_end > len) return fail_truncated_or_limit();
         const uint8_t * d = data + pos;
         pos = desc_end;
 
@@ -1273,28 +1281,26 @@ mk_status_t mkkv_parse_headers(
         lv.n_elems = n_el;
 
         size_t end_off = 0u;
-        if (!add_size(pos, exp_dlen, end_off) || end_off > len) return MK_ERR_TRUNCATED;
+        if (!add_size(pos, exp_dlen, end_off) || end_off > len) return fail_truncated_or_limit();
         lv.k_data = data + pos;
         lv.k_data_len = exp_dlen;
         pos = end_off;
 
-        if (!add_size(pos, exp_dlen, end_off) || end_off > len) return MK_ERR_TRUNCATED;
+        if (!add_size(pos, exp_dlen, end_off) || end_off > len) return fail_truncated_or_limit();
         lv.v_data = data + pos;
         lv.v_data_len = exp_dlen;
         pos = end_off;
 
-        if (!add_size(pos, exp_slen, end_off) || end_off > len) return MK_ERR_TRUNCATED;
+        if (!add_size(pos, exp_slen, end_off) || end_off > len) return fail_truncated_or_limit();
         lv.k_scales_f16 = (exp_slen > 0u) ? (data + pos) : nullptr;
         lv.k_scales_len = exp_slen;
         pos = end_off;
 
-        if (!add_size(pos, exp_slen, end_off) || end_off > len) return MK_ERR_TRUNCATED;
+        if (!add_size(pos, exp_slen, end_off) || end_off > len) return fail_truncated_or_limit();
         lv.v_scales_f16 = (exp_slen > 0u) ? (data + pos) : nullptr;
         lv.v_scales_len = exp_slen;
         pos = end_off;
     }
-
-    if (pos != len) return MK_ERR_TRAILING_BYTES;
 
     if (expanded_fp32_bytes > static_cast<uint64_t>(eff_decoded)) {
         if (out_limit_info) {
@@ -1304,6 +1310,7 @@ mk_status_t mkkv_parse_headers(
         }
         return MK_ERR_SIZE_LIMIT;
     }
+    if (pos != len) return MK_ERR_TRAILING_BYTES;
 
     out.version = version;
     out.scope = scope;

@@ -943,6 +943,7 @@ MongrelKvError load_and_verify_mongrel_kv(
                 pol.expected_prefix_token_sha256 = config.expected_prefix_token_sha256.c_str();
             }
             pol.is_hybrid_page = is_hybrid ? 1 : 0;
+            pol.max_page_bytes = eff_blob_limit;
 
             MkManifestGuard mguard;
             const mk_status_t bundle_st = mk_verify_manifest_bundle(
@@ -1366,7 +1367,9 @@ MongrelKvError encode_mkkv_page(
     uint16_t n_kv_heads,
     const std::vector<MkkvExportLayer> & layers,
     bool strict_bolt_geometry,
-    std::vector<uint8_t> & out_bytes) {
+    std::vector<uint8_t> & out_bytes,
+    const MongrelKvResolvedLimits & limits,
+    bool inline_target) {
     out_bytes.clear();
     if (layers.empty()) {
         return MongrelKvError::make(MongrelKvErrorKind::Validation, "mongrel_kv_invalid",
@@ -1376,8 +1379,21 @@ MongrelKvError encode_mkkv_page(
     if (scope_id > static_cast<uint8_t>(MK_SCOPE_GENERIC_GLOBAL)) {
         return map_mk_error(MK_ERR_BAD_HEADER, "MKKV encode failed");
     }
-    MongrelKvResolvedLimits limits{};
-    if (auto lerr = mongrelkv_resolve_effective_limits(MongrelKvConfig{}, limits); !lerr.ok()) return lerr;
+    const size_t target_blob_bytes = inline_target ? limits.inline_bytes : limits.disk_bytes;
+    const MongrelKvLimitSource target_blob_source = inline_target ? limits.inline_source : limits.disk_source;
+    if (target_blob_bytes == 0u || target_blob_bytes > kMongrelKvHardMaxPageBytes) {
+        return MongrelKvError::make(MongrelKvErrorKind::Validation, "mongrel_kv_invalid",
+                                    std::string(inline_target ? "max_inline_bytes" : "--mongrel-kv-max-page-bytes") +
+                                        " must be between 1 and " + std::to_string(kMongrelKvHardMaxPageBytes));
+    }
+    if (limits.decoded_bytes == 0u || limits.decoded_bytes > kMongrelKvHardMaxDecodedBytes) {
+        return MongrelKvError::make(MongrelKvErrorKind::Validation, "mongrel_kv_invalid",
+                                    "max_decoded_bytes must be between 1 and " +
+                                        std::to_string(kMongrelKvHardMaxDecodedBytes));
+    }
+    size_t unused_env_blob = 0u, unused_env_dec = 0u;
+    if (auto lerr = mongrelkv_resolve_max_blob_bytes(unused_env_blob); !lerr.ok()) return lerr;
+    if (auto lerr = mongrelkv_resolve_max_decoded_bytes(unused_env_dec); !lerr.ok()) return lerr;
 
     std::vector<mk_mkkv_layer_input_t> inputs(layers.size());
     for (size_t i = 0; i < layers.size(); ++i) {
@@ -1411,9 +1427,9 @@ MongrelKvError encode_mkkv_page(
         inputs.data(), inputs.size(), strict_bolt_geometry ? 1 : 0,
         &total_wire_bytes, &total_decoded_fp32);
     if (mst != MK_OK) return map_mk_error(mst, "MKKV encode failed");
-    if (total_wire_bytes > static_cast<uint64_t>(limits.disk_bytes)) {
-        mk_fast::MongrelKvLimitInfo lim{total_wire_bytes, static_cast<uint64_t>(limits.disk_bytes),
-                                        false, true, limits.disk_source};
+    if (total_wire_bytes > static_cast<uint64_t>(target_blob_bytes)) {
+        mk_fast::MongrelKvLimitInfo lim{total_wire_bytes, static_cast<uint64_t>(target_blob_bytes),
+                                        false, true, target_blob_source};
         return mk_fast::format_limit_error("MKKV", lim, MK_ERR_SIZE_LIMIT, "MKKV encode failed");
     }
     if (total_decoded_fp32 > static_cast<uint64_t>(limits.decoded_bytes)) {
@@ -1425,14 +1441,36 @@ MongrelKvError encode_mkkv_page(
     uint8_t * raw = nullptr;
     size_t len = 0;
     const mk_status_t st = version2_mixed
-                               ? mk_mkkv_encode_v2(scope, n_tokens, n_kv_heads, inputs.data(), inputs.size(),
-                                                   strict_bolt_geometry ? 1 : 0, &raw, &len)
-                               : mk_mkkv_encode_v1(scope, to_c_quant(v1_quant), n_tokens, n_kv_heads, inputs.data(),
-                                                   inputs.size(), strict_bolt_geometry ? 1 : 0, &raw, &len);
+                               ? mk_mkkv_encode_v2_bounded(
+                                     scope, n_tokens, n_kv_heads, inputs.data(), inputs.size(),
+                                     strict_bolt_geometry ? 1 : 0, target_blob_bytes, limits.decoded_bytes, &raw, &len)
+                               : mk_mkkv_encode_v1_bounded(
+                                     scope, to_c_quant(v1_quant), n_tokens, n_kv_heads, inputs.data(), inputs.size(),
+                                     strict_bolt_geometry ? 1 : 0, target_blob_bytes, limits.decoded_bytes, &raw, &len);
     std::unique_ptr<void, MkFreeDeleter> guard(raw);
     if (st != MK_OK) return map_mk_error(st, "MKKV encode failed");
     out_bytes.assign(raw, raw + len);
     return MongrelKvError::success();
+}
+
+MongrelKvError encode_mkkv_page(
+    uint8_t scope_id,
+    bool version2_mixed,
+    MongrelKvQuant v1_quant,
+    uint32_t n_tokens,
+    uint16_t n_kv_heads,
+    const std::vector<MkkvExportLayer> & layers,
+    bool strict_bolt_geometry,
+    std::vector<uint8_t> & out_bytes,
+    const MongrelKvConfig * config,
+    bool inline_target) {
+    out_bytes.clear();
+    MongrelKvResolvedLimits limits{};
+    if (auto lerr = mongrelkv_resolve_effective_limits(config ? *config : MongrelKvConfig{}, limits); !lerr.ok()) {
+        return lerr;
+    }
+    return encode_mkkv_page(scope_id, version2_mixed, v1_quant, n_tokens, n_kv_heads,
+                            layers, strict_bolt_geometry, out_bytes, limits, inline_target);
 }
 
 MongrelKvError plan_mhsp_hydration(

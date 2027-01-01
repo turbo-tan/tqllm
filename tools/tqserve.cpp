@@ -1370,8 +1370,11 @@ int main(int argc, char ** argv) {
                         } else if (!eerr.empty()) {
                             status = 400; body = tqserve::json_error(eerr);
                         } else if (!spec.output_path.empty()) {
+                            const size_t disk_cap = spec.opts.limits ? spec.opts.limits->disk_bytes : 0u;
+                            const auto disk_src = spec.opts.limits ? spec.opts.limits->disk_source
+                                                                   : tqllm::MongrelKvLimitSource::Default;
                             const std::string werr = tqserve::mongrelkv_write_confined_page(
-                                mk_cfg.allowed_page_dirs.front(), spec.output_path, wire, &mk_host_cache);
+                                mk_cfg.allowed_page_dirs.front(), spec.output_path, wire, &mk_host_cache, disk_cap, disk_src);
                             if (!werr.empty()) { status = 400; body = tqserve::json_error(werr); }
                             else {
                                 const std::string sha = tqllm::mongrelkv_sha256_hex(wire.data(), wire.size());

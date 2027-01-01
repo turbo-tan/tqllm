@@ -568,6 +568,7 @@ typedef struct mk_bundle_policy {
     uint64_t       min_transaction_generation;
     int            check_valid_ts;
     int64_t        current_unix_ts;
+    size_t         max_page_bytes; /* 0 => resolve MONGRELKV_MAX_BLOB_BYTES / MK_MAX_PAGE_BYTES */
 } mk_bundle_policy_t;
 
 /* Optional low-level primitive expectations for mk_verify_page_security().
@@ -677,6 +678,9 @@ MK_API mk_status_t mk_mkkv_measure_encoded_sizes(
     uint64_t *out_wire_bytes, uint64_t *out_decoded_fp32_bytes);
 MK_API mk_status_t mk_mkkv_parse(
     const uint8_t *data, size_t len, int strict_bolt_geometry, mk_mkkv_page_t *out);
+MK_API mk_status_t mk_mkkv_parse_bounded(
+    const uint8_t *data, size_t len, int strict_bolt_geometry,
+    size_t max_page_bytes, size_t max_decoded_bytes, mk_mkkv_page_t *out);
 MK_API void        mk_mkkv_page_free(mk_mkkv_page_t *page);
 MK_API mk_status_t mk_mkkv_dequantize_tensor(
     const uint8_t *data, size_t data_len,
@@ -694,11 +698,25 @@ MK_API mk_status_t mk_mkkv_encode_v1(
     uint32_t n_tokens, uint16_t n_kv_heads,
     const mk_mkkv_layer_input_t *layers, size_t n_layers,
     int strict_bolt_geometry, uint8_t **out_bytes, size_t *out_len);
+MK_API mk_status_t mk_mkkv_encode_v1_bounded(
+    mk_mkkv_scope_t scope, mk_mkkv_quant_t quant,
+    uint32_t n_tokens, uint16_t n_kv_heads,
+    const mk_mkkv_layer_input_t *layers, size_t n_layers,
+    int strict_bolt_geometry,
+    size_t max_page_bytes, size_t max_decoded_bytes,
+    uint8_t **out_bytes, size_t *out_len);
 MK_API mk_status_t mk_mkkv_encode_v2(
     mk_mkkv_scope_t scope,
     uint32_t n_tokens, uint16_t n_kv_heads,
     const mk_mkkv_layer_input_t *layers, size_t n_layers,
     int strict_bolt_geometry, uint8_t **out_bytes, size_t *out_len);
+MK_API mk_status_t mk_mkkv_encode_v2_bounded(
+    mk_mkkv_scope_t scope,
+    uint32_t n_tokens, uint16_t n_kv_heads,
+    const mk_mkkv_layer_input_t *layers, size_t n_layers,
+    int strict_bolt_geometry,
+    size_t max_page_bytes, size_t max_decoded_bytes,
+    uint8_t **out_bytes, size_t *out_len);
 
 /* Shared hybrid envelope, recurrent-state, and attention KV helpers */
 MK_API mk_status_t mk_hybrid_envelope_decode(
@@ -3338,6 +3356,9 @@ MK_API mk_status_t mk_verify_manifest_bundle(
     if (has_raw_sidecar && raw_bytes == NULL && raw_len > 0u) {
         return MK_ERR_INVALID_ARG;
     }
+    if (policy->max_page_bytes > MK_HARD_MAX_PAGE_BYTES) {
+        return MK_ERR_SIZE_LIMIT;
+    }
 
     if (policy->check_crc32) {
         if (mk_crc32(page_bytes, page_len) != policy->expected_crc32) {
@@ -3358,7 +3379,8 @@ MK_API mk_status_t mk_verify_manifest_bundle(
     /* Binary hybrid envelope verification when policy->is_hybrid_page != 0 (spec/SECURITY.md §2). */
     if (policy->is_hybrid_page) {
         uint8_t exp_d[MK_FINGERPRINT_BYTES];
-        st = mk_hybrid_envelope_decode(page_bytes, page_len, &hyb_env);
+        st = mk_hybrid_envelope_decode_bounded(
+            page_bytes, page_len, policy->max_page_bytes, &hyb_env);
         if (st != MK_OK) {
             return st;
         }
@@ -4359,8 +4381,10 @@ MK_API void mk_mkkv_page_free(mk_mkkv_page_t *page) {
     memset(page, 0, sizeof(*page));
 }
 
-MK_API mk_status_t mk_mkkv_parse(
-    const uint8_t *data, size_t len, int strict_bolt_geometry, mk_mkkv_page_t *out) {
+MK_API mk_status_t mk_mkkv_parse_bounded(
+    const uint8_t *data, size_t len, int strict_bolt_geometry,
+    size_t explicit_max_page_bytes, size_t explicit_max_decoded_bytes,
+    mk_mkkv_page_t *out) {
     uint16_t version, group_size, n_kv_heads, n_layers, flags;
     uint8_t scope_byte, quant_byte;
     uint32_t n_tokens;
@@ -4384,7 +4408,8 @@ MK_API mk_status_t mk_mkkv_parse(
     if (data == NULL || out == NULL) {
         return MK_ERR_INVALID_ARG;
     }
-    st = mk_resolve_effective_limits(0u, 0u, &max_page_bytes, &max_decoded_bytes);
+    st = mk_resolve_effective_limits(explicit_max_page_bytes, explicit_max_decoded_bytes,
+                                     &max_page_bytes, &max_decoded_bytes);
     if (st != MK_OK) {
         return st;
     }
@@ -4477,7 +4502,8 @@ MK_API mk_status_t mk_mkkv_parse(
 
         if (!mk_add_size(pos, desc_bytes, &desc_end) || desc_end > len) {
             free(layers);
-            return MK_ERR_TRUNCATED;
+            return (expanded_fp32_bytes > (uint64_t)max_decoded_bytes)
+                       ? MK_ERR_SIZE_LIMIT : MK_ERR_TRUNCATED;
         }
         d = data + pos;
         pos = desc_end;
@@ -4572,7 +4598,8 @@ MK_API mk_status_t mk_mkkv_parse(
 
         if (!mk_add_size(pos, exp_dlen, &end_off) || end_off > len) {
             free(layers);
-            return MK_ERR_TRUNCATED;
+            return (expanded_fp32_bytes > (uint64_t)max_decoded_bytes)
+                       ? MK_ERR_SIZE_LIMIT : MK_ERR_TRUNCATED;
         }
         layers[i].k_data = data + pos;
         layers[i].k_data_len = exp_dlen;
@@ -4580,7 +4607,8 @@ MK_API mk_status_t mk_mkkv_parse(
 
         if (!mk_add_size(pos, exp_dlen, &end_off) || end_off > len) {
             free(layers);
-            return MK_ERR_TRUNCATED;
+            return (expanded_fp32_bytes > (uint64_t)max_decoded_bytes)
+                       ? MK_ERR_SIZE_LIMIT : MK_ERR_TRUNCATED;
         }
         layers[i].v_data = data + pos;
         layers[i].v_data_len = exp_dlen;
@@ -4588,7 +4616,8 @@ MK_API mk_status_t mk_mkkv_parse(
 
         if (!mk_add_size(pos, exp_slen, &end_off) || end_off > len) {
             free(layers);
-            return MK_ERR_TRUNCATED;
+            return (expanded_fp32_bytes > (uint64_t)max_decoded_bytes)
+                       ? MK_ERR_SIZE_LIMIT : MK_ERR_TRUNCATED;
         }
         layers[i].k_scales_f16 = (exp_slen > 0u) ? (data + pos) : NULL;
         layers[i].k_scales_len = exp_slen;
@@ -4596,20 +4625,21 @@ MK_API mk_status_t mk_mkkv_parse(
 
         if (!mk_add_size(pos, exp_slen, &end_off) || end_off > len) {
             free(layers);
-            return MK_ERR_TRUNCATED;
+            return (expanded_fp32_bytes > (uint64_t)max_decoded_bytes)
+                       ? MK_ERR_SIZE_LIMIT : MK_ERR_TRUNCATED;
         }
         layers[i].v_scales_f16 = (exp_slen > 0u) ? (data + pos) : NULL;
         layers[i].v_scales_len = exp_slen;
         pos = end_off;
     }
 
-    if (pos != len) {
-        free(layers);
-        return MK_ERR_TRAILING_BYTES;
-    }
     if (expanded_fp32_bytes > (uint64_t)max_decoded_bytes) {
         free(layers);
         return MK_ERR_SIZE_LIMIT;
+    }
+    if (pos != len) {
+        free(layers);
+        return MK_ERR_TRAILING_BYTES;
     }
     for (i = 0u; i < exp_count; ++i) {
         st = mk_mkkv_validate_finite_tensor(layers[i].k_data, layers[i].k_data_len,
@@ -4638,6 +4668,11 @@ MK_API mk_status_t mk_mkkv_parse(
     out->is_mixed_v2 = (version == MK_MKKV_VERSION_V2) ? 1u : 0u;
     out->layers = layers;
     return MK_OK;
+}
+
+MK_API mk_status_t mk_mkkv_parse(
+    const uint8_t *data, size_t len, int strict_bolt_geometry, mk_mkkv_page_t *out) {
+    return mk_mkkv_parse_bounded(data, len, strict_bolt_geometry, 0u, 0u, out);
 }
 
 MK_API mk_status_t mk_mkkv_dequantize_tensor(
@@ -4779,11 +4814,13 @@ MK_API mk_status_t mk_mkkv_dequantize_layer(
                                      lv->quant, (size_t)n_el, out_v);
 }
 
-MK_API mk_status_t mk_mkkv_quantize_tensor(
+static mk_status_t mk_mkkv_quantize_tensor_bounded(
     const float *values, size_t n_elements, mk_mkkv_quant_t quant,
+    size_t explicit_max_page_bytes,
     uint8_t **out_data, size_t *out_data_len,
     uint8_t **out_scales, size_t *out_scales_len) {
     size_t max_page_bytes = 0u;
+    size_t unused_decoded = 0u;
     mk_status_t lim_st;
     if (out_data != NULL) { *out_data = NULL; }
     if (out_data_len != NULL) { *out_data_len = 0u; }
@@ -4793,7 +4830,8 @@ MK_API mk_status_t mk_mkkv_quantize_tensor(
         out_scales == NULL || out_scales_len == NULL) {
         return MK_ERR_INVALID_ARG;
     }
-    lim_st = mk_resolve_max_page_bytes(&max_page_bytes);
+    lim_st = mk_resolve_effective_limits(explicit_max_page_bytes, 0u,
+                                         &max_page_bytes, &unused_decoded);
     if (lim_st != MK_OK) {
         return lim_st;
     }
@@ -4924,6 +4962,14 @@ MK_API mk_status_t mk_mkkv_quantize_tensor(
     }
 }
 
+MK_API mk_status_t mk_mkkv_quantize_tensor(
+    const float *values, size_t n_elements, mk_mkkv_quant_t quant,
+    uint8_t **out_data, size_t *out_data_len,
+    uint8_t **out_scales, size_t *out_scales_len) {
+    return mk_mkkv_quantize_tensor_bounded(
+        values, n_elements, quant, 0u, out_data, out_data_len, out_scales, out_scales_len);
+}
+
 MK_API mk_status_t mk_mkkv_measure_encoded_sizes(
     uint16_t version, mk_mkkv_scope_t scope, mk_mkkv_quant_t page_quant,
     uint32_t n_tokens, uint16_t n_kv_heads,
@@ -5021,7 +5067,9 @@ static mk_status_t mk_mkkv_encode_impl(
     uint16_t version, mk_mkkv_scope_t scope, mk_mkkv_quant_t page_quant,
     uint32_t n_tokens, uint16_t n_kv_heads,
     const mk_mkkv_layer_input_t *layers, size_t n_layers,
-    int strict_bolt_geometry, uint8_t **out_bytes, size_t *out_len) {
+    int strict_bolt_geometry,
+    size_t explicit_max_page_bytes, size_t explicit_max_decoded_bytes,
+    uint8_t **out_bytes, size_t *out_len) {
     mk_buf_t out;
     uint64_t total_wire_bytes = 0u;
     uint64_t expanded_fp32_bytes = 0u;
@@ -5035,7 +5083,8 @@ static mk_status_t mk_mkkv_encode_impl(
     if (layers == NULL || out_bytes == NULL || out_len == NULL) {
         return MK_ERR_INVALID_ARG;
     }
-    st = mk_resolve_effective_limits(0u, 0u, &max_page_bytes, &max_decoded_bytes);
+    st = mk_resolve_effective_limits(explicit_max_page_bytes, explicit_max_decoded_bytes,
+                                     &max_page_bytes, &max_decoded_bytes);
     if (st != MK_OK) {
         return st;
     }
@@ -5089,9 +5138,11 @@ static mk_status_t mk_mkkv_encode_impl(
             free(out.data);
             return st;
         }
-        st = mk_mkkv_quantize_tensor(li->k_f32, n_el, lq, &kd, &kd_len, &ks, &ks_len);
+        st = mk_mkkv_quantize_tensor_bounded(li->k_f32, n_el, lq, max_page_bytes,
+                                             &kd, &kd_len, &ks, &ks_len);
         if (st == MK_OK) {
-            st = mk_mkkv_quantize_tensor(li->v_f32, n_el, lq, &vd, &vd_len, &vs, &vs_len);
+            st = mk_mkkv_quantize_tensor_bounded(li->v_f32, n_el, lq, max_page_bytes,
+                                                 &vd, &vd_len, &vs, &vs_len);
         }
         if (st == MK_OK) {
             st = mk_buf_push_u16(&out, li->layer_id);
@@ -5125,9 +5176,26 @@ static mk_status_t mk_mkkv_encode_impl(
         }
     }
 
+    if (out.len > max_page_bytes) {
+        free(out.data);
+        return MK_ERR_SIZE_LIMIT;
+    }
+
     *out_bytes = out.data;
     *out_len = out.len;
     return MK_OK;
+}
+
+MK_API mk_status_t mk_mkkv_encode_v1_bounded(
+    mk_mkkv_scope_t scope, mk_mkkv_quant_t quant,
+    uint32_t n_tokens, uint16_t n_kv_heads,
+    const mk_mkkv_layer_input_t *layers, size_t n_layers,
+    int strict_bolt_geometry,
+    size_t max_page_bytes, size_t max_decoded_bytes,
+    uint8_t **out_bytes, size_t *out_len) {
+    return mk_mkkv_encode_impl(MK_MKKV_VERSION_V1, scope, quant, n_tokens, n_kv_heads,
+                               layers, n_layers, strict_bolt_geometry,
+                               max_page_bytes, max_decoded_bytes, out_bytes, out_len);
 }
 
 MK_API mk_status_t mk_mkkv_encode_v1(
@@ -5135,8 +5203,21 @@ MK_API mk_status_t mk_mkkv_encode_v1(
     uint32_t n_tokens, uint16_t n_kv_heads,
     const mk_mkkv_layer_input_t *layers, size_t n_layers,
     int strict_bolt_geometry, uint8_t **out_bytes, size_t *out_len) {
-    return mk_mkkv_encode_impl(MK_MKKV_VERSION_V1, scope, quant, n_tokens, n_kv_heads,
-                               layers, n_layers, strict_bolt_geometry, out_bytes, out_len);
+    return mk_mkkv_encode_v1_bounded(scope, quant, n_tokens, n_kv_heads,
+                                     layers, n_layers, strict_bolt_geometry,
+                                     0u, 0u, out_bytes, out_len);
+}
+
+MK_API mk_status_t mk_mkkv_encode_v2_bounded(
+    mk_mkkv_scope_t scope,
+    uint32_t n_tokens, uint16_t n_kv_heads,
+    const mk_mkkv_layer_input_t *layers, size_t n_layers,
+    int strict_bolt_geometry,
+    size_t max_page_bytes, size_t max_decoded_bytes,
+    uint8_t **out_bytes, size_t *out_len) {
+    return mk_mkkv_encode_impl(MK_MKKV_VERSION_V2, scope, MK_MKKV_QUANT_BF16, n_tokens, n_kv_heads,
+                               layers, n_layers, strict_bolt_geometry,
+                               max_page_bytes, max_decoded_bytes, out_bytes, out_len);
 }
 
 MK_API mk_status_t mk_mkkv_encode_v2(
@@ -5144,8 +5225,9 @@ MK_API mk_status_t mk_mkkv_encode_v2(
     uint32_t n_tokens, uint16_t n_kv_heads,
     const mk_mkkv_layer_input_t *layers, size_t n_layers,
     int strict_bolt_geometry, uint8_t **out_bytes, size_t *out_len) {
-    return mk_mkkv_encode_impl(MK_MKKV_VERSION_V2, scope, MK_MKKV_QUANT_BF16, n_tokens, n_kv_heads,
-                               layers, n_layers, strict_bolt_geometry, out_bytes, out_len);
+    return mk_mkkv_encode_v2_bounded(scope, n_tokens, n_kv_heads,
+                                     layers, n_layers, strict_bolt_geometry,
+                                     0u, 0u, out_bytes, out_len);
 }
 
 /* ----------------------------------------------------------------------------

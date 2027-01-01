@@ -94,11 +94,6 @@ inline void mongrelkv_secure_wipe(void * ptr, size_t len) noexcept {
 }
 #endif
 
-struct MongrelKvExportOptions {
-    MongrelKvQuant quant = MongrelKvQuant::Int4Group32;
-    bool global_only = true;
-};
-
 // Attribution for which policy layer determined an effective MongrelKV byte ceiling.
 enum class MongrelKvLimitSource : uint8_t {
     Default = 0,
@@ -115,6 +110,13 @@ struct MongrelKvResolvedLimits {
     MongrelKvLimitSource disk_source = MongrelKvLimitSource::Default;
     MongrelKvLimitSource inline_source = MongrelKvLimitSource::Default;
     MongrelKvLimitSource decoded_source = MongrelKvLimitSource::Default;
+};
+
+struct MongrelKvExportOptions {
+    MongrelKvQuant quant = MongrelKvQuant::Int4Group32;
+    bool global_only = true;
+    bool inline_target = false;
+    std::optional<MongrelKvResolvedLimits> limits;
 };
 
 // Process-level fail-closed MongrelKV configuration.
@@ -495,7 +497,21 @@ MongrelKvError encode_mkkv_page(
     uint16_t n_kv_heads,
     const std::vector<MkkvExportLayer> & layers,
     bool strict_bolt_geometry,
-    std::vector<uint8_t> & out_bytes);
+    std::vector<uint8_t> & out_bytes,
+    const MongrelKvConfig * config = nullptr,
+    bool inline_target = false);
+
+MongrelKvError encode_mkkv_page(
+    uint8_t scope_id,
+    bool version2_mixed,
+    MongrelKvQuant v1_quant,
+    uint32_t n_tokens,
+    uint16_t n_kv_heads,
+    const std::vector<MkkvExportLayer> & layers,
+    bool strict_bolt_geometry,
+    std::vector<uint8_t> & out_bytes,
+    const MongrelKvResolvedLimits & limits,
+    bool inline_target = false);
 
 // ---- Hybrid MHSP (Qwen4Exp / Flash-Next: GDN + QSA + Indexer + PLE) ----
 

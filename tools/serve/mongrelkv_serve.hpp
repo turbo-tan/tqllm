@@ -772,11 +772,46 @@ inline std::string mongrelkv_write_confined_page(
     const std::string & allowed_dir,
     const std::string & filename,
     const std::vector<uint8_t> & bytes,
-    tqllm::MongrelKvHostCache * host_cache = nullptr) {
+    tqllm::MongrelKvHostCache * host_cache = nullptr,
+    size_t max_bytes = 0u,
+    tqllm::MongrelKvLimitSource limit_source = tqllm::MongrelKvLimitSource::ConfigDisk) {
     if (!mongrelkv_valid_export_filename(filename)) {
         return "mongrel_kv_invalid: output_path must be a simple filename (alphanumeric, '_', '-', '.')";
     }
     if (bytes.empty()) return "mongrel_kv_invalid: exported page is empty";
+    size_t eff_max = 0u;
+    bool env_used = false;
+    if (const auto lerr = tqllm::mongrelkv_resolve_max_blob_bytes(eff_max, &env_used); !lerr.ok()) {
+        return lerr.code + ": " + lerr.message;
+    }
+    tqllm::MongrelKvLimitSource eff_source = env_used ? tqllm::MongrelKvLimitSource::Env
+                                                      : tqllm::MongrelKvLimitSource::Default;
+    if (max_bytes > 0u) {
+        if (max_bytes > tqllm::kMongrelKvHardMaxPageBytes) {
+            return "mongrel_kv_invalid: --mongrel-kv-max-page-bytes must be between 1 and " +
+                   std::to_string(tqllm::kMongrelKvHardMaxPageBytes);
+        }
+        eff_max = max_bytes;
+        eff_source = limit_source;
+    }
+    if (bytes.size() > eff_max) {
+        std::string msg = "mongrel_kv_security_error: MongrelKV disk wire blob size " +
+                          std::to_string(bytes.size()) + " exceeds " + std::to_string(eff_max) + " bytes";
+        if (bytes.size() > tqllm::kMongrelKvHardMaxPageBytes) {
+            msg += " (exceeds hard maximum " + std::to_string(tqllm::kMongrelKvHardMaxPageBytes) +
+                   " bytes; increasing the configurable limit cannot help)";
+        } else if (eff_source == tqllm::MongrelKvLimitSource::ConfigDisk) {
+            msg += " (set --mongrel-kv-max-page-bytes to at least " + std::to_string(bytes.size()) + ")";
+        } else if (eff_source == tqllm::MongrelKvLimitSource::ConfigInline) {
+            msg += " (set max_inline_bytes to at least " + std::to_string(bytes.size()) + ")";
+        } else if (eff_source == tqllm::MongrelKvLimitSource::Env ||
+                   eff_source == tqllm::MongrelKvLimitSource::Default) {
+            msg += " (set MONGRELKV_MAX_BLOB_BYTES to at least " + std::to_string(bytes.size()) + ")";
+        } else {
+            msg += " (raise the configured blob ceiling to at least " + std::to_string(bytes.size()) + ")";
+        }
+        return msg;
+    }
 #if !defined(_WIN32)
     struct stat st_root{};
     if (::lstat(allowed_dir.c_str(), &st_root) != 0 || !S_ISDIR(st_root.st_mode)) {
@@ -920,6 +955,12 @@ inline std::string mongrelkv_parse_export_request(
     } else if (!mk_cfg.allow_inline_pages) {
         return "mongrel_kv_disabled: handle export requires --allow-mongrel-kv-inline";
     }
+    tqllm::MongrelKvResolvedLimits resolved_limits{};
+    if (const auto lerr = tqllm::mongrelkv_resolve_effective_limits(mk_cfg, resolved_limits); !lerr.ok()) {
+        return lerr.code + ": " + lerr.message;
+    }
+    out.opts.inline_target = !to_disk;
+    out.opts.limits = resolved_limits;
 
     const auto * pids = root.get("prompt_ids");
     const auto * ptxt = root.get("prompt");

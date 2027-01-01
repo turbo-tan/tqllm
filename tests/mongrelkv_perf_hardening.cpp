@@ -1490,6 +1490,43 @@ void test_mongrelkv_perf_hardening() {
         CHECK(load_and_verify_mongrel_kv(c_strict, clr, cvp, &cache).ok(),
               "CHSP retry with exact printed max_decoded_bytes must succeed");
 
+        // (2b) Hybrid bundle verification must honor explicit effective blob limit over env/default
+        //      for BOTH MHSP and CHSP (mk_verify_manifest_bundle -> mk_hybrid_envelope_decode_bounded).
+        {
+            const size_t tight_env = std::min(mhsp_wire.size(), chsp_wire.size()) / 2u;
+            env_blob.set(std::to_string(tight_env).c_str());
+            MongrelKvConfig hi_hyb = icfg;
+            hi_hyb.max_inline_bytes = std::max(mhsp_wire.size(), chsp_wire.size()) + 64u;
+            hi_hyb.has_explicit_max_inline_bytes = true;
+            CHECK(load_and_verify_mongrel_kv(hi_hyb, mlr, mvp, &cache).ok(),
+                  "MHSP load_and_verify_mongrel_kv must succeed when explicit inline cap exceeds tight env");
+            CHECK(load_and_verify_mongrel_kv(hi_hyb, clr, cvp, &cache).ok(),
+                  "CHSP load_and_verify_mongrel_kv must succeed when explicit inline cap exceeds tight env");
+
+            mk_bundle_policy_t pol{};
+            pol.is_hybrid_page = 1;
+            CHECK(mk_verify_manifest_bundle(chsp_wire.data(), chsp_wire.size(), nullptr, 0u, nullptr, 0u, 0,
+                                            &pol, nullptr) == MK_ERR_SIZE_LIMIT,
+                  "mk_verify_manifest_bundle with max_page_bytes=0 must enforce tight env on hybrid page");
+            pol.max_page_bytes = chsp_wire.size();
+            CHECK(mk_verify_manifest_bundle(chsp_wire.data(), chsp_wire.size(), nullptr, 0u, nullptr, 0u, 0,
+                                            &pol, nullptr) == MK_OK,
+                  "mk_verify_manifest_bundle with explicit max_page_bytes must override tight env on CHSP");
+            pol.max_page_bytes = mhsp_wire.size();
+            CHECK(mk_verify_manifest_bundle(mhsp_wire.data(), mhsp_wire.size(), nullptr, 0u, nullptr, 0u, 0,
+                                            &pol, nullptr) == MK_OK,
+                  "mk_verify_manifest_bundle with explicit max_page_bytes must override tight env on MHSP");
+            env_blob.set(nullptr);
+            pol.max_page_bytes = chsp_wire.size() - 1u;
+            CHECK(mk_verify_manifest_bundle(chsp_wire.data(), chsp_wire.size(), nullptr, 0u, nullptr, 0u, 0,
+                                            &pol, nullptr) == MK_ERR_SIZE_LIMIT,
+                  "mk_verify_manifest_bundle with explicit max_page_bytes < page_len must fail closed");
+            pol.max_page_bytes = kMongrelKvHardMaxPageBytes + 1u;
+            CHECK(mk_verify_manifest_bundle(chsp_wire.data(), chsp_wire.size(), nullptr, 0u, nullptr, 0u, 0,
+                                            &pol, nullptr) == MK_ERR_SIZE_LIMIT,
+                  "mk_verify_manifest_bundle with max_page_bytes > hard max must fail closed");
+        }
+
         // (3) Inline wire + page-store + base64 + /props JSON.
         MongrelKvConfig inl_strict = icfg;
         inl_strict.max_inline_bytes = chsp_wire.size() - 1u;
@@ -1605,6 +1642,14 @@ void test_mongrelkv_perf_hardening() {
             env_blob.set(std::to_string(disk_env_req).c_str());
             CHECK(load_and_verify_mongrel_kv(dcfg_def, dlr, dvp, &cache).ok(),
                   "disk retry with exact printed MONGRELKV_MAX_BLOB_BYTES must succeed");
+            // Explicit CLI disk cap higher than tight env must also pass hybrid bundle verification on disk.
+            env_blob.set("256");
+            MongrelKvConfig dcfg_hi = MongrelKvConfig::disabled();
+            dcfg_hi.allowed_page_dirs.push_back(tmp_dir.string());
+            dcfg_hi.max_page_bytes = chsp_wire.size() + 64u;
+            dcfg_hi.has_explicit_max_page_bytes = true;
+            CHECK(load_and_verify_mongrel_kv(dcfg_hi, dlr, dvp, &cache).ok(),
+                  "disk CHSP load must succeed when explicit --mongrel-kv-max-page-bytes exceeds tight env");
             env_blob.set(nullptr);
             fs::remove_all(tmp_dir, ec);
         }

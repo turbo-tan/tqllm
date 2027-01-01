@@ -1453,9 +1453,11 @@ struct Gemma4Engine final : OneTokenEngine, MongrelKvInjector {
             }
             export_layers.push_back(std::move(el));
         }
-        const auto enc_err = encode_mkkv_page(
-            *scope_id_opt, /*version2_mixed=*/false, opts.quant, n_tokens, common_n_kv_heads,
-            export_layers, /*strict_bolt_geometry=*/false, out_bytes);
+        const auto enc_err = opts.limits.has_value()
+            ? encode_mkkv_page(*scope_id_opt, /*version2_mixed=*/false, opts.quant, n_tokens, common_n_kv_heads,
+                               export_layers, /*strict_bolt_geometry=*/false, out_bytes, *opts.limits, opts.inline_target)
+            : encode_mkkv_page(*scope_id_opt, /*version2_mixed=*/false, opts.quant, n_tokens, common_n_kv_heads,
+                               export_layers, /*strict_bolt_geometry=*/false, out_bytes, nullptr, opts.inline_target);
         if (!enc_err.ok()) return enc_err.code + ": " + enc_err.message;
         return {};
 #endif
