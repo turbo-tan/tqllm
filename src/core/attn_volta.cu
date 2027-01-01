@@ -32,7 +32,7 @@ struct Shape {
     static constexpr size_t OFF_K = size_t(MAXR) * QS * 2, OFF_V = OFF_K + size_t(TILE) * KS * 2, OFF_SC = OFF_V + size_t(TILE) * KS * 2;
     static constexpr size_t OFF_P = OFF_SC + size_t(MAXR) * SCS * 4, OFF_ST = OFF_P + size_t(MAXR) * PS * 2;
     static constexpr size_t OFF_RID = OFF_ST + 4 * size_t(MAXR) * 4, SMEM = OFF_RID + 16 * 16 * 4;
-    static_assert(SMEM <= 96 * 1024, "V100: 96 KB of shared memory per block");
+    static_assert(SMEM <= (MAXR > 32 ? size_t(96) : size_t(64)) * 1024, "V70 (48 rows): 96 KB, V75 (32 rows): 64 KB of shared memory per block");
     static_assert(size_t(MAXR) * OS * 4 <= OFF_SC, "output staging fits in the Q / K / V tiles");
     static_assert(OFF_K % 32 == 0 && OFF_V % 32 == 0 && OFF_SC % 32 == 0 && OFF_P % 32 == 0 && OFF_RID % 32 == 0, "WMMA alignment");
 };

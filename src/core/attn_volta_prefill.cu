@@ -30,7 +30,7 @@ struct Shape {
     static constexpr size_t OFF_T = size_t(ROWS) * QS * 2, OFF_SC = OFF_T + size_t(TILE) * KS * 2;
     static constexpr size_t OFF_P = OFF_SC + size_t(ROWS) * SCS * 4, OFF_ST = OFF_P + size_t(ROWS) * PS * 2;
     static constexpr size_t OFF_RID = OFF_ST + 4 * size_t(ROWS) * 4, SMEM = OFF_RID + 16 * 16 * 4;
-    static_assert(SMEM <= 96 * 1024, "V100: 96 KB of shared memory per block");
+    static_assert(SMEM <= (NW == 8 ? size_t(96) : size_t(64)) * 1024, "V70 (8 warps): 96 KB, V75 (4 warps): 64 KB of shared memory per block");
     static_assert(size_t(ROWS) * OS * 4 <= OFF_SC, "output staging fits in the Q / tile buffers");
     static_assert(OFF_T % 32 == 0 && OFF_SC % 32 == 0 && OFF_P % 32 == 0 && OFF_RID % 32 == 0, "WMMA alignment");
     static_assert(NW == 2 * MT, "Q K^T: two warps per m-tile (warp w: m-tile w / 2, key n-tiles 2 (w % 2) + {0, 1})");

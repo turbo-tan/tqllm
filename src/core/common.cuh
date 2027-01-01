@@ -70,6 +70,9 @@ inline size_t smem_optin() {
     const size_t o = smem_optin_override();
     return o ? std::min(o, size_t(optin)) : size_t(optin);
 }
+// Query rows of the Volta multi-query verify kernel (attn_volta.cu v70::Shape): 48 on a 96 KB device (V100), 32 on
+// Turing's 64 KB. One place for kv_attn256_fab.inc and kv_tq3_volta.cu.
+inline int volta_mq_max_rows() { return smem_optin() >= 71680 ? 48 : 32; }
 // A kernel's own __shared__ arrays (bytes per block) count toward the same limit as the dynamic part.
 template <class K> inline size_t own_smem(K kern) {
     cudaFuncAttributes fa{};
