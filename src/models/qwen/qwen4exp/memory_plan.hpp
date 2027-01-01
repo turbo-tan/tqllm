@@ -1437,4 +1437,72 @@ inline bool preload_partial_banks(bool unified_memory, bool has_tier, int tier_w
     return !unified_memory && (!has_tier || tier_warmed > 0) && !has_expert_profile;
 }
 
+struct HostTierCap {
+    bool pack_pin = true;
+    bool capped = false;
+    int64_t cap_mb = -1;       // -1 = uncapped, 0 = disabled, >0 = explicit cap in MiB
+    uint64_t cap_bytes = 0;    // uint64_t(cap_mb) << 20 when capped
+    int elastic_chunks(int default_chunks) const noexcept { return capped ? 0 : default_chunks; }
+    uint64_t clamp_budget(uint64_t bytes) const noexcept { return capped ? std::min<uint64_t>(bytes, cap_bytes) : bytes; }
+};
+
+// Couple TQFN_PACK_PIN and TQFN_HOST_TIER_MB:
+// - Explicit TQFN_HOST_TIER_MB >= 0 caps the host tier budget and disables elastic chunks.
+// - TQFN_PACK_PIN=0 with TQFN_HOST_TIER_MB unset (< 0) implies cap_mb = 0 so disabling the pinned pack alone
+//   never fills RAM with HostExpertTier or drops GGUF pages via POSIX_FADV_DONTNEED.
+// - Default (pack_pin=true, host_tier_mb < 0) leaves the tier uncapped and elastic chunks enabled.
+inline HostTierCap resolve_host_tier_cap(bool pack_pin, int64_t host_tier_mb) noexcept {
+    HostTierCap out;
+    out.pack_pin = pack_pin;
+    if (host_tier_mb >= 0) {
+        out.capped = true;
+        out.cap_mb = host_tier_mb;
+        out.cap_bytes = uint64_t(host_tier_mb) << 20;
+    } else if (!pack_pin) {
+        out.capped = true;
+        out.cap_mb = 0;
+        out.cap_bytes = 0;
+    }
+    return out;
+}
+
+struct HostTierSizing {
+    uint64_t budget_bytes = 0;
+    size_t base_bytes = 0;
+    int fixed_chunks = 0;
+    int elastic_chunks = 0;
+};
+
+// Pure sizing of the host expert tier base buffer, fixed chunks, and elastic chunks under HostTierCap.
+// Clamps budget_bytes before callers compute full_base_bytes max_base so base + fixed_chunks * chunk never exceeds cap_bytes.
+inline HostTierSizing plan_host_tier_sizing(const HostTierCap & cap, uint64_t raw_budget_bytes,
+                                            uint64_t total_expert_bytes, uint64_t owned_experts,
+                                            uint64_t mean_expert_bytes, int want_blocks,
+                                            size_t min_tier_bytes, size_t least_bytes,
+                                            size_t chunk_bytes, int default_elastic_chunks) noexcept {
+    HostTierSizing out;
+    out.elastic_chunks = cap.elastic_chunks(default_elastic_chunks);
+    out.budget_bytes = cap.clamp_budget(raw_budget_bytes);
+    if (cap.capped && cap.cap_bytes == 0) return out;
+    const bool want_all = owned_experts && uint64_t(std::max(0, want_blocks)) == owned_experts;
+    uint64_t bytes = want_all
+        ? std::min<uint64_t>(total_expert_bytes, out.budget_bytes)
+        : tqllm::prefill_mul_sat(uint64_t(std::max(0, want_blocks)), mean_expert_bytes);
+    bytes = cap.clamp_budget(bytes);
+    if (bytes < min_tier_bytes) return out;
+    out.fixed_chunks = (chunk_bytes && bytes > least_bytes) ? int((bytes - least_bytes) / chunk_bytes) : 0;
+    out.base_bytes = size_t(bytes - uint64_t(out.fixed_chunks) * uint64_t(chunk_bytes));
+    return out;
+}
+
+// Whether auto long-context KV selection (> 48K picking qsa-q8 / qsa-q8q4) may run.
+// Preserves main's behavior when no switches are set and the pack did not fit (pack_pin=true, packed_layers=0):
+// only allows the non-pack bank-size estimate when the user explicitly set TQFN_PACK_PIN=0.
+inline bool auto_kv_long_eligible(bool unified_memory, bool exact_strict, size_t sequences,
+                                  uint32_t context, bool slots_auto, bool has_packed_layers,
+                                  bool pack_pin, bool has_bank_size_estimate) noexcept {
+    return !unified_memory && !exact_strict && sequences == 1 && context > 49152 &&
+           slots_auto && (has_packed_layers || !pack_pin) && has_bank_size_estimate;
+}
+
 }  // namespace tqllm::flashnext

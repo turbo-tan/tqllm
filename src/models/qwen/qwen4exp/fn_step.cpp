@@ -714,8 +714,13 @@ std::unique_ptr<Device<float>> step_impl(DecodeModel & self, const std::vector<i
             }
             Device<float> de(prep.embedding.size());
             de.put(prep.embedding);
-            if (keep_embeddings) emb_copy = std::async(std::launch::async, [dst = prompt_emb.p.get() + size_t(position) * h, &prep] {
-                std::memcpy(dst, prep.embedding.data(), prep.embedding.size() * sizeof(float)); });
+            if (keep_embeddings) {
+                const int rel = position - prompt_emb.pos0;
+                require(rel >= 0 && size_t(rel) * h + prep.embedding.size() <= prompt_emb.size(),
+                        "prompt_emb write out of range");
+                emb_copy = std::async(std::launch::async, [dst = prompt_emb.p.get() + size_t(rel) * h, &prep] {
+                    std::memcpy(dst, prep.embedding.data(), prep.embedding.size() * sizeof(float)); });
+            }
             tqllm_cuda::hc_init(de.p, residual->p, h, c.hc, n, nullptr);
         }
     }
@@ -959,7 +964,14 @@ void DecodeModel::step_outer(const std::vector<std::vector<int>> & chunks, const
                 d_toks.put(tokens);
                 tqllm_cuda::fn_gather_embd_rows_f32(cp.gpu_embd_type(), cp.gpu_embd(), d_toks.p, de.p, h, k.n, cp.gpu_embd_vocab(), nullptr);
             } else {
-                tqllm::flashnext::fill_prompt_rows(prep.embedding, keep_embeddings ? prompt_emb.p.get() + size_t(position) * h : nullptr, [&] {
+                float * keep_dst = nullptr;
+                if (keep_embeddings) {
+                    const int rel = position - prompt_emb.pos0;
+                    require(rel >= 0 && size_t(rel + k.n) * h <= prompt_emb.size(),
+                            "prompt_emb outer write out of range");
+                    keep_dst = prompt_emb.p.get() + size_t(rel) * h;
+                }
+                tqllm::flashnext::fill_prompt_rows(prep.embedding, keep_dst, [&] {
                     return cp.file("token_embd.weight").gather_rows("token_embd.weight", std::vector<uint64_t>(tokens.begin(), tokens.end())); });
                 de.put(prep.embedding);
             }

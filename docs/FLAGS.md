@@ -29,6 +29,8 @@ command-line options (`docs/CONFIG.md`).
 | `TQFN_DFL_TREE` | 1 | 0 / 1: 1 (default) = DFlash2 multi-branch tree verification; 0 = linear chain verification |  |
 | `TQFN_DRAFT_VOCAB` | - | FILE: the MTP draft vocabulary (overrides the manifest's draft_vocab) |  |
 | `TQFN_PACK_SHARE` | 0 | 1: with an experts file (manifest experts=), map this rank's slice of the pack read-only and pin the page-cache pages in place (cudaHostRegister) instead of copying it into a private pinned buffer, so every tqserve that opens the same file shares one copy in RAM (8 ranks of one model: ~13 GB private instead of ~70 GB). Not with sm_80+ tiled banks, which rewrite the pack in place; falls back to the private copy when the pinning is refused |  |
+| `TQFN_PACK_PIN` | 1 | 0: disable the pinned RAM experts pack (GGUF / non-experts= paths only; ignored with manifest experts=). Also defaults the host expert tier to 0 (no HostExpertTier and no POSIX_FADV_DONTNEED) unless TQFN_HOST_TIER_MB is set; when the banks hold every expert, only refills after a borrowing prefill read the file |  |
+| `TQFN_HOST_TIER_MB` | - | N: cap the pinned host expert tier budget (base + fixed chunks, including full_base_bytes) at N MiB when experts are read on demand (0 = disable tier and page eviction), and disable elastic tier chunks. Unset with TQFN_PACK_PIN=0 defaults to 0 |  |
 | `TQFN_KV` | - | KV format for Flash-Next attention (name from the KV format registry; default bf16) |  |
 | `TQFN_KV_HOST` | auto | auto (default): on for discrete GPUs, off on unified memory; 1 / 0 force it. On: K/V older than TQFN_KV_HOST_KEEP positions lives in host memory after a long prompt (frees VRAM for expert banks; decode copies only the selected rows) |  |
 | `TQFN_KV_HOST_KEEP` | 32768 (16384 on small cards) | positions of K/V kept on the device with TQFN_KV_HOST=1 (16384 on <=16 GB cards so 32K-64K contexts offload old K/V; 32768 otherwise) |  |
@@ -37,6 +39,7 @@ command-line options (`docs/CONFIG.md`).
 | `TQFN_MTP_SLOTS` | 256 | MTP expert slots (every expert when the trunk keeps every expert; 64 on small cards) |  |
 | `TQFN_PREFILL_INT8` | 0 | 1 / 2: int8 activations for the layer-major expert GEMMs (per-32 / per-token scales) |  |
 | `TQFN_PRESENCE_LASTN` | 64 | N: Flash-Next presence_penalty window, the last N output tokens (0 = the whole output, as OpenAI / vLLM) |  |
+| `TQFN_LOOP_BREAK` | 0 | M: when the sampled output ends in three back-to-back copies of a block of >= M tokens, the token that would start a fourth copy is dropped from the candidates (0 = off; clamped to 0..16384, greedy requests unchanged). Runs with a shorter period and text repeated with other text between are never touched. If every filtered candidate is dropped (including top_k=1 or a single GPU-filtered candidate) or has zero mass left after penalties, the row is rebuilt from full logits over non-banned tokens; if no non-banned token exists, sampling is left unchanged |  |
 | `TQLLM_MONGREL_KV_HMAC_KEY` | - | HMAC-SHA256 shared secret for verifying MongrelKV page manifests (mutually exclusive with --mongrel-kv-hmac-key-file; requires --enable-mongrel-kv-dir or --allow-mongrel-kv-inline) |  |
 
 ## Debug

@@ -15,6 +15,10 @@ int presence_lastn_cfg() {
     static const int lastn = int(tqllm::env_int("TQFN_PRESENCE_LASTN", 64, 0, INT_MAX));
     return lastn;
 }
+int loop_break_cfg() {
+    static const int m = int(tqllm::env_int("TQFN_LOOP_BREAK", 0, 0, int(kLoopBreakWindow)));
+    return m;
+}
 }  // namespace
 
 void FlashNextEngine::verify(const uint32_t * tokens, int n, uint32_t pos, uint32_t * next) {
@@ -54,7 +58,8 @@ void FlashNextEngine::constrain_greedy(std::vector<int> & v, const float * rows,
 }
 
 std::vector<int> FlashNextEngine::pick(const float * rows, int n, const int * block, int64_t pos0, const std::vector<int> * drafts,
-                                       const int * parents, const int * depths) {
+                                       const int * parents, const int * depths, std::vector<uint8_t> * loop_broke) {
+    if (loop_broke) loop_broke->assign(size_t(n), 0);
     auto & checkpoint = *f_.cp;
     if (S().temp_ <= 0.f) {
         auto v = checkpoint.head_argmax_rows(rows, n);
@@ -84,6 +89,8 @@ std::vector<int> FlashNextEngine::pick(const float * rows, int n, const int * bl
                     : presence_window_has(win, block, row, lastn, tok)) return true;
         return lastn == 0 && size_t(tok) < S().pen_seen_.size() && S().pen_seen_[size_t(tok)] != 0;
     };
+    const int loop_break = con ? 0 : loop_break_cfg();  // a grammar decides alone: the guard could only bring back what it forbids
+    std::vector<int> lb_z, lb_banned, lb_path;
     const bool graph_filtered = S().model_ && S().model_->last_step_sample_head_done &&
                                 S().model_->full_graphs.out && rows == S().model_->full_graphs.out->p &&
                                 n <= DecodeModel::FullStepGraphs::kMaxN;
@@ -124,18 +131,20 @@ std::vector<int> FlashNextEngine::pick(const float * rows, int n, const int * bl
         } else {
             cand = std::move(fast_cands[size_t(i)]);
         }
-        auto row_logits = [&] {  // this row's logits on the host
-            std::vector<float> lg;
-            if (graph_filtered && S().model_->full_graphs.head_out) {
-                const size_t V = size_t(checkpoint.vocab_rows());
-                lg.resize(V);
-                ck(cudaMemcpyAsync(lg.data(), S().model_->full_graphs.head_out->p + size_t(i) * V,
-                                   V * sizeof(float), cudaMemcpyDeviceToHost, cudaStreamPerThread));
-                ck(cudaStreamSynchronize(cudaStreamPerThread));
-            } else {
-                lg = checkpoint.head_logits_device(rows + size_t(i) * size_t(checkpoint.config.hidden), 1);
+        std::vector<float> row_lg;
+        auto ensure_row_logits = [&]() -> const std::vector<float> & {
+            if (row_lg.empty()) {
+                if (graph_filtered && S().model_->full_graphs.head_out) {
+                    const size_t V = size_t(checkpoint.vocab_rows());
+                    row_lg.resize(V);
+                    ck(cudaMemcpyAsync(row_lg.data(), S().model_->full_graphs.head_out->p + size_t(i) * V,
+                                       V * sizeof(float), cudaMemcpyDeviceToHost, cudaStreamPerThread));
+                    ck(cudaStreamSynchronize(cudaStreamPerThread));
+                } else {
+                    row_lg = checkpoint.head_logits_device(rows + size_t(i) * size_t(checkpoint.config.hidden), 1);
+                }
             }
-            return lg;
+            return row_lg;
         };
         if (con) {  // the allowed candidates only; rebuilt from the logits when the 1e-7 filter may have cut some that count
             const auto * st = con_rows->row(i);
@@ -147,15 +156,15 @@ std::vector<int> FlashNextEngine::pick(const float * rows, int n, const int * bl
             for (size_t j = 0; j < cand.size(); ++j) if (con_keep[j]) { top = std::max(top, cand[j].first); cand[w++] = cand[j]; }
             cand.resize(w);
             if (top < 1e-3f) {
-                const auto best = tqllm::allowed_top(*st, row_logits(), 16.f * S().temp_);
+                const auto best = tqllm::allowed_top(*st, ensure_row_logits(), 16.f * S().temp_);
                 if (best.empty()) throw tqllm::ConstraintError("the grammar allows no token here");
                 cand.clear();
                 for (auto & b : best) cand.push_back({std::exp((b.first - best[0].first) / S().temp_), b.second});
                 already_sorted = false;
             }
         }
-        if (cand.empty()) {  // more candidates than the filter returns (a flat row)
-            const auto lg = row_logits();
+        if (cand.empty()) {  // more candidates than the filter returns (a flat row): this row's logits on the host
+            const auto & lg = ensure_row_logits();
             const size_t V = lg.size(); float mx = lg[0]; for (size_t v = 1; v < V; ++v) mx = std::max(mx, lg[v]);
             for (size_t v = 0; v < V; ++v) { const float p = std::exp((lg[v] - mx) / S().temp_); if (p > 1e-9f) cand.push_back({p, int(v)}); }
             already_sorted = false;
@@ -163,6 +172,40 @@ std::vector<int> FlashNextEngine::pick(const float * rows, int n, const int * bl
         if (pen) {
             for (auto & c : cand) if (penalized(block ? i : 0, c.second)) c.first = float(double(c.first) * pen_f);
             already_sorted = false;
+        }
+        if (loop_break > 0) {
+            const int row_idx = block ? i : 0;
+            const int * row_drafts = nullptr;
+            size_t row_draft_n = 0;
+            if (block && row_idx > 0) {
+                if (parents) {
+                    const std::vector<int> & lb_src = pen ? path : lb_path;
+                    if (!pen) tree_ancestor_path(block, parents, row_idx, lb_path);
+                    if (lb_src.size() > 1) { row_drafts = lb_src.data() + 1; row_draft_n = lb_src.size() - 1; }
+                } else {
+                    row_drafts = block + 1;
+                    row_draft_n = size_t(row_idx);
+                }
+            }
+            loop_break_banned(S().out_.data(), S().out_.size(), row_drafts, row_draft_n, loop_break, lb_z, lb_banned);
+            const auto f = filter_loop_banned(cand, lb_banned);
+            if (f.dropped) {
+                bool broke = !f.needs_rebuild;
+                if (f.needs_rebuild) {
+                    const auto & lg = ensure_row_logits();
+                    std::vector<std::pair<float, int>> rebuilt;
+                    if (rebuild_loop_filtered_logits(lg.data(), lg.size(), S().temp_, S().presence_, lb_banned,
+                                                     [&](int tok) { return pen && penalized(row_idx, tok); }, rebuilt)) {
+                        cand.swap(rebuilt);
+                        already_sorted = false;
+                        broke = true;
+                    }
+                }
+                if (broke) {
+                    if (loop_broke) (*loop_broke)[size_t(i)] = 1;
+                    else ++S().loop_breaks_;
+                }
+            }
         }
         if (!already_sorted) {
             auto cmp = [](auto a, auto b) { return a.first > b.first || (a.first == b.first && a.second < b.second); };
@@ -220,7 +263,7 @@ void FlashNextEngine::trace_step(int slots, int drafts, const std::vector<std::p
 // a finished request's prompt + output becomes copy history for the next ones (the last 4, at most 32K tokens each)
 void FlashNextEngine::remember_copy(SlotState & sl) {
     auto & c = sl.ctx_;
-    if (!tqllm::flashnext::keep_copy_history(f_.cp->run.exact, f_.cp->run.draft_history)) { c.clear(); sl.ctx_index_.reset(); return; } c.insert(c.end(), sl.out_.begin() + long(std::min(c.size() - sl.plen_, sl.out_.size())), sl.out_.end());
+    if (sl.mk_guard_.active() || !tqllm::flashnext::keep_copy_history(f_.cp->run.exact, f_.cp->run.draft_history)) { c.clear(); sl.ctx_index_.reset(); return; } c.insert(c.end(), sl.out_.begin() + long(std::min(c.size() - sl.plen_, sl.out_.size())), sl.out_.end());
     bool trimmed = false;
     if (c.size() > (size_t(32) << 10)) { c.erase(c.begin(), c.end() - long(size_t(32) << 10)); trimmed = true; }
     if (trimmed) sl.ctx_index_.reset();
@@ -338,18 +381,31 @@ void from_head(FnConfig & run, std::vector<int> & v) {
 bool FlashNextEngine::grow_reply(SlotState & sl) {
     if (!tqllm::flashnext::kv_grow_reply_on() || !sl.model_ || sl.model_->rope_mm || sl.done_) return true;
     auto & m = *sl.model_;
+    const bool mk_active = sl.mk_guard_.active();
     const size_t ahead = size_t(std::max(0, f_.drafts)) + 1, pos = size_t(m.position), cap = size_t(m.kv_capacity);
     const size_t remaining = sl.generate_ > int(sl.out_.size()) ? size_t(sl.generate_ - int(sl.out_.size())) : 0;
     const size_t rows = tqllm::flashnext::reply_grow_rows(pos, ahead, remaining, cap, size_t(slot_context()));
-    if (!rows) return true;
-    int ok = grow_kept(m, rows, false) ? 1 : 0;
+    size_t mtp_rows = 0;
+    if (mk_active && !sl.mk_no_spec_) {
+        const size_t mk_pos = size_t(sl.mk_guard_.injected_prefix_end());
+        const size_t mtp_limit = size_t(slot_context()) > mk_pos ? size_t(slot_context()) - mk_pos : 0;
+        const size_t mtp_cap = size_t(kv_cap(m.mtp_att, m.kv_capacity));
+        mtp_rows = tqllm::flashnext::reply_grow_rows(size_t(m.mtp_att.len), ahead, remaining, mtp_cap, mtp_limit);
+    }
+    if (!rows && !mtp_rows) return true;
+    const size_t target_rows = rows ? rows : cap;
+    const size_t target_mtp = mk_active ? (mtp_rows ? mtp_rows : size_t(kv_cap(m.mtp_att, m.kv_capacity))) : 0;
+    int ok = grow_kept(m, target_rows, false, target_mtp) ? 1 : 0;
     if (f_.cp->run.split) DecodeModel::split_min(*f_.cp->run.split, &ok);
     if (ok) {
         std::fprintf(stderr, "tqllm: reply K/V grown from %zu to %d rows at position %zu\n", cap, m.kv_capacity, pos);
         return true;
     }
     // a rank that grew keeps the larger buffers; the reply stops at the capacity every rank holds
-    const size_t left = tqllm::flashnext::reply_tokens_left(pos, ahead, cap);
+    const size_t left_trunk = tqllm::flashnext::reply_tokens_left(pos, ahead, cap);
+    const size_t left = (mk_active && !sl.mk_no_spec_)
+        ? std::min(left_trunk, tqllm::flashnext::reply_tokens_left(size_t(m.mtp_att.len), ahead, size_t(kv_cap(m.mtp_att, m.kv_capacity))))
+        : left_trunk;
     sl.generate_ = std::min(sl.generate_, int(sl.out_.size() + left));
     std::fprintf(stderr, "tqllm: reply K/V could not grow past %zu rows: the reply ends after %zu more tokens\n", cap, left);
     return false;
@@ -370,14 +426,16 @@ bool FlashNextEngine::spec_advance() try {
     auto & checkpoint = *f_.cp;
     auto & run = checkpoint.run;
     const bool resident = f_.slots >= checkpoint.config.experts;
+    const bool mk_active = S().mk_guard_.active();
     const bool mk_no_spec = S().mk_no_spec_;
     const int drafts = tqllm::flashnext::agree_split_drafts(
         bool(run.split), run.head_only, S().req_drafts_, f_.drafts, S().live_drafts_, resident,
         [&](int & v) { DecodeModel::split_min(*run.split, &v); }, mk_no_spec);
     const uint64_t step_misses0 = f_.cache ? f_.cache->stats().misses : 0;
     const int y = S().out_.back();
-    const bool dfl_on = !mk_no_spec && tqllm::flashnext::request_uses_dflash(f_.drafter && f_.dfl_feat, bool(f_.mtp_cache), S().temp_);
-    const bool mtp_on = !mk_no_spec && tqllm::flashnext::request_uses_mtp(f_.drafter && f_.dfl_feat, bool(f_.mtp_cache), S().temp_);
+    const bool dfl_loaded = !mk_active && f_.drafter && f_.dfl_feat;
+    const bool dfl_on = !mk_no_spec && tqllm::flashnext::request_uses_dflash(dfl_loaded, bool(f_.mtp_cache), S().temp_);
+    const bool mtp_on = !mk_no_spec && tqllm::flashnext::request_uses_mtp(dfl_loaded, bool(f_.mtp_cache), S().temp_);
     // head_only: drafting, the head and the MTP layer run on the last rank; it sends the block and the picked tokens
     const bool head = run.head_here();
     int which = 1;
@@ -452,11 +510,12 @@ bool FlashNextEngine::spec_advance() try {
         const bool overlapped = head && (!run.split || run.head_only);
         const float sample_head_t = (!greedy_head && head && !run.split && S().temp_ > 0.f) ? S().temp_ : 0.f;
         const int sample_head_k = S().con_from_ ? 0 : sample_head_topk_budget(sample_head_t, S().top_k_, S().presence_, presence_lastn_cfg(),
-                                                          DecodeModel::FullStepGraphs::kSampleTopkMax);
+                                                          DecodeModel::FullStepGraphs::kSampleTopkMax, loop_break_cfg());
         auto rows = block.chain() ? S().model_->step(tree_toks, nullptr, nullptr, greedy_head, -1, sample_head_t, sample_head_k)
                                   : S().model_->step_tree(tree_toks, tree_par, tree_dep, greedy_head, sample_head_t, sample_head_k);
         ph.mark("trunk");
         std::vector<int> v;
+        std::vector<uint8_t> loop_broke;
         if (greedy_head && S().model_->last_step_head_done) {
             ck(cudaStreamSynchronize(cudaStreamPerThread));
             v.resize(tree_toks.size());
@@ -467,12 +526,13 @@ bool FlashNextEngine::spec_advance() try {
             if (block.chain()) chain_drafts.assign(tree_toks.begin() + 1, tree_toks.end());
             const bool chain = block.chain();
             v = pick(rows->p, int(tree_toks.size()), tree_toks.data(), int64_t(S().out_.size()), chain ? &chain_drafts : nullptr,
-                     chain ? nullptr : tree_par.data(), chain ? nullptr : tree_dep.data());
+                     chain ? nullptr : tree_par.data(), chain ? nullptr : tree_dep.data(), &loop_broke);
         }
         ph.mark("picked");
         const double step_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         const size_t out0 = S().out_.size();
         const auto kept = keep_rows(S(), block, v);
+        for (int row : kept.path) if (size_t(row) < loop_broke.size() && loop_broke[size_t(row)]) ++S().loop_breaks_;
         const int m = kept.rows();
         drafter_done(S().pick_, which, m, step_s);
         if (!block.chain()) S().model_->accept_tree(kept.path, tree_toks, overlapped);
@@ -523,8 +583,10 @@ bool FlashNextEngine::spec_advance() try {
                     }
                 }
             } else {
+                static const std::vector<tqllm::flashnext::CopyHistoryEntry> kNoCopyHistory;
+                const auto & copy_hist = mk_active ? kNoCopyHistory : copy_history_;
                 const int copy_cap = std::max(drafts, tqllm::flashnext::kCopyWideMax);
-                dr = f_.mtp_cache && drafts > 0 ? tqllm::flashnext::copy_draft_indexed(S().ctx_, S().ctx_index_, copy_history_, copy_cap) : std::vector<int>{};
+                dr = f_.mtp_cache && drafts > 0 ? tqllm::flashnext::copy_draft_indexed(S().ctx_, S().ctx_index_, copy_hist, copy_cap) : std::vector<int>{};
                 if (f_.mtp_cache && !dr.empty() && dr[0] == S().d1_) {
                     ++S().copied_; copy_step = true;
                     const int cw = S().allow_wide_copy_ ? tqllm::flashnext::copy_window(int(dr.size()), drafts, S().copy_rate_, run.exact)
@@ -550,7 +612,7 @@ bool FlashNextEngine::spec_advance() try {
                     dr.assign(d.begin(), d.begin() + std::min(keep, int(d.size())));
                     if (want > 1 && !dr.empty()) {
                         int match = 0;
-                        const auto cdr = tqllm::flashnext::copy_draft_indexed(S().ctx_, S().ctx_index_, copy_history_, tqllm::flashnext::copy_max_drafts(run.exact), &match);
+                        const auto cdr = tqllm::flashnext::copy_draft_indexed(S().ctx_, S().ctx_index_, copy_hist, tqllm::flashnext::copy_max_drafts(run.exact), &match);
                         if (const int take = tqllm::flashnext::copy_over_chain(match, int(cdr.size()), copy_min, int(dr.size()), run.exact); take > 0 && cdr[0] == dr[0])
                             dr.assign(cdr.begin(), cdr.begin() + take);
                     }
@@ -560,7 +622,7 @@ bool FlashNextEngine::spec_advance() try {
                     const int win_cap = run.exact ? std::max(drafts, tqllm::flashnext::kCopyWideMid) : copy_cap;
                     if (S().allow_wide_copy_ && !dr.empty() && int(dr.size()) < win_cap && S().copy_rate_ >= tqllm::flashnext::kCopyWideRate) {
                         const int max_ext = win_cap - int(dr.size());
-                        auto ext = max_ext > 0 ? tqllm::flashnext::copy_draft_extended_indexed(S().ctx_, S().ctx_index_, dr, copy_history_, max_ext) : std::vector<int>{};
+                        auto ext = max_ext > 0 ? tqllm::flashnext::copy_draft_extended_indexed(S().ctx_, S().ctx_index_, dr, copy_hist, max_ext) : std::vector<int>{};
                         if (!ext.empty()) {
                             const int orig_len = int(dr.size());
                             const int target = tqllm::flashnext::copy_window(orig_len + int(ext.size()), drafts, S().copy_rate_, run.exact);
@@ -585,22 +647,36 @@ bool FlashNextEngine::spec_advance() try {
         const auto & block = chain.tok;
         const float sample_head_t = (!greedy_head && head && !run.split && S().temp_ > 0.f) ? S().temp_ : 0.f;
         const int sample_head_k = S().con_from_ ? 0 : sample_head_topk_budget(sample_head_t, S().top_k_, S().presence_, presence_lastn_cfg(),
-                                                          DecodeModel::FullStepGraphs::kSampleTopkMax);
+                                                          DecodeModel::FullStepGraphs::kSampleTopkMax, loop_break_cfg());
+        if (mk_active) {
+            require(S().mk_guard_.can_verify_at(pos0),
+                    "mongrel_kv_security_error: speculative verify below injected MHSP boundary");
+        }
         auto rows = S().model_->step(block, nullptr, nullptr, greedy_head, -1, sample_head_t, sample_head_k);
         ph.mark("trunk");
         std::vector<int> v;
+        std::vector<uint8_t> loop_broke;
         if (greedy_head && S().model_->last_step_head_done) {
             ck(cudaStreamSynchronize(cudaStreamPerThread));
             v.resize(block.size());
             for (size_t i = 0; i < block.size(); ++i) v[i] = int(S().model_->full_graphs.h_verify_ids[i]);
             constrain_greedy(v, rows->p, block.data(), nullptr);
         } else {
-            v = head ? pick(rows->p, int(block.size()), block.data(), int64_t(S().out_.size()), &dr) : std::vector<int>(block.size());
+            v = head ? pick(rows->p, int(block.size()), block.data(), int64_t(S().out_.size()), &dr, nullptr, nullptr, &loop_broke)
+                     : std::vector<int>(block.size());
         }
         if (run.head_only) from_head(run, v);
         ph.mark("picked");
         const double step_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-        const int m = keep_rows(S(), chain, v).rows();
+        const auto kept = keep_rows(S(), chain, v);
+        for (int row : kept.path) if (size_t(row) < loop_broke.size() && loop_broke[size_t(row)]) ++S().loop_breaks_;
+        const int m = kept.rows();
+        if (mk_active && !mk_no_spec) {
+            require(tqllm::mhsp_rollback_floor_ok(
+                        S().mk_guard_.injected_prefix_end(), S().model_->spec_pos0, m,
+                        S().model_->mtp_att.len, S().mk_mtp_floor_),
+                    "mongrel_kv_security_error: speculative rollback crossed MHSP boundary");
+        }
         if (dfl_on && head) drafter_done(S().pick_, which, m, step_s);
         // one sequence, MTP or DFlash2 catch-up next: the state commit runs beside it
         const bool side_accept = head && (mtp_on || dfl_on) && !run.self_spec && (!run.split || run.head_only);
@@ -619,12 +695,17 @@ bool FlashNextEngine::spec_advance() try {
         // (3090 one card, 32K after short chats: 80 -> 88 % hit, 50.1 -> 80.9 tok/s without; 2x4090 split 8K: 26-36 -> 101)
         const bool done_now = int(S().out_.size()) >= S().generate_ || is_eos(S().out_.back());
         const bool dfl_only = dfl_on && !mtp_on;
-        if (head && mtp_on && !dfl_only && !run.self_spec && mtp_after_step(drafts, bool(f_.drafter))) {
+        if (head && mtp_on && !dfl_only && !run.self_spec && mtp_after_step(drafts, dfl_loaded)) {
             if (!run.split && !S().model_->gpu_ple_active()) S().model_->ple_queue(S().out_.back());
             const std::vector<int> acc_toks(v.begin(), v.begin() + m);
             draft_noise(uint32_t(S().out_.size()));  // d1_ of the next step: the draft of the next output index
             if (done_now || !S().model_->mtp_batch_async(acc_toks, S().model_->res_keep->p))
                 S().d1_ = S().model_->mtp_batch(acc_toks, S().model_->res_keep->p);
+            if (mk_active) {
+                require(tqllm::mhsp_mtp_offset_invariant_ok(
+                            S().mk_guard_.injected_prefix_end(), S().model_->position, S().model_->mtp_att.len, S().mk_mtp_floor_),
+                        "mongrel_kv_invalid: MHSP suffix MTP offset invariant violated after decode step");
+            }
         }
         if (!S().model_->mtp_pending && (!dfl_on || done_now)) S().model_->join_accept();
         ph.mark("catchup");
@@ -637,6 +718,7 @@ bool FlashNextEngine::spec_advance() try {
     if (S().done_) ph.report(run.split ? run.split->rank() : 0);
     if (S().done_ && f_.cp->rt.profile_decode_req) { ck(cudaDeviceSynchronize()); ck(cudaProfilerStop()); f_.cp->rt.profile_decode_req = false; }
     if (S().done_) remember_copy(S());
+    if (S().done_) report_loop_breaks(S());
     if (S().done_) { S().model_->set_spec(false); ck(cudaDeviceSynchronize());
                  S().last_used_ = ++use_clock_;
                  S().decode_us_ = uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - S().t_decode_).count()); }
@@ -671,10 +753,19 @@ void FlashNextEngine::spec_step(const int * ids, int n, bool * done) {
     std::vector<int> act;
     for (int i = 0; i < n; ++i) {
         auto & sl = slots_[size_t(ids[i])];
-        if (!sl.done_ && sl.model_ && sl.model_->mtp_pending && tqllm::flashnext::kv_grow_reply_on() &&
-            tqllm::flashnext::reply_grow_rows(size_t(sl.model_->position), size_t(std::max(0, f_.drafts)) + 1,
-                                              size_t(std::max(0, sl.generate_ - int(sl.out_.size()))), size_t(sl.model_->kv_capacity), size_t(slot_context()))) {
-            select_slot(ids[i]); sl.d1_ = sl.model_->mtp_batch_end();  // the pending MTP rows land before the K/V moves
+        if (!sl.done_ && sl.model_ && sl.model_->mtp_pending && tqllm::flashnext::kv_grow_reply_on()) {
+            const size_t ahead = size_t(std::max(0, f_.drafts)) + 1;
+            const size_t rem = size_t(std::max(0, sl.generate_ - int(sl.out_.size())));
+            const bool need_trunk = tqllm::flashnext::reply_grow_rows(size_t(sl.model_->position), ahead, rem, size_t(sl.model_->kv_capacity), size_t(slot_context())) > 0;
+            bool need_mtp_grow = false;
+            if (sl.mk_guard_.active() && !sl.mk_no_spec_) {
+                const size_t mk_pos = size_t(sl.mk_guard_.injected_prefix_end());
+                const size_t mtp_limit = size_t(slot_context()) > mk_pos ? size_t(slot_context()) - mk_pos : 0;
+                need_mtp_grow = tqllm::flashnext::reply_grow_rows(size_t(sl.model_->mtp_att.len), ahead, rem, size_t(kv_cap(sl.model_->mtp_att, sl.model_->kv_capacity)), mtp_limit) > 0;
+            }
+            if (need_trunk || need_mtp_grow) {
+                select_slot(ids[i]); sl.d1_ = sl.model_->mtp_batch_end();  // the pending MTP rows land before the K/V moves
+            }
         }
         grow_reply(sl);
         done[i] = sl.done_; if (!done[i]) act.push_back(i);
@@ -693,7 +784,7 @@ void FlashNextEngine::spec_step(const int * ids, int n, bool * done) {
     int batch_cap = use_dfl ? (f_.drafter->block() - 1) : f_.drafts;
     bool any_mk_no_spec = false;
     for (int i : act) {
-        if (slots_[size_t(ids[i])].mk_no_spec_) any_mk_no_spec = true;
+        if (slots_[size_t(ids[i])].mk_no_spec_ || slots_[size_t(ids[i])].mk_guard_.active()) any_mk_no_spec = true;
         else if (slots_[size_t(ids[i])].req_drafts_ > 0) batch_cap = std::min(batch_cap, slots_[size_t(ids[i])].req_drafts_);
     }
     const int drafts = split_batch_drafts(int(act.size()), batch_cap, topk, per_rank, f_.cp->config.experts);
@@ -767,18 +858,22 @@ void FlashNextEngine::spec_step(const int * ids, int n, bool * done) {
     std::vector<std::pair<DecodeModel *, int>> accepts;
     for (size_t a = 0; a < act.size(); ++a) {  // pick each slot; all roll back below, before any MTP catch-up reuses the arena
         select_slot(ids[act[a]]); auto & sl = S();
+        std::vector<uint8_t> loop_broke;
         const float * slot_rows = rows_d->p + off * size_t(f_.cp->config.hidden);
         std::vector<int> v;
         try {
             v = greedy ? std::vector<int>(all.begin() + long(off), all.begin() + long(off + blocks[a].size()))
-                       : pick(slot_rows, int(blocks[a].size()), blocks[a].data(), -1, &drs[a]);
+                       : pick(slot_rows, int(blocks[a].size()), blocks[a].data(),
+                              -1, &drs[a], nullptr, nullptr, &loop_broke);
             if (greedy) constrain_greedy(v, slot_rows, blocks[a].data(), nullptr);
         } catch (const tqllm::ConstraintError & e) {  // this slot ends here and spec_finish throws; its neighbours go on
             sl.con_error_ = e.what(); v.assign(blocks[a].size(), kEndOfTurn);
         }
         off += blocks[a].size();
         chain.tok = blocks[a];
-        const int m = keep_rows(sl, chain, v).rows();
+        const auto kept = keep_rows(sl, chain, v);
+        for (int row : kept.path) if (size_t(row) < loop_broke.size() && loop_broke[size_t(row)]) ++sl.loop_breaks_;
+        const int m = kept.rows();
         accepts.push_back({sl.model_.get(), m}); count_step(sl, drs[a].size(), m); vs[a] = v; ms_acc[a] = m;
     }
     DecodeModel::accept_multi(accepts, use_dfl);

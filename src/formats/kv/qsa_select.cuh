@@ -80,6 +80,7 @@ public:
     int ring() const { return ring_; }
     int dim() const { return dim_; }
     int ratio() const { return ratio_; }
+    int max_cells() const { return max_cells_; }
     int normalized_blocks() const { return normalized_blocks_; }
     // the first `cells` cells as host rows (a kept conversation's state): raw keys [cells][dim], pooled [cells / ratio][dim],
     // normalized [min(normalized_blocks, cells / ratio)][dim]; queued on `stream` (pinned destinations: no host wait)
@@ -208,6 +209,7 @@ public:
                                               const int * d_pos, const int * d_dep, const int * d_par, const float * key_norm,
                                               int max_pos, int tokens, QsaBatchScratch & scratch, cudaStream_t stream);
     int size() const { return keys_.size(); }
+    int max_cells() const { return max_cells_; }
 
 private:
     void ensure_select();
