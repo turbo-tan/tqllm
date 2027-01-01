@@ -8,10 +8,12 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <stdexcept>
 #include <string>
@@ -60,10 +62,10 @@ static int rank_main(int rank, int port) {
     cudaStream_t s;
     cudaStreamCreate(&s);
     const int other = 1 - rank;
-    for (size_t n : {size_t(1000), size_t(20) << 20}) {  // 4 KB, then 80 MB (more than one staging piece)
+    for (size_t n : {size_t(1000), (size_t(24) << 20) + 123u}) {  // 4 KiB, then ~96 MiB (> 72 MiB queue + non-multiple tail)
         float * d = nullptr;
         cudaMalloc(&d, n * 4);
-        const auto mine = pattern(n, rank), theirs = pattern(n, other);
+        const auto mine = pattern(n, rank);
         std::vector<float> got(n);
         // rank 0 sends first, then receives
         up(d, mine);
@@ -73,7 +75,8 @@ static int rank_main(int rank, int port) {
         cudaMemcpy(got.data(), d, n * 4, cudaMemcpyDeviceToHost);
         // rank 1 echoed rank 0's values back; rank 1 received rank 0's
         check(same(got, pattern(n, 0), "round trip"), "send / recv round trip");
-        // all_reduce: the sum on both ranks, the same bits
+        // all_reduce: the sum on both ranks, the same bits (plus 0-element no-op check)
+        tp.all_reduce_sum(d, 0, s);
         up(d, mine);
         tp.all_reduce_sum(d, n, s);
         cudaStreamSynchronize(s);
@@ -84,22 +87,44 @@ static int rank_main(int rank, int port) {
         check(ok, "all_reduce_sum");
         cudaFree(d);
     }
-    {   // broadcast from rank 1, all_gather
+    {   // broadcast from rank 1
         const size_t n = 4096;
-        float * d = nullptr; float * g = nullptr;
-        cudaMalloc(&d, n * 4); cudaMalloc(&g, 2 * n * 4);
-        const auto mine = pattern(n, 10 + rank);
-        up(d, mine);
-        tp.all_gather(d, g, n * 4, s);
+        float * d = nullptr;
+        cudaMalloc(&d, n * 4);
+        up(d, pattern(n, 10 + rank));
         tp.broadcast(d, n * 4, 1, s);
         cudaStreamSynchronize(s);
-        std::vector<float> all(2 * n), b(n);
-        cudaMemcpy(all.data(), g, 2 * n * 4, cudaMemcpyDeviceToHost);
+        std::vector<float> b(n);
         cudaMemcpy(b.data(), d, n * 4, cudaMemcpyDeviceToHost);
-        check(std::vector<float>(all.begin(), all.begin() + n) == pattern(n, 10) &&
-              std::vector<float>(all.begin() + n, all.end()) == pattern(n, 11), "all_gather");
-        check(b == pattern(n, 11), "broadcast");
-        cudaFree(d); cudaFree(g);
+        check(same(b, pattern(n, 11), "broadcast"), "broadcast");
+        cudaFree(d);
+    }
+    {   // all_gather: 0-byte no-op, 16 KiB (out-of-place + in-place), and ~112 MiB (> 72 MiB queue + TCP buffers)
+        for (size_t n : {size_t(4096), (size_t(28) << 20) + 123u}) {
+            float * d = nullptr; float * g = nullptr;
+            cudaMalloc(&d, n * 4); cudaMalloc(&g, 2 * n * 4);
+            tp.all_gather(d, g, 0, s);
+            const auto p0 = pattern(n, 10), p1 = pattern(n, 11);
+            up(d, rank == 0 ? p0 : p1);
+            tp.all_gather(d, g, n * 4, s);
+            cudaStreamSynchronize(s);
+            std::vector<float> all(2 * n);
+            cudaMemcpy(all.data(), g, 2 * n * 4, cudaMemcpyDeviceToHost);
+            check(std::equal(p0.begin(), p0.end(), all.begin()) &&
+                  std::equal(p1.begin(), p1.end(), all.begin() + std::ptrdiff_t(n)),
+                  n == 4096 ? "all_gather" : "all_gather >queue+TCP (112 MiB non-multiple)");
+            if (n == 4096) {
+                cudaMemset(g, 0, 2 * n * 4);
+                up(g + size_t(rank) * n, rank == 0 ? p0 : p1);
+                tp.all_gather(g + size_t(rank) * n, g, n * 4, s);
+                cudaStreamSynchronize(s);
+                cudaMemcpy(all.data(), g, 2 * n * 4, cudaMemcpyDeviceToHost);
+                check(std::equal(p0.begin(), p0.end(), all.begin()) &&
+                      std::equal(p1.begin(), p1.end(), all.begin() + std::ptrdiff_t(n)),
+                      "in-place all_gather");
+            }
+            cudaFree(d); cudaFree(g);
+        }
     }
     {   // a captured graph replays the same exchange (rank 0 -> 1) three times
         const size_t n = 2048;
@@ -186,7 +211,7 @@ static int rank_main(int rank, int port) {
         }
         cudaGraphExecDestroy(ge); cudaGraphDestroy(gr);
 
-        // Captured graph with two consecutive grouped flushes (send then recv on disjoint buffers) replayed twice.
+        // Captured graph with grouped bidirectional send+recv on disjoint buffers, replayed twice.
         cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal);
         tp.group_begin();
         for (size_t i = 0; i < 3; ++i) tp.send(sbufs[i], sizes[i] * sizeof(float), other, s);
@@ -210,40 +235,87 @@ static int rank_main(int rank, int port) {
         }
         cudaGraphExecDestroy(ge); cudaGraphDestroy(gr);
 
-        // Grouped transfer exceeding kStage (2 x 36 MiB = 72 MiB > 64 MiB kStage) auto-flushes consecutively and reuses staging.
+        // Oversized bidirectional grouped P2P (> kMaxQueuedChunks + TCP buffers = 120 MiB each way),
+        // including 0-byte collectives inside the group (must not split/deadlock it), asymmetric HostTransport
+        // round-boundary splitting, and captured graph replay.
         {
-            constexpr size_t kBigFloats = 9u << 20;  // 36 MiB
-            float * b0 = nullptr, * b1 = nullptr;
-            cudaMalloc(&b0, kBigFloats * sizeof(float));
-            cudaMalloc(&b1, kBigFloats * sizeof(float));
-            up(b0, pattern(kBigFloats, rank == 0 ? 410 : 450));
-            up(b1, pattern(kBigFloats, rank == 0 ? 430 : 460));
+            constexpr size_t kSliceFloats = 10u << 20;  // 40 MiB
+            constexpr size_t kTotalFloats = 3u * kSliceFloats;  // 120 MiB > 72 MiB queue + TCP buffers
+            float * sd = nullptr, * rd = nullptr;
+            cudaMalloc(&sd, kTotalFloats * sizeof(float));
+            cudaMalloc(&rd, kTotalFloats * sizeof(float));
+            {
+                const auto pat_mine = pattern(kTotalFloats, rank == 0 ? 410 : 450);
+                const auto pat_theirs = pattern(kTotalFloats, other == 0 ? 410 : 450);
+                up(sd, pat_mine);
+                cudaMemset(rd, 0, kTotalFloats * sizeof(float));
+                tp.group_begin();
+                for (size_t i = 0; i < 3; ++i) tp.send(sd + i * kSliceFloats, kSliceFloats * sizeof(float), other, s);
+                // Zero-length collectives inside an oversized group must be pure no-ops (never flush sends early).
+                tp.all_gather(sd, rd, 0, s);
+                tp.all_reduce_sum(sd, 0, s);
+                for (size_t i = 0; i < 3; ++i) tp.recv(rd + i * kSliceFloats, kSliceFloats * sizeof(float), other, s);
+                tp.group_end();
+                check(cudaStreamSynchronize(s) == cudaSuccess, "oversized grouped bidirectional eager sync");
+                {
+                    std::vector<float> got(kTotalFloats);
+                    cudaMemcpy(got.data(), rd, kTotalFloats * sizeof(float), cudaMemcpyDeviceToHost);
+                    check(same(got, pat_theirs, "oversized grouped bidir eager"),
+                          "oversized grouped bidirectional P2P (120 MiB + 0-byte collectives) progresses cleanly");
+                }
+                // HostTransport byte-stream round-boundary splitting: 3 x 40 MiB vs 1 x 120 MiB split.
+                if (is_host_tp) {
+                    up(sd, pat_mine);
+                    cudaMemset(rd, 0, kTotalFloats * sizeof(float));
+                    tp.group_begin();
+                    if (rank == 0) {
+                        for (size_t i = 0; i < 3; ++i)
+                            tp.send(sd + i * kSliceFloats, kSliceFloats * sizeof(float), other, s);
+                        tp.recv(rd, kTotalFloats * sizeof(float), other, s);
+                    } else {
+                        tp.send(sd, kTotalFloats * sizeof(float), other, s);
+                        for (size_t i = 0; i < 3; ++i)
+                            tp.recv(rd + i * kSliceFloats, kSliceFloats * sizeof(float), other, s);
+                    }
+                    tp.group_end();
+                    check(cudaStreamSynchronize(s) == cudaSuccess, "asymmetric grouped bidir eager sync");
+                    std::vector<float> got(kTotalFloats);
+                    cudaMemcpy(got.data(), rd, kTotalFloats * sizeof(float), cudaMemcpyDeviceToHost);
+                    check(same(got, pat_theirs, "asymmetric grouped bidir eager"),
+                          "HostTransport oversized grouped P2P splits asymmetric buffers cleanly across rounds");
+                }
+            }
+            // Captured graph replay of oversized bidirectional group (replayed twice).
+            cudaGraph_t bgr = nullptr; cudaGraphExec_t bge = nullptr;
+            cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal);
             tp.group_begin();
-            if (rank == 0) {
-                tp.send(b0, kBigFloats * sizeof(float), other, s);
-                tp.send(b1, kBigFloats * sizeof(float), other, s);
-            } else {
-                tp.recv(b0, kBigFloats * sizeof(float), other, s);
-                tp.recv(b1, kBigFloats * sizeof(float), other, s);
-            }
+            for (size_t i = 0; i < 3; ++i) tp.send(sd + i * kSliceFloats, kSliceFloats * sizeof(float), other, s);
+            for (size_t i = 0; i < 3; ++i) tp.recv(rd + i * kSliceFloats, kSliceFloats * sizeof(float), other, s);
             tp.group_end();
-            cudaStreamSynchronize(s);
-            if (rank == 1) {
-                std::vector<float> g0(kBigFloats), g1(kBigFloats);
-                cudaMemcpy(g0.data(), b0, kBigFloats * sizeof(float), cudaMemcpyDeviceToHost);
-                cudaMemcpy(g1.data(), b1, kBigFloats * sizeof(float), cudaMemcpyDeviceToHost);
-                check(same(g0, pattern(kBigFloats, 410), "grouped >kStage 0") &&
-                          same(g1, pattern(kBigFloats, 430), "grouped >kStage 1"),
-                      "grouped >kStage (72 MiB > 64 MiB) auto-flush reuses staging cleanly");
+            check(cudaStreamEndCapture(s, &bgr) == cudaSuccess, "oversized grouped bidir graph capture");
+            check(cudaGraphInstantiate(&bge, bgr, 0) == cudaSuccess, "oversized grouped bidir graph instantiate");
+            for (int rep = 0; rep < 2; ++rep) {
+                const auto pm = pattern(kTotalFloats, (rank == 0 ? 415 : 455) + rep * 10);
+                const auto pt = pattern(kTotalFloats, (other == 0 ? 415 : 455) + rep * 10);
+                up(sd, pm);
+                cudaMemset(rd, 0, kTotalFloats * sizeof(float));
+                cudaGraphLaunch(bge, s);
+                check(cudaStreamSynchronize(s) == cudaSuccess, "oversized grouped bidir graph replay sync");
+                std::vector<float> got(kTotalFloats);
+                cudaMemcpy(got.data(), rd, kTotalFloats * sizeof(float), cudaMemcpyDeviceToHost);
+                check(same(got, pt, "oversized grouped bidir graph"),
+                      "oversized grouped bidirectional P2P graph replays cleanly");
             }
-            cudaFree(b0); cudaFree(b1);
+            cudaGraphExecDestroy(bge); cudaGraphDestroy(bgr);
+            cudaFree(sd); cudaFree(rd);
         }
 
         // HostTransport-specific cross-stream staging fence (skipped on NCCL, which forbids concurrent streams per comm):
         // 1) eager cross-stream after group_end + destroyed last_s handle;
         // 2) captured multi-stream fork/join spanning two separate groups;
         // 3) grouped P2P on s1 followed by all_reduce_sum on s2 with distinguishable payloads;
-        // 4) grouped captured all_reduce_sum resize rejection resets group_depth_ cleanly.
+        // 4) cross-stream 64 MiB P2P on s1 followed by 64 MiB all_gather on s2, plus 3-stream grouped+ungrouped fence;
+        // 5) grouped captured all_reduce_sum resize rejection resets group_depth_ cleanly.
         if (is_host_tp) {
             cudaStream_t s1 = nullptr, s2 = nullptr;
             cudaEvent_t user_ev = nullptr, join_ev = nullptr;
@@ -357,9 +429,69 @@ static int rank_main(int rank, int port) {
                 cudaFree(rbuf);
             }
 
-            // (4) Grouped captured all_reduce_sum resize rejection resets group_depth_ cleanly (no stranded buffering).
+            // (4) Cross-stream prior 64 MiB bidirectional P2P on s1 followed by 64 MiB all_gather on independent s2:
+            //     all_gather must fence BOTH prior outgoing and incoming staging on every link so its sends cannot
+            //     overtake s1's receives and fill the bounded queue.
             {
-                const size_t huge_n = (size_t(20) << 20) + 1024u;  // larger than red_n warmed earlier
+                constexpr size_t kCsFloats = 16u << 20;  // 64 MiB
+                float * p_s = nullptr, * p_r = nullptr, * g_in = nullptr, * g_out = nullptr;
+                cudaMalloc(&p_s, kCsFloats * sizeof(float));
+                cudaMalloc(&p_r, kCsFloats * sizeof(float));
+                cudaMalloc(&g_in, kCsFloats * sizeof(float));
+                cudaMalloc(&g_out, 2u * kCsFloats * sizeof(float));
+                const auto p_mine = pattern(kCsFloats, 740 + rank);
+                const auto p_theirs = pattern(kCsFloats, 740 + other);
+                const auto g_p0 = pattern(kCsFloats, 750);
+                const auto g_p1 = pattern(kCsFloats, 751);
+                up(p_s, p_mine);
+                cudaMemset(p_r, 0, kCsFloats * sizeof(float));
+                up(g_in, rank == 0 ? g_p0 : g_p1);
+                tp.group_begin();
+                tp.send(p_s, kCsFloats * sizeof(float), other, s1);
+                tp.recv(p_r, kCsFloats * sizeof(float), other, s1);
+                tp.group_end();
+                tp.all_gather(g_in, g_out, kCsFloats * sizeof(float), s2);
+                check(cudaStreamSynchronize(s1) == cudaSuccess && cudaStreamSynchronize(s2) == cudaSuccess,
+                      "cross-stream P2P + all_gather sync");
+                std::vector<float> got_p(kCsFloats), got_g(2u * kCsFloats);
+                cudaMemcpy(got_p.data(), p_r, kCsFloats * sizeof(float), cudaMemcpyDeviceToHost);
+                cudaMemcpy(got_g.data(), g_out, 2u * kCsFloats * sizeof(float), cudaMemcpyDeviceToHost);
+                check(same(got_p, p_theirs, "cross-stream P2P before all_gather") &&
+                          std::equal(g_p0.begin(), g_p0.end(), got_g.begin()) &&
+                          std::equal(g_p1.begin(), g_p1.end(), got_g.begin() + std::ptrdiff_t(kCsFloats)),
+                      "cross-stream all_gather fences prior P2P recvs without deadlock or data drift");
+
+                // 3-stream grouped+ungrouped staging fence: s1 send + s2 recv in one group, immediately followed by
+                // ungrouped send/recv on s3 (`s`) must keep both direction fences valid across streams.
+                up(p_s, p_mine);
+                up(g_in, g_p0);
+                cudaMemset(p_r, 0, kCsFloats * sizeof(float));
+                cudaMemset(g_out, 0, kCsFloats * sizeof(float));
+                tp.group_begin();
+                tp.send(p_s, kCsFloats * sizeof(float), other, s1);
+                tp.recv(p_r, kCsFloats * sizeof(float), other, s2);
+                tp.group_end();
+                if (rank == 0) {
+                    tp.send(g_in, kCsFloats * sizeof(float), other, s);
+                    tp.recv(g_out, kCsFloats * sizeof(float), other, s);
+                } else {
+                    tp.recv(g_out, kCsFloats * sizeof(float), other, s);
+                    tp.send(g_in, kCsFloats * sizeof(float), other, s);
+                }
+                check(cudaStreamSynchronize(s1) == cudaSuccess && cudaStreamSynchronize(s2) == cudaSuccess &&
+                          cudaStreamSynchronize(s) == cudaSuccess,
+                      "3-stream grouped+ungrouped staging fence sync");
+                cudaMemcpy(got_p.data(), p_r, kCsFloats * sizeof(float), cudaMemcpyDeviceToHost);
+                cudaMemcpy(got_g.data(), g_out, kCsFloats * sizeof(float), cudaMemcpyDeviceToHost);
+                check(same(got_p, p_theirs, "3-stream grouped recv") &&
+                          std::equal(g_p0.begin(), g_p0.end(), got_g.begin()),
+                      "3-stream grouped+ungrouped staging fence preserves both direction events");
+                cudaFree(p_s); cudaFree(p_r); cudaFree(g_in); cudaFree(g_out);
+            }
+
+            // (5) Grouped captured all_reduce_sum resize rejection resets group_depth_ cleanly (no stranded buffering).
+            {
+                const size_t huge_n = (size_t(24) << 20) + 1024u;  // larger than red_n warmed at top of rank_main
                 bool cap_resize_threw = false;
                 cudaGraph_t bad_gr = nullptr;
                 cudaStreamBeginCapture(s1, cudaStreamCaptureModeThreadLocal);
@@ -428,19 +560,25 @@ static int rank_main(int rank, int port) {
                   "transport recovers ungrouped after mid-group invalid peer");
         }
 
-        // Partial group submission followed by invalid peer must abort HostTransport and unblock BOTH
-        // a peer waiting on data recv AND a peer waiting on ctl_recv() after receiving the committed prefix,
-        // plus captured-reduction -> eager-growth -> replay safety on a fresh transport.
+        // HostTransport-only lifecycle and backpressure tests on isolated communicators:
+        // captured-reduction growth/replay, bounded-queue backpressure + tail packing + shutdown,
+        // clean-stop barrier, and partial-group-submission abort (Cases A & B).
         if (is_host_tp) {
-            auto open_pair_port = [&](int hint) {
+            int next_port = port + 1;
+            auto open_pair_port = [&]() {
                 int p = 0;
-                if (rank == 0) { p = tqllm::test_port_from(hint); tp.ctl_send(&p, sizeof p); }
-                else tp.ctl_recv(&p, sizeof p);
+                if (rank == 0) {
+                    p = tqllm::test_port_from(next_port);
+                    next_port = p + 1;
+                    tp.ctl_send(&p, sizeof p);
+                } else {
+                    tp.ctl_recv(&p, sizeof p);
+                }
                 return p;
             };
             // Captured P2P -> eager all_reduce growth -> captured all_reduce -> eager all_reduce growth -> graph replay.
             {
-                const int p_red = open_pair_port(port + 1);
+                const int p_red = open_pair_port();
                 TpComm tp_red(rank, 2, "127.0.0.1", p_red);
                 const size_t n1 = 256, n2 = 1024, n3 = 4096;
                 float * d1 = nullptr; float * d2 = nullptr; float * d3 = nullptr;
@@ -491,10 +629,115 @@ static int rank_main(int rank, int port) {
                 cudaFree(d1); cudaFree(d2); cudaFree(d3);
                 tp_red.mark_clean_stop();
             }
+            // Bounded receive-queue backpressure + short-read tail packing + clean shutdown while backpressured:
+            // (1) Rank 0 sends 64 tiny 1 KiB chunks, then coordinates over `tp` before streaming 5 x 48 MiB = 240 MiB
+            //     (> kMaxQueuedChunks * kRecvChunk = 72 MiB) while rank 1 stalls; verifies bit-exact delivery and
+            //     bounded host RSS during the stall without early-break deadlock on mismatch.
+            // (2) Rank 0 saturates backpressure on a fresh transport, signals rank 1, and syncs while rank 1 calls
+            //     shutdown() and holds `tp_bp` alive until rank 0 confirms !tp_bp.alive().
+            {
+                constexpr size_t kTinyN = 256;          // 1 KiB
+                constexpr int kTinyCount = 64;
+                constexpr size_t kBigN = size_t(12) << 20;  // 48 MiB
+                constexpr int kBigCount = 5;            // 240 MiB total
+                float * d_tiny = nullptr;
+                float * d_big = nullptr;
+                cudaMalloc(&d_tiny, kTinyN * sizeof(float));
+                cudaMalloc(&d_big, kBigN * sizeof(float));
+
+                auto read_rss_mib = []() -> long {
+#ifdef __linux__
+                    std::ifstream f("/proc/self/status");
+                    std::string line;
+                    while (std::getline(f, line)) {
+                        if (line.rfind("VmRSS:", 0) == 0) return std::atol(line.c_str() + 6) / 1024;
+                    }
+#endif
+                    return -1;
+                };
+
+                const auto big_pat = pattern(kBigN, 888);
+                int go = 1;
+                if (rank == 0) {
+                    for (int i = 0; i < kTinyCount; ++i) {
+                        up(d_tiny, pattern(kTinyN, 700 + i));
+                        tp.send(d_tiny, kTinyN * sizeof(float), 1, s);
+                        cudaStreamSynchronize(s);
+                    }
+                    up(d_big, big_pat);
+                    tp.ctl_send(&go, sizeof go);  // tiny sends and GPU upload done; let rank 1 sample rss_before
+                    tp.ctl_recv(&go, sizeof go);  // wait until rank 1 sampled rss_before before streaming burst
+                    for (int i = 0; i < kBigCount; ++i) tp.send(d_big, kBigN * sizeof(float), 1, s);
+                    check(cudaStreamSynchronize(s) == cudaSuccess, "backpressure burst sender sync");
+                } else {
+                    tp.ctl_recv(&go, sizeof go);
+                    const long rss_before = read_rss_mib();
+                    tp.ctl_send(&go, sizeof go);  // baseline sampled; release rank 0's 240 MiB burst
+                    long rss_stalled = rss_before;
+                    // Poll briefly until receiver reader fills queue (or cap at 300 ms) so RSS check observes real load.
+                    for (int iter = 0; iter < 30; ++iter) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                        rss_stalled = read_rss_mib();
+                        if (rss_before >= 0 && rss_stalled >= 0 && (rss_stalled - rss_before) >= 48) break;
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                    rss_stalled = read_rss_mib();
+                    if (rss_before >= 0 && rss_stalled >= 0) {
+                        check((rss_stalled - rss_before) < 144,
+                              "HostTransport backpressure caps receiver RSS well below 240 MiB burst");
+                    }
+                    bool tiny_ok = true;
+                    std::vector<float> got_tiny(kTinyN);
+                    for (int i = 0; i < kTinyCount; ++i) {
+                        tp.recv(d_tiny, kTinyN * sizeof(float), 0, s);
+                        cudaStreamSynchronize(s);
+                        cudaMemcpy(got_tiny.data(), d_tiny, kTinyN * sizeof(float), cudaMemcpyDeviceToHost);
+                        if (tiny_ok && !same(got_tiny, pattern(kTinyN, 700 + i), "packed tiny recv")) tiny_ok = false;
+                    }
+                    check(tiny_ok, "HostTransport packs 64 x 1 KiB short reads bit-exact");
+                    std::vector<float> got_big(kBigN);
+                    bool big_ok = true;
+                    for (int i = 0; i < kBigCount; ++i) {
+                        tp.recv(d_big, kBigN * sizeof(float), 0, s);
+                        cudaStreamSynchronize(s);
+                        cudaMemcpy(got_big.data(), d_big, kBigN * sizeof(float), cudaMemcpyDeviceToHost);
+                        if (big_ok && !same(got_big, big_pat, "backpressure big recv")) big_ok = false;
+                    }
+                    check(big_ok, "HostTransport backpressured 240 MiB burst matches bit-exact");
+                }
+
+                // Abort/shutdown while reader is blocked on space_cv backpressure must unblock sender before ~TpComm().
+                {
+                    const int p_bp = open_pair_port();
+                    TpComm tp_bp(rank, 2, "127.0.0.1", p_bp);
+                    int sig = 1;
+                    if (rank == 0) {
+                        bool pre_shutdown_ok = true;
+                        try {
+                            for (int i = 0; i < kBigCount; ++i) tp_bp.send(d_big, kBigN * sizeof(float), 1, s);
+                        } catch (const std::exception &) {
+                            pre_shutdown_ok = false;
+                        }
+                        check(pre_shutdown_ok, "all backpressure sends queue cleanly before peer shutdown");
+                        tp.ctl_send(&sig, sizeof sig);  // all 240 MiB sends queued before peer shuts down
+                        check(cudaStreamSynchronize(s) == cudaSuccess && !tp_bp.alive(),
+                              "sender unblocks cleanly when backpressured peer shuts down");
+                        tp.ctl_send(&sig, sizeof sig);  // release rank 1 to destroy tp_bp
+                    } else {
+                        tp.ctl_recv(&sig, sizeof sig);
+                        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+                        tp_bp.shutdown();
+                        check(!tp_bp.alive(), "backpressured receiver shuts down cleanly without deadlock");
+                        tp.ctl_recv(&sig, sizeof sig);  // hold tp_bp alive until sender confirms !alive()
+                    }
+                }
+                cudaFree(d_tiny);
+                cudaFree(d_big);
+            }
             // Clean-stop barrier: rank 0 sends its final message, marks clean stop, and exits scope immediately;
             // rank 1 sleeps past the watchdog poll interval before receiving, so ~HostTransport() must wait for rank 1.
             {
-                const int p_clean = open_pair_port(port + 2);
+                const int p_clean = open_pair_port();
                 const size_t n_clean = 1024;
                 float * dc = nullptr;
                 cudaMalloc(&dc, n_clean * sizeof(float));
@@ -523,18 +766,18 @@ static int rank_main(int rank, int port) {
                 }
                 cudaFree(dc);
             }
-            // Case A: peer queued grouped recv (both slices) before rank 0 triggers partial-submission abort;
-            // rank 0 keeps tp2 alive until rank 1 acknowledges observing !tp2.alive() over the independent tp channel.
+            // Case A: peer queued recv + mid-group collective + trailing recv before rank 0 triggers partial-submission
+            // abort; rank 0 keeps tp2 alive until rank 1 acknowledges observing !tp2.alive() over the independent tp channel.
             {
-                const int p2 = open_pair_port(port + 3);
+                const int p2 = open_pair_port();
                 TpComm tp2(rank, 2, "127.0.0.1", p2);
                 int sync_byte = 1;
                 if (rank == 0) {
-                    tp.ctl_recv(&sync_byte, sizeof sync_byte);  // wait until rank 1 has submitted its grouped recv
+                    tp.ctl_recv(&sync_byte, sizeof sync_byte);  // wait until rank 1 has submitted its recvs
                     bool threw = false;
                     tp2.group_begin();
                     tp2.send(sbufs[0], sizes[0] * sizeof(float), 1, s);
-                    tp2.recv(rbufs[0], sizes[0] * sizeof(float), 1, s);  // flushes send(0) -> group_submitted_=true
+                    tp2.all_reduce_sum(sbufs[1], sizes[1], s);  // flushes send(0) -> group_submitted_=true
                     try {
                         tp2.send(sbufs[1], sizes[1] * sizeof(float), 99, s);
                     } catch (const std::exception &) {
@@ -545,27 +788,26 @@ static int rank_main(int rank, int port) {
                           "partial group submission + invalid peer aborts HostTransport (data peer)");
                     tp.ctl_recv(&sync_byte, sizeof sync_byte);  // keep tp2 alive until rank 1 observes abort
                 } else {
-                    tp2.group_begin();
                     tp2.recv(rbufs[0], sizes[0] * sizeof(float), 0, s);
+                    tp2.all_reduce_sum(rbufs[1], sizes[1], s);
                     tp2.recv(rbufs[1], sizes[1] * sizeof(float), 0, s);
-                    tp2.group_end();
-                    tp.ctl_send(&sync_byte, sizeof sync_byte);  // confirm both recvs queued before rank 0 aborts
+                    tp.ctl_send(&sync_byte, sizeof sync_byte);  // confirm recvs queued before rank 0 aborts
                     cudaStreamSynchronize(s);
                     check(!tp2.alive(), "peer data recv unblocks cleanly after partial group submission abort");
                     tp.ctl_send(&sync_byte, sizeof sync_byte);  // release rank 0 to destroy tp2
                 }
             }
-            // Case B: peer receives the committed prefix and then blocks in ctl_recv(); rank 0 holds tp3 alive
-            // until rank 1 confirms ctl_recv() threw, so normal ~CtlStar() destruction cannot mask a missing shutdown.
+            // Case B: peer receives the committed prefix (flushed by mid-group all_reduce_sum) and then blocks in
+            // ctl_recv(); rank 0 holds tp3 alive until rank 1 confirms ctl_recv() threw.
             {
-                const int p3 = open_pair_port(port + 4);
+                const int p3 = open_pair_port();
                 TpComm tp3(rank, 2, "127.0.0.1", p3);
                 int sync_byte = 1;
                 if (rank == 0) {
                     up(sbufs[0], pattern(sizes[0], 350));
                     tp3.group_begin();
                     tp3.send(sbufs[0], sizes[0] * sizeof(float), 1, s);
-                    tp3.recv(rbufs[0], sizes[0] * sizeof(float), 1, s);  // flushes send(0) -> committed prefix delivered
+                    tp3.all_reduce_sum(sbufs[1], sizes[1], s);  // flushes send(0) -> committed prefix delivered
                     tp.ctl_recv(&sync_byte, sizeof sync_byte);  // wait until rank 1 confirmed prefix receipt
                     bool threw = false;
                     try {
@@ -580,6 +822,7 @@ static int rank_main(int rank, int port) {
                 } else {
                     up(rbufs[0], pattern(sizes[0], 360));
                     tp3.recv(rbufs[0], sizes[0] * sizeof(float), 0, s);
+                    tp3.all_reduce_sum(rbufs[1], sizes[1], s);
                     cudaStreamSynchronize(s);
                     {
                         std::vector<float> got(sizes[0]);
@@ -955,7 +1198,7 @@ int main(int argc, char ** argv) {
         // Test mixed-build negotiation in both rank orders (argv[0] as rank 0, then peer as rank 0).
         const int p0 = tqllm::test_port_from(base_port);
         const int r_ab = run_pair(argv[0], argv[2], p0);
-        const int p1 = tqllm::test_port_from(p0 + 1);
+        const int p1 = tqllm::test_port_from(p0 + 10);
         const int r_ba = run_pair(argv[2], argv[0], p1);
         return r_ab || r_ba ? 1 : 0;
     }
