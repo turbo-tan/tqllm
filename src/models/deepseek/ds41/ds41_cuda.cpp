@@ -68,20 +68,6 @@ void Ds41Cuda::set_penalties(float repeat, float frequency) {
     samp.frequency = frequency > 0.f ? frequency : 0.f;
 }
 
-// Between requests: refill the lent banks for at most kDs41IdleDrainMs (the server holds the generation lock meanwhile,
-// so a request arriving now waits at most that long); what is left drips in during the next decode.
-void Ds41Cuda::drain_idle() {
-    if (unusable) return;
-    release_mm_img_host();
-    return_device_memory();
-    pending_async_promotes.clear();
-    const auto start = Clock::now();
-    const size_t budget = current_peer_drip_budget();
-    while (budget > 0 && drip_refill_quietly(budget) > 0 &&
-           elapsed_us(start, Clock::now()) < uint64_t(kDs41IdleDrainMs) * 1000) {}
-    fit_host_tier(0);
-}
-
 uint32_t Ds41Cuda::prefill_chunk(const uint32_t *ids, int index, int pos, int n, bool sample, bool need_logits_on_rank0,
                                  bool client) {
     if (!prof.on) return forward(ids, pos, n, sample, nullptr, true, need_logits_on_rank0, client);
@@ -108,6 +94,7 @@ uint32_t Ds41Cuda::step(uint32_t id, uint32_t pos, bool sample, float *capture) 
         try {
             fit_host_tier_for_request(0);
         } catch (...) {
+            fail_split_idle();
             Ds41PrefillBorrow empty{};
             fail_prefill_setup(empty);
             throw;
@@ -131,6 +118,7 @@ void Ds41Cuda::verify(const uint32_t *tokens, int n, uint32_t pos, uint32_t *nex
         try {
             fit_host_tier_for_request(0);
         } catch (...) {
+            fail_split_idle();
             Ds41PrefillBorrow empty{};
             fail_prefill_setup(empty);
             throw;
@@ -159,29 +147,38 @@ bool Ds41Cuda::prefill_state(const std::vector<uint32_t> &ids, uint32_t pos) {
             fit_host_tier_for_request(size_t(chunk) * size_t(std::max(cfg.hidden, engram_w)) * sizeof(float) * 2);
         }
     } catch (...) {
+        fail_split_idle();
         Ds41PrefillBorrow empty{};
         fail_prefill_setup(empty);
         throw;
     }
     first_logits_ready = false;
-    prof.begin_request();
-    tier_log.begin_request(ids.size(), cache_stats(), bank ? bank->host_tier() : nullptr);
-    if (use_layer_major(ids.size())) {
-        prefill_layer_major(ids.data(), int(pos), int(ids.size()));
-    } else {
-        for (PrefillCursor cur(pos, pos + ids.size()); !cur.done();) {
-            const int n = cur.next(chunk);
-            prefill_chunk(ids.data() + (cur.at - pos), cur.passes, int(cur.at), n, false, false);
-            cur.take(n);
-            if (!tp || tp->rank() == 0) report_prefill(prefill_observer, cur);
+    try {
+        prof.begin_request();
+        tier_log.begin_request(ids.size(), cache_stats(), bank ? bank->host_tier() : nullptr);
+        if (use_layer_major(ids.size())) {
+            prefill_layer_major(ids.data(), int(pos), int(ids.size()));
+        } else {
+            for (PrefillCursor cur(pos, pos + ids.size()); !cur.done();) {
+                const int n = cur.next(chunk);
+                prefill_chunk(ids.data() + (cur.at - pos), cur.passes, int(cur.at), n, false, false);
+                cur.take(n);
+                if (!tp || tp->rank() == 0) report_prefill(prefill_observer, cur);
+            }
         }
+        if (prof.on) prof.end_request(tp ? tp->rank() : 0);
+        tier_log.end_prefill(tp ? tp->rank() : 0, cache_stats(), bank ? bank->host_tier() : nullptr);
+        if (route_trace.on) {
+            route_trace.flush();
+            route_trace.seed_pending = route_trace.on;
+        }
+    } catch (const PrefillCancelled &) {
+        throw;
+    } catch (...) {
+        fail_split_idle();
+        throw;
     }
-    if (prof.on) prof.end_request(tp ? tp->rank() : 0);
-    tier_log.end_prefill(tp ? tp->rank() : 0, cache_stats(), bank ? bank->host_tier() : nullptr);
-    if (route_trace.on) {
-        route_trace.flush();
-        route_trace.seed_pending = route_trace.on;
-    }
+    finish_request_idle();
     return true;
 }
 
@@ -368,9 +365,17 @@ int Ds41Cuda::lend_device_memory(size_t bytes) {
     pending_async_promotes.clear();
     synchronize();
     if (device_free_bytes() >= bytes) return 0;
-    if (pf_work && !pf_session.active) pf_work.reset();
+    if (pf_work && !pf_session.active) {
+        pf_work.reset();
+        notify_memory_released(/*freed_resource=*/true);
+    }
     if (device_free_bytes() >= bytes || !bank) return 0;
-    return banks().lend(bytes);
+    const int lent = banks().lend(bytes);
+    if (lent > 0) {
+        lent_retry_pending = true;
+        cluster_idle_pending.store(true, std::memory_order_release);
+    }
+    return lent;
 }
 
 BankOwner &Ds41Cuda::banks() {
@@ -400,10 +405,17 @@ void Ds41Cuda::return_device_memory() noexcept {
     if (!bank_owner || bank_owner->lent().empty()) return;
     if (unusable) {
         (void)bank_owner->take_lent();
+        lent_retry_pending = false;
         return;
     }
     (void)cudaDeviceSynchronize();
     (void)bank_owner->give_back();
+    if (bank_owner->lent().empty()) lent_retry_pending = false;
+    if (has_actionable_idle_work()) {
+        cluster_idle_pending.store(true, std::memory_order_release);
+    } else if (!tp) {
+        cluster_idle_pending.store(false, std::memory_order_release);
+    }
 }
 
 uint8_t *Ds41Cuda::ensure_engram_skip(size_t n) {
@@ -463,26 +475,33 @@ void Ds41Cuda::inject_window_image_embeddings(const std::vector<Ds41PendingImage
 }
 
 void Ds41Cuda::spec_abort(int) {
-    if (pf_session.active) {
-        release_prefill_borrow(pf_session.borrow, /*allow_refill=*/false);
-        pf_session = Ds41PrefillSession{};
+    try {
+        if (pf_session.active) {
+            release_prefill_borrow(pf_session.borrow, /*allow_refill=*/false);
+            pf_session = Ds41PrefillSession{};
+        }
+        shrink_host_rows();
+        if (route_trace.on) {
+            route_trace.flush();
+            route_trace.seed_pending = route_trace.on;
+        }
+        generated.clear();
+        clear_session_state();
+        if (bank_owner) (void)bank_owner->take_lent();
+        lent_retry_pending = false;
+        if (ngram_draft) ngram_spec.begin({}, false);
+        else copy_idx.reset();
+        if (dspark) dspark->reset();
+        verify_pending = VerifyPending{};
+        spec_count = {};
+        spec_reject_streak = 0;
+        first_logits_ready = false;
+        valid = false;
+    } catch (...) {
+        fail_split_idle();
+        throw;
     }
-    shrink_host_rows();
-    if (route_trace.on) {
-        route_trace.flush();
-        route_trace.seed_pending = route_trace.on;
-    }
-    generated.clear();
-    clear_session_state();
-    if (bank_owner) (void)bank_owner->take_lent();
-    if (ngram_draft) ngram_spec.begin({}, false);
-    else copy_idx.reset();
-    if (dspark) dspark->reset();
-    verify_pending = VerifyPending{};
-    spec_count = {};
-    spec_reject_streak = 0;
-    first_logits_ready = false;
-    valid = false;
+    finish_request_idle();
 }
 
 void Ds41Cuda::spec_prefill_begin(const std::vector<uint32_t> &ids, uint32_t limit, int drafts) {
@@ -500,6 +519,7 @@ void Ds41Cuda::spec_prefill_begin(const std::vector<uint32_t> &ids, uint32_t lim
             throw std::invalid_argument("deepseek41: prompt image span exceeds prompt length");
     }
     if (bank_owner) (void)bank_owner->take_lent();
+    lent_retry_pending = false;
     verify_pending = VerifyPending{};
     spec_count = {};
     spec_reject_streak = 0;
@@ -821,22 +841,34 @@ struct Ds41Cuda::StepOps {
 };
 
 bool Ds41Cuda::spec_advance() {
-    StepOps ops{*this};
-    uint32_t pos = position;  // forward and commit_verify move the engine's own
-    const bool more = spec_runner.advance({generated, pending_token, pos, generation_limit, capacity}, spec_count, ops);
-    return more || ops.any;  // a step that added tokens always says true: the caller looks at them before the answer ends
+    try {
+        StepOps ops{*this};
+        uint32_t pos = position;  // forward and commit_verify move the engine's own
+        const bool more = spec_runner.advance({generated, pending_token, pos, generation_limit, capacity}, spec_count, ops);
+        return more || ops.any;  // a step that added tokens always says true: the caller looks at them before the answer ends
+    } catch (...) {
+        fail_split_idle();
+        throw;
+    }
 }
 
 std::vector<uint32_t> Ds41Cuda::spec_finish(uint64_t *stats) {
-    if (stats) {
-        stats[0] = spec_count.steps;
-        stats[1] = spec_count.drafted;
-        stats[2] = spec_count.accepted;
-        stats[3] = elapsed_us(prefill_done, Clock::now());
-        stats[4] = prefill_us;
+    try {
+        if (stats) {
+            stats[0] = spec_count.steps;
+            stats[1] = spec_count.drafted;
+            stats[2] = spec_count.accepted;
+            stats[3] = elapsed_us(prefill_done, Clock::now());
+            stats[4] = prefill_us;
+        }
+        if (route_trace.on) route_trace.flush();
+        tier_log.end_request(tp ? tp->rank() : 0, spec_count.steps, generated.size(), cache_stats(),
+                             bank ? bank->host_tier() : nullptr);
+    } catch (...) {
+        fail_split_idle();
+        throw;
     }
-    if (route_trace.on) route_trace.flush();
-    tier_log.end_request(tp ? tp->rank() : 0, spec_count.steps, generated.size(), cache_stats(), bank ? bank->host_tier() : nullptr);
+    finish_request_idle();
     return std::move(generated);
 }
 
@@ -844,9 +876,19 @@ std::vector<uint32_t> Ds41Cuda::spec_finish(uint64_t *stats) {
 // it, so rank 0 does not stop while the others go on decoding and wait for its activations.
 std::vector<uint32_t> Ds41Cuda::generate_spec(const std::vector<uint32_t> &ids, uint32_t limit, int drafts, uint64_t *stats) {
     deferred_hook_error = nullptr;
-    spec_prefill_begin(ids, limit, drafts);
-    while (prefill_step(/*defer_hook_error=*/true)) {}
-    while (spec_advance()) {}
+    try {
+        spec_prefill_begin(ids, limit, drafts);
+        while (prefill_step(/*defer_hook_error=*/true)) {}
+        while (spec_advance()) {}
+    } catch (const PrefillCancelled &) {
+        try { spec_abort(0); } catch (...) {}
+        throw;
+    } catch (const std::invalid_argument &) {
+        throw;
+    } catch (...) {
+        fail_split_idle();
+        throw;
+    }
     auto out = spec_finish(stats);
     if (auto e = std::exchange(deferred_hook_error, nullptr)) std::rethrow_exception(e);
     return out;

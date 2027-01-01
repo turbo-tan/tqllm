@@ -604,6 +604,31 @@ void test_host_tier_reserve_env() {
     check(p_inram_low.reserve_bytes == (size_t(1536) << 20),
           "TQLLM_HOST_TIER_RESERVE overrides in-RAM 5% reserve too");
 }
+
+void test_host_tier_idle_reattach_rules() {
+    using tqllm::Ds41HostTierBlock;
+    using tqllm::ds41_host_tier_reattach_block;
+    check(ds41_host_tier_reattach_block(27, 40, /*added=*/1, /*target_add=*/1, /*first_fit=*/false,
+                                        /*ram_stopped=*/false, /*resource_stopped=*/false) == Ds41HostTierBlock::None,
+          "paced multi-GPU re-attach (+1/1 chunk, no stop) stays unblocked for next idle slice");
+    check(ds41_host_tier_reattach_block(40, 40, 1, 1, false, false, false) == Ds41HostTierBlock::None,
+          "reaching cap_chunks leaves re-attach unblocked (attached == target terminates idle_pending)");
+    check(ds41_host_tier_reattach_block(26, 40, 0, 0, false, false, false) == Ds41HostTierBlock::Ram,
+          "re-attach with target_add == 0 blocks as Ram to prevent idle spin");
+    check(ds41_host_tier_reattach_block(11, 20, 1, 2, false, false, false) == Ds41HostTierBlock::Ram,
+          "partial paced progress (added < target_add) blocks as Ram");
+    check(ds41_host_tier_reattach_block(11, 20, 1, 2, false, /*ram_stopped=*/true, false) == Ds41HostTierBlock::Ram,
+          "ram_stopped blocks as Ram");
+    check(ds41_host_tier_reattach_block(11, 20, 1, 2, false, false, /*resource_stopped=*/true) == Ds41HostTierBlock::Resource,
+          "vram/alloc stop blocks as Resource until memory is released");
+    check(ds41_host_tier_reattach_block(40, 60, 40, 40, /*first_fit=*/true, false, false) == Ds41HostTierBlock::Ram,
+          "first_fit stopping below cap_chunks blocks as Ram");
+    check(ds41_host_tier_reattach_block(40, 60, 40, 60, /*first_fit=*/true, false, /*resource_stopped=*/true) ==
+              Ds41HostTierBlock::Resource,
+          "first_fit stopped by VRAM/alloc blocks as Resource");
+    check(ds41_host_tier_reattach_block(26, 40, -14, 0, false, false, false) == Ds41HostTierBlock::Ram,
+          "detach (target_add == 0, added < 0) blocks as Ram");
+}
 }  // namespace
 
 int main() {
@@ -615,6 +640,7 @@ int main() {
     test_yoco_prefill_plan();
     test_x3_cublas_and_super_admit_plan();
     test_host_tier_reserve_env();
+    test_host_tier_idle_reattach_rules();
     if (failures) return 1;
     std::puts("ds41_prefill_plan: ok");
     return 0;

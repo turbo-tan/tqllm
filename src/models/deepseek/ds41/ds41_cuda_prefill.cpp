@@ -11,7 +11,10 @@
 #include "tp_comm.hpp"
 
 #include <algorithm>
+#include <array>
+#include <chrono>
 #include <cmath>
+#include <cstring>
 #include <limits>
 #include <numeric>
 #include <thread>
@@ -833,14 +836,17 @@ Ds41PrefillBorrow Ds41Cuda::acquire_prefill_work(int win_cap, int cand_stride, s
 }
 
 void Ds41Cuda::release_prefill_borrow(Ds41PrefillBorrow &borrow, bool allow_refill) {
+    const bool freed_super = (super_pf_work != nullptr);
     super_pf_work.reset();
     // the prefill may dip below the fit target for its buffers; the decode after it keeps the target free
-    const bool tight = pf_work && device_free_bytes() < decode_keep_free;
-    if (borrow.release_work_after || tight) {
+    const bool release_pf = borrow.release_work_after || (pf_work && device_free_bytes() < decode_keep_free);
+    const bool freed_pf = pf_work && release_pf;
+    if (release_pf) {
         pf_work.reset();
         if (borrow.ledger && borrow.ledger->state() == BankLedger::State::Borrowed)
             borrow.ledger->buffers_released();
     }
+    if (freed_super || freed_pf) notify_memory_released(/*freed_resource=*/true);
     if (!allow_refill || !bank) {
         borrow = Ds41PrefillBorrow{};
         return;
@@ -886,6 +892,139 @@ int Ds41Cuda::drip_refill_quietly(size_t budget) {
         std::fprintf(stderr, "deepseek41: bank refill stopped: %s\n", e.what());
         for (int l = 0; l < int(local.size()); ++l) bank->queue_refill(l, {});
         return 0;
+    }
+}
+
+void Ds41Cuda::fail_split_idle() noexcept {
+    cluster_idle_pending.store(false, std::memory_order_release);
+    if (tp) {
+        unusable = true;
+        tp->shutdown();
+    }
+}
+
+bool Ds41Cuda::idle_pending() const {
+    return !unusable.load(std::memory_order_acquire) &&
+           cluster_idle_pending.load(std::memory_order_acquire);
+}
+
+bool Ds41Cuda::has_actionable_idle_work(bool include_refill) const noexcept {
+    if (unusable.load(std::memory_order_acquire)) return false;
+    const bool refill = include_refill && bank && bank->refill_queued() && current_peer_drip_budget() > 0;
+    const bool lent = lent_retry_pending && bank_owner && !bank_owner->lent().empty();
+    const bool reattach = host_tier && bank && host_tier_fitted_once &&
+                          host_tier_reattach_block == Ds41HostTierBlock::None &&
+                          host_tier_min_viable_chunks <= host_tier_target_chunks &&
+                          host_tier->attached_chunks() < host_tier_target_chunks;
+    return refill || lent || reattach;
+}
+
+void Ds41Cuda::notify_memory_released(bool freed_resource) noexcept {
+    if (host_tier_reattach_block == Ds41HostTierBlock::Resource) {
+        if (freed_resource) host_tier_reattach_block = Ds41HostTierBlock::None;
+    } else if (host_tier_reattach_block == Ds41HostTierBlock::Ram) {
+        if (host_tier_can_attach_now()) host_tier_reattach_block = Ds41HostTierBlock::None;
+    }
+    if (has_actionable_idle_work()) cluster_idle_pending.store(true, std::memory_order_release);
+}
+
+void Ds41Cuda::sync_idle_pending(bool include_refill) noexcept {
+    if (unusable.load(std::memory_order_acquire)) {
+        cluster_idle_pending.store(false, std::memory_order_release);
+        if (tp) tp->shutdown();
+        return;
+    }
+    const bool local_flag = has_actionable_idle_work(include_refill);
+    if (!tp) {
+        cluster_idle_pending.store(local_flag, std::memory_order_release);
+        return;
+    }
+    if (!tp->alive()) {
+        fail_split_idle();
+        return;
+    }
+    int32_t mine = local_flag ? 1 : 0;
+    std::array<int32_t, TpComm::kMaxRanks> all{};
+    try {
+        tp->ctl_all_gather(&mine, all.data(), sizeof(mine));
+        if (!tp->alive()) throw std::runtime_error("deepseek41: layer split lost a rank");
+    } catch (...) {
+        fail_split_idle();
+        return;
+    }
+    bool any = false;
+    for (int r = 0; r < tp->world(); ++r)
+        if (all[size_t(r)] != 0) any = true;
+    cluster_idle_pending.store(any, std::memory_order_release);
+}
+
+void Ds41Cuda::finish_request_idle() noexcept {
+    if (host_tier_reattach_block == Ds41HostTierBlock::Ram && host_tier_can_attach_now())
+        host_tier_reattach_block = Ds41HostTierBlock::None;
+    sync_idle_pending(/*include_refill=*/true);
+}
+
+// Between requests: refill the lent banks for at most kDs41IdleDrainMs (the server holds the generation lock meanwhile,
+// so a request arriving now waits at most that long) and re-attach detached elastic HostTier chunks serially across
+// local multi-GPU ranks; what is left continues on the next idle slice while idle_pending() stays true.
+void Ds41Cuda::drain_idle() {
+    if (unusable.load(std::memory_order_acquire)) {
+        cluster_idle_pending.store(false, std::memory_order_release);
+        if (tp) tp->shutdown();
+        return;
+    }
+    try {
+        release_mm_img_host();
+        // Try returning any deferred loans once per idle wake; clear lent_retry_pending beforehand so
+        // BankReturn::Later (VRAM still tight, zero progress) never spins idle_pending().
+        lent_retry_pending = false;
+        return_device_memory();
+        pending_async_promotes.clear();
+        bool hit_time_budget = false;
+        const size_t budget = current_peer_drip_budget();
+        if (budget > 0 && bank && bank->refill_queued()) {
+            const auto start = std::chrono::steady_clock::now();
+            const cudaStream_t copies = bank_miss_stream ? bank_miss_stream : s();
+            const bool ram_only = host_tier_ram_only_refill();
+            try {
+                while (bank->drip_refill(budget, ram_only) > 0) {
+                    ds41_check(cudaStreamSynchronize(copies), "draining idle expert refill copies");
+                    const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
+                                        std::chrono::steady_clock::now() - start)
+                                        .count();
+                    if (us >= int64_t(kDs41IdleDrainMs) * 1000) {
+                        hit_time_budget = true;
+                        break;
+                    }
+                }
+            } catch (const std::exception &e) {
+                const bool is_oom = dynamic_cast<const std::bad_alloc *>(&e) != nullptr ||
+                                    std::strstr(e.what(), "out of memory") != nullptr;
+                const cudaError_t cerr = cudaGetLastError();
+                const bool cuda_ok = (cerr == cudaSuccess || cerr == cudaErrorMemoryAllocation);
+                const bool drained = cuda_ok && drain_streams();
+                if (!drained) unusable = true;
+                if (!is_oom || !drained || unusable || (tp && !tp->alive())) throw;
+                std::fprintf(stderr, "deepseek41: bank refill stopped: %s\n", e.what());
+                for (int l = 0; l < int(local.size()); ++l) bank->queue_refill(l, {});
+            }
+        }
+        if (tp && tp->world() > 1) {
+            if (!tp->alive()) throw std::runtime_error("deepseek41: layer split lost a rank");
+            std::array<int32_t, TpComm::kMaxRanks> bars{};
+            for (int turn = tp->world() - 1; turn >= 0; --turn) {
+                if (tp->rank() == turn) fit_host_tier(0);
+                int32_t bar = turn;
+                tp->ctl_all_gather(&bar, bars.data(), sizeof(bar));
+                if (!tp->alive()) throw std::runtime_error("deepseek41: layer split lost a rank");
+            }
+        } else {
+            fit_host_tier(0);
+        }
+        sync_idle_pending(/*include_refill=*/hit_time_budget);
+    } catch (...) {
+        fail_split_idle();
+        throw;
     }
 }
 
