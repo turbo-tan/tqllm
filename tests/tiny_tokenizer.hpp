@@ -1,6 +1,7 @@
 #pragma once
 // A GPT-2 style tokenizer for tests/grammar.cpp: one token per byte, a few JSON words, the special tokens of a chat model.
 #include "tqllm/tokenizer.hpp"
+#include <algorithm>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -11,7 +12,8 @@
 struct TinyTokenizer {
     tqllm::Tokenizer tok;
     int tokens = 0;
-    TinyTokenizer() {
+    TinyTokenizer() { reload(false); }
+    void reload(bool reversed) {  // reversed: the same bytes under other ids
         std::string b; uint64_t n = 0;
         auto u32 = [](std::string & s, uint32_t v) { s.append(reinterpret_cast<const char *>(&v), 4); };
         auto u64 = [](std::string & s, uint64_t v) { s.append(reinterpret_cast<const char *>(&v), 8); };
@@ -26,6 +28,7 @@ struct TinyTokenizer {
             if (cp < 128) s += char(cp); else { s += char(0xC0 | (cp >> 6)); s += char(0x80 | (cp & 63)); }
             toks.push_back(s); types.push_back(1);
         }
+        if (reversed) std::reverse(toks.begin(), toks.end());
         for (const char * s : {"{\"", "\":", "\"}", "label", "true", "false", "stop", "noise", "12"}) { toks.push_back(s); types.push_back(1); }
         for (const char * s : {"<|im_end|>", "</think>", "<tool_call>"}) { toks.push_back(s); types.push_back(3); }
         tokens = int(toks.size());

@@ -46,24 +46,38 @@ class common_chat_schema_builder {
         return value.get<int>();
     }
 
-    // a fractional bound is rounded inwards, towards the integers it still admits
-    static int64_t get_bound(const common_json & schema, const std::string & key, const std::string & path, bool round_up) {
+    // The lowest (lower) or highest integer that a bound admits; a fractional bound is rounded inwards. A bound beyond int64
+    // that excludes nothing below it is no bound (INT64_MIN / INT64_MAX); one that leaves no 64-bit integer is an error.
+    static int64_t get_bound(const common_json & schema, const std::string & key, const std::string & path, bool lower, bool exclusive) {
         const common_json & value = schema.at(key);
         if (!value.is_number()) {
             fail(path, key + " must be a number");
         }
-        double d = value.get<double>();
-        // outside int64: the nearest bound that leaves room for the +1 / -1 of an exclusive one
-        if (d >= 9223372036854775808.0 && !(value.is_number_integer() && value.get<int64_t>() > 0)) {
-            return INT64_MAX - 1;
+        const double d = value.get<double>();
+        // 2^63 as a double is also what INT64_MAX itself rounds to: an integer that kept its sign fits
+        const bool above = d >= 9223372036854775808.0 && !(value.is_number_integer() && value.get<int64_t>() > 0);
+        const bool below = d < -9223372036854775808.0;
+        if (above || below) {
+            if (above == lower) {
+                fail(path, key + " leaves no 64-bit integer");
+            }
+            return lower ? INT64_MIN : INT64_MAX;
         }
-        if (d < -9223372036854775808.0) {
-            return INT64_MIN + 1;
-        }
+        int64_t v;
         if (value.is_number_integer()) {
-            return value.get<int64_t>();
+            v = value.get<int64_t>();
+        } else {
+            const double whole = lower ? std::ceil(d) : std::floor(d);
+            v = (int64_t) whole;
+            exclusive = exclusive && whole == d;
         }
-        return (int64_t) (round_up ? std::ceil(d) : std::floor(d));
+        if (exclusive) {
+            if (v == (lower ? INT64_MAX : INT64_MIN)) {
+                fail(path, key + " leaves no 64-bit integer");
+            }
+            v += lower ? 1 : -1;
+        }
+        return v;
     }
 
     static common_chat_schema::string_format get_format(const common_json & schema, const std::string & path) {
@@ -231,14 +245,14 @@ class common_chat_schema_builder {
     common_chat_schema_ptr build_integer(const common_json & schema, const std::string & path) {
         auto node = std::make_unique<common_chat_schema_integer>();
         if (schema.contains("minimum")) {
-            node->minimum = get_bound(schema, "minimum", path, /* round_up */ true);
+            node->minimum = get_bound(schema, "minimum", path, /* lower */ true, /* exclusive */ false);
         } else if (schema.contains("exclusiveMinimum")) {
-            node->minimum = get_bound(schema, "exclusiveMinimum", path, /* round_up */ false) + 1;
+            node->minimum = get_bound(schema, "exclusiveMinimum", path, /* lower */ true, /* exclusive */ true);
         }
         if (schema.contains("maximum")) {
-            node->maximum = get_bound(schema, "maximum", path, /* round_up */ false);
+            node->maximum = get_bound(schema, "maximum", path, /* lower */ false, /* exclusive */ false);
         } else if (schema.contains("exclusiveMaximum")) {
-            node->maximum = get_bound(schema, "exclusiveMaximum", path, /* round_up */ true) - 1;
+            node->maximum = get_bound(schema, "exclusiveMaximum", path, /* lower */ false, /* exclusive */ true);
         }
         return node;
     }

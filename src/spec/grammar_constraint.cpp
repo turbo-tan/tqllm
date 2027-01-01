@@ -25,13 +25,10 @@ template <class F> void limited(F && f) {
 
 // the vocabulary in bytes: read once per tokenizer (a decode per id), shared by every grammar after that
 std::shared_ptr<const llama_vocab> read_vocab(const Tokenizer & tok) {
-    static std::mutex mu;
-    static const Tokenizer * of = nullptr;
-    static size_t of_size = 0;
-    static std::shared_ptr<const llama_vocab> kept;
-    std::lock_guard<std::mutex> lk(mu);
+    auto & kept = tok.grammar_vocab();
+    std::lock_guard<std::mutex> lk(kept.m);
+    if (kept.vocab) return std::static_pointer_cast<const llama_vocab>(kept.vocab);
     const size_t n = tok.vocab_size();
-    if (kept && of == &tok && of_size == n) return kept;
     auto v = std::make_shared<llama_vocab>();
     v->pieces.resize(n); v->eog.assign(n, 0);
     const size_t workers = std::clamp<size_t>(std::thread::hardware_concurrency(), 1, 8);
@@ -47,8 +44,8 @@ std::shared_ptr<const llama_vocab> read_vocab(const Tokenizer & tok) {
         // the engine ends a reply on both, whichever of them the file names as its end tokens
         if ((text == "<|im_end|>" || text == "<|endoftext|>") && size_t(id) < n) v->eog[size_t(id)] = 1;
     }
-    kept = v; of = &tok; of_size = n;
-    return kept;
+    kept.vocab = v;
+    return v;
 }
 
 struct FreeGrammar { void operator()(llama_grammar * g) const { llama_grammar_free_impl(g); } };

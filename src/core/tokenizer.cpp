@@ -213,6 +213,7 @@ bool Tokenizer::is_safe_cut_special(const std::string & tag) const {
 void Tokenizer::load(const std::string & path) {
     generation_ = next_generation();
     cache_ = std::make_shared<PieceCache>();
+    grammar_vocab_ = std::make_shared<GrammarVocab>();
     if (fitq::is_fitq_source(path) || hf_folder(path)) { load_gguf(path); return; }  // gguf_open() presents tokenizer.json as GGUF keys
     std::ifstream in(path, std::ios::binary);
     if (!in) throw std::runtime_error("cannot open tokenizer: " + path);

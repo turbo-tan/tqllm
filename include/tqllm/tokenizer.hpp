@@ -57,6 +57,10 @@ public:
     bool is_safe_cut_special(const std::string & text) const;
     // unique per-load vocabulary identity (refreshed on every load(), shared by copies of an immutable tokenizer)
     uint64_t generation() const { return generation_; }
+    // what the grammar engine reads of this vocabulary (src/spec/grammar_constraint.cpp makes it on the first grammar);
+    // shared by copies, new on every load()
+    struct GrammarVocab { std::mutex m; std::shared_ptr<const void> vocab; };
+    GrammarVocab & grammar_vocab() const { return *grammar_vocab_; }
 private:
     std::vector<std::string> id_to_piece_;
     std::unordered_map<std::string, uint32_t> piece_to_id_;
@@ -98,5 +102,6 @@ private:
         std::unordered_map<std::string, std::pair<std::vector<uint32_t>, std::vector<uint32_t>>> map;
     };
     std::shared_ptr<PieceCache> cache_ = std::make_shared<PieceCache>();
+    std::shared_ptr<GrammarVocab> grammar_vocab_ = std::make_shared<GrammarVocab>();
 };
 }

@@ -3,6 +3,7 @@
 #include "tqllm/token_constraint.hpp"
 #include <algorithm>
 #include <numeric>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -56,4 +57,34 @@ private:
     std::vector<std::unique_ptr<TokenConstraint>> own_;
     std::vector<uint8_t> made_;
 };
+
+// Greedy rows under a constraint: a token it forbids becomes the best allowed one of that row (row_logits(i): its logits).
+// A row behind a draft that was not the pick is never read, so it stays as it is and costs nothing.
+template <class RowLogits>
+inline void constrain_rows(std::vector<int> & v, const TokenConstraint & now, const int * block, const int * parents, RowLogits && row_logits) {
+    ConstraintRows states(now, block, parents, int(v.size()));
+    std::vector<uint8_t> read(v.size(), 1);
+    for (int i = 0; i < int(v.size()); ++i) {
+        if (i > 0) {
+            const size_t p = size_t(parents ? parents[i] : i - 1);
+            read[size_t(i)] = read[p] && v[p] == block[i];
+            if (!read[size_t(i)]) continue;
+        }
+        const auto * st = states.row(i);  // the pick before it was allowed, so there is one
+        uint8_t ok = 0;
+        st->allowed(&v[size_t(i)], 1, &ok);
+        if (ok) continue;
+        const auto top = allowed_top(*st, row_logits(i), 0.f);
+        if (top.empty()) throw ConstraintError("the grammar allows no token here");
+        v[size_t(i)] = top[0].second;
+    }
+}
+
+// One slot's step among others: when its constraint cannot go on, the reason goes to `error`, its reply ends here (false) and
+// the slots after it still step. Any other error is the caller's.
+template <class Step>
+inline bool step_or_end(std::string & error, Step && step) {
+    try { return step(); }
+    catch (const ConstraintError & e) { error = e.what(); return false; }
+}
 }  // namespace tqllm

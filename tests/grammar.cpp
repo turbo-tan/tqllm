@@ -22,6 +22,13 @@ std::string field_error(const std::string & body, RequestGrammar & g, bool ignor
 
 struct Req { RequestGrammar grammar; bool thinking = false; };
 
+// the whole text, one token per byte, as the complete reply
+bool matches(const tqllm::Tokenizer & tok, const TokenConstraint & from, const std::string & text, uint32_t eos) {
+    auto c = from.clone();
+    for (const char ch : text) if (!c->accept(tok.encode(std::string(1, ch))[0])) return false;
+    return c->accept(eos);
+}
+
 bool takes(const TokenConstraint & c, int id) { uint8_t k = 9; c.allowed(&id, 1, &k); return k == 1; }
 
 // a reply drawn from random logits, `greedy` or from the allowed set; the whole vocabulary is the reference for allowed_top
@@ -76,9 +83,13 @@ int main() {
     for (const char * bad : {R"({"grammar":7})", R"({"json_schema":"x"})", R"({"response_format":"json"})", R"({"response_format":{"type":"xml"}})",
                              R"({"response_format":{"type":"json_schema"}})", R"({"grammar":"root ::= \"a\"","json_schema":{"type":"object"}})",
                              R"({"json_schema":{"type":"nonsense"}})", R"({"json_schema":{"$ref":"#/nowhere"}})",
+                             R"({"response_format":{}})", R"({"response_format":{"schema":{"type":"object"}}})",
+                             R"({"response_format":{"type":5,"json_schema":{"schema":{"type":"object"}}}})",
+                             R"({"grammar":"root ::= \"a\"","grammar_lazy":"true"})", R"({"grammar":"root ::= \"a\"","grammar_lazy":[]})",
                              R"({"grammar":"root ::= \"a\"","grammar_lazy":true})", R"({"grammar":"root ::= \"a\"","tools":[{}]})"})
         if (field_error(bad, g).empty()) { std::printf("FAIL accepted: %s\n", bad); ++failed; }
     CHECK(!field_error(R"({"json_schema":{"type":"object"}})", g, true).empty());  // ignore_eos
+    CHECK(field_error(R"({"grammar":"root ::= \"a\"","grammar_lazy":false})", g).empty() && !g.gbnf.empty());
     CHECK(field_error(R"({"json_schema":{"type":"object"},"tools":[{}]})", g).empty() && g.or_tool_call);
     CHECK(field_error(R"({"grammar":"root ::= \"a\"","tools":[{}],"tool_choice":"none"})", g).empty() && !g.or_tool_call);
 
@@ -135,6 +146,16 @@ int main() {
         CHECK(c->accept(eos) && takes(*c, int(eos)) && !takes(*c, int(ids[0])));
     }
 
+    // {} is any JSON value; json_object is an object, with or without a schema
+    for (const char * any : {R"({"json_schema":{}})", R"({"response_format":{"type":"json_schema","json_schema":{"schema":{}}}})", R"({"response_format":{"type":"json_schema","schema":{}}})"}) {
+        const auto r = make(any, false);
+        for (const char * v : {"7", "\"a\"", "[1,2]", "true", "{\"a\":1}"}) CHECK(matches(tok, *r.grammar.constraint, v, eos));
+    }
+    for (const char * object : {R"({"response_format":{"type":"json_object"}})", R"({"response_format":{"type":"json_object","schema":{}}})"}) {
+        const auto r = make(object, false);
+        CHECK(matches(tok, *r.grammar.constraint, "{\"a\":1}", eos) && !matches(tok, *r.grammar.constraint, "7", eos));
+    }
+
     // ---- thinking, tools, thinking budget ---------------------------------------------------------------------------
     const uint32_t nl = tok.encode("\n")[0], brace = tok.encode("{")[0], a = tok.encode("a")[0];
     {
@@ -174,6 +195,52 @@ int main() {
         tqllm::ConstraintRows t(*c, tree, parents, 6);
         CHECK(!t.row(1) && t.row(5) && takes(*t.row(5), int(eos)) && t.row(3) && takes(*t.row(3), id("e")) && !takes(*t.row(3), int(eos)));
     }
+    {   // greedy rows: only the rows on the drawn path are asked, whatever the later rows happen to hold
+        const auto r = make(R"({"grammar":"root ::= \"a\" \"b\" <[999999]> | \"c\""})", false);
+        auto id = [&](const char * s) { return int(tok.encode(s)[0]); };
+        int asked = 0;
+        auto logits = [&](int) { ++asked; std::vector<float> lg(static_cast<size_t>(V), 0.f); lg[size_t(id("c"))] = 5.f; return lg; };
+        const auto before = make(R"g({"grammar":"root ::= \"x\" (\"a\" \"b\" <[999999]> | \"c\")"})g", false);
+        auto c = before.grammar.constraint->clone(); CHECK(c->accept(uint32_t(id("x"))));
+        // row 0 picks "c", row 1 (behind the draft "a") "b": row 2 stands in a branch where nothing is allowed
+        const int chain[3] = {id("x"), id("a"), id("b")};
+        std::vector<int> v{id("c"), id("b"), id("d")};
+        try { tqllm::constrain_rows(v, *c, chain, nullptr, logits); } catch (const tqllm::ConstraintError &) { CHECK(!"a row off the path ended the reply"); }
+        CHECK(v[0] == id("c") && v[1] == id("b") && v[2] == id("d") && asked == 0);
+        const int tree[4] = {id("x"), id("a"), id("c"), id("b")}, parents[4] = {-1, 0, 0, 1};
+        v = {id("c"), id("b"), id("d"), id("d")};
+        tqllm::constrain_rows(v, *c, tree, parents, logits);
+        CHECK(v[2] == int(eos) || takes(*[&] { auto e = c->clone(); e->accept(uint32_t(id("c"))); return e; }(), v[2]));
+        CHECK(v[1] == id("b") && v[3] == id("d") && asked == 1);
+        // on the path a dead end is an error, and a forbidden token is replaced
+        v = {id("z"), id("z"), id("z")};
+        tqllm::constrain_rows(v, *c, chain, nullptr, logits);
+        CHECK(v[0] == id("c"));
+        auto dead = c->clone(); CHECK(dead->accept(uint32_t(id("a"))) && dead->accept(uint32_t(id("b"))));
+        bool ended = false; v = {id("d")};
+        try { tqllm::constrain_rows(v, *dead, chain, nullptr, logits); } catch (const tqllm::ConstraintError &) { ended = true; }
+        CHECK(ended && takes(*r.grammar.constraint, id("a")));
+    }
+    {   // slots that step one after the other: a dead grammar ends its own slot, the others step; any other error is thrown
+        std::string error[3]; bool done[3] = {}; int steps = 0;
+        for (int i = 0; i < 3; ++i)
+            done[i] = !tqllm::step_or_end(error[i], [&]() -> bool { ++steps; if (i == 1) throw tqllm::ConstraintError("dead"); return true; });
+        CHECK(steps == 3 && !done[0] && done[1] && !done[2] && error[0].empty() && error[1] == "dead" && error[2].empty());
+        bool thrown = false;
+        try { tqllm::step_or_end(error[0], []() -> bool { throw std::runtime_error("out of memory"); }); } catch (const std::runtime_error &) { thrown = true; }
+        CHECK(thrown && error[0].empty());
+    }
+    {   // a second tokenizer has its own vocabulary, also at the address and size of the first one
+        auto second = std::make_unique<TinyTokenizer>();
+        const auto one = tqllm::make_grammar(second->tok, "root ::= \"a\"");
+        const int a1 = int(second->tok.encode("a")[0]);
+        CHECK(takes(*one, a1));
+        second->reload(/*reversed=*/true);
+        const int a2 = int(second->tok.encode("a")[0]);
+        const auto two = tqllm::make_grammar(second->tok, "root ::= \"a\"");
+        CHECK(a1 != a2 && takes(*two, a2) && !takes(*two, a1));
+        CHECK(takes(*one, a1));  // a grammar made before keeps its own
+    }
     // ---- hostile and ambiguous grammars end in an error, in bounded time -------------------------------------------------
     {
         const auto t0 = std::chrono::steady_clock::now();
@@ -191,6 +258,18 @@ int main() {
         bool stopped = false;
         try { for (int i = 0; i < 200; ++i) c->accept(a); } catch (const tqllm::ConstraintError &) { stopped = true; }
         CHECK(stopped);
+        std::string many = R"({"json_schema":{"type":"object","additionalProperties":false,"properties":{)";
+        for (int i = 0; i < 20000; ++i) many += (i ? ",\"p" : "\"p") + std::to_string(i) + "\":{\"type\":\"boolean\"}";
+        Req wide;  // 20,000 optional properties: was a recursion per property and a copy of the list in each
+        CHECK(field_error(many + "}}}", wide.grammar).empty());
+        CHECK(!tqserve::attach_grammar(wide, tok, true, "</think>").empty());
+        std::string rep = "root ::= ", text = "root ::= \"";
+        for (int i = 0; i < 80000; ++i) rep += "\"a\"{2000} ";
+        for (int i = 0; i < 500000; ++i) text += 'a';
+        for (const auto & big : {rep, text + "\"{2000}", text + "\"{0,2000}", "root ::= (" + rep.substr(9) + ")*"}) {
+            Req r2; r2.grammar.gbnf = big;
+            CHECK(tqserve::attach_grammar(r2, tok, true, "</think>").find("too large together") != std::string::npos);
+        }
         CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(60));
     }
     {   // a large ordinary schema stays inside the limit
@@ -218,6 +297,44 @@ int main() {
             const auto r = make(std::string(R"({"json_schema":{"type":"integer","minimum":0,"maximum":)") + top + "}}", false);
             CHECK(!takes(*r.grammar.constraint, int(tok.encode("-")[0])) && takes(*r.grammar.constraint, int(tok.encode("7")[0])));
         }
+    }
+    {   // integer bounds against plain comparison: small ones number by number, then the ends of int64
+        auto integer = [&](const std::string & bounds) { return make(R"({"json_schema":{"type":"integer",)" + bounds + "}}", false); };
+        for (const int low : {-120, -99, -10, -7, -1, 0, 1, 7, 10, 42, 100})
+            for (const int high : {-100, -11, -7, 0, 5, 9, 10, 99, 123}) {
+                const auto lo = integer("\"minimum\":" + std::to_string(low)), hi = integer("\"exclusiveMaximum\":" + std::to_string(high));
+                Req both; const bool some = low <= high;
+                CHECK(field_error(R"({"json_schema":{"type":"integer","minimum":)" + std::to_string(low) + ",\"maximum\":" + std::to_string(high) + "}}", both.grammar).empty() == some);
+                if (some) CHECK(tqserve::attach_grammar(both, tok, true, "</think>").empty());
+                for (int n = -130; n <= 130; ++n) {
+                    const auto s = std::to_string(n);
+                    if (matches(tok, *lo.grammar.constraint, s, eos) != (n >= low)) { std::printf("FAIL minimum %d: %d\n", low, n); ++failed; }
+                    if (matches(tok, *hi.grammar.constraint, s, eos) != (n < high)) { std::printf("FAIL exclusiveMaximum %d: %d\n", high, n); ++failed; }
+                    if (some) CHECK(matches(tok, *both.grammar.constraint, s, eos) == (n >= low && n <= high));
+                }
+                for (const char * bad : {"-012", "-07", "007", "012", "-", ""})
+                    CHECK(!matches(tok, *lo.grammar.constraint, bad, eos) && !matches(tok, *hi.grammar.constraint, bad, eos));
+            }
+        struct End { const char * bounds; std::vector<const char *> in, out; };
+        for (const auto & e : std::vector<End>{
+                 {"\"minimum\":2000000000000000000", {"2000000000000000000", "2999999999999999999", "9223372036854775807"}, {"1999999999999999999", "0", "-3", "200000000000000000"}},
+                 {"\"minimum\":1234567890123456", {"1234567890123456", "1234567890123457", "9000000000000000000"}, {"1234567890123455", "999999999999999"}},
+                 {"\"maximum\":-2000000000000000000", {"-2000000000000000000", "-9223372036854775808"}, {"-1999999999999999999", "0", "3"}},
+                 {"\"minimum\":9223372036854775807", {"9223372036854775807"}, {"9223372036854775806", "1"}},
+                 {"\"exclusiveMinimum\":9223372036854775806", {"9223372036854775807"}, {"9223372036854775806", "-1"}},
+                 {"\"maximum\":-9223372036854775808", {"-9223372036854775808"}, {"-9223372036854775807", "0"}},
+                 {"\"exclusiveMaximum\":-9223372036854775807", {"-9223372036854775808"}, {"-9223372036854775807", "0"}},
+                 {"\"minimum\":-9223372036854775807", {"-9223372036854775807", "-1", "0", "5"}, {"-9223372036854775808"}},
+                 {"\"minimum\":-1e30", {"-5", "0", "5"}, {"x"}}, {"\"maximum\":1e30", {"-5", "0", "5"}, {"x"}},
+                 {"\"exclusiveMinimum\":-1e30,\"maximum\":3", {"-5", "3"}, {"4"}}, {"\"minimum\":3,\"exclusiveMaximum\":1e30", {"3", "4"}, {"2", "-4"}},
+                 {"\"exclusiveMinimum\":1.5", {"2", "10"}, {"1", "0"}}, {"\"exclusiveMaximum\":-1.5", {"-2", "-10"}, {"-1", "0"}}}) {
+            const auto r = integer(e.bounds);
+            for (const char * n : e.in) if (!matches(tok, *r.grammar.constraint, n, eos)) { std::printf("FAIL %s refuses %s\n", e.bounds, n); ++failed; }
+            for (const char * n : e.out) if (matches(tok, *r.grammar.constraint, n, eos)) { std::printf("FAIL %s takes %s\n", e.bounds, n); ++failed; }
+        }
+        for (const char * none : {"\"exclusiveMinimum\":9223372036854775807", "\"exclusiveMaximum\":-9223372036854775808", "\"minimum\":1e30", "\"maximum\":-1e30",
+                                  "\"minimum\":9223372036854775808", "\"minimum\":5,\"maximum\":3"})
+            if (field_error(std::string(R"({"json_schema":{"type":"integer",)") + none + "}}", g).empty()) { std::printf("FAIL accepted: %s\n", none); ++failed; }
     }
     std::printf(failed ? "%d checks failed\n" : "grammar: all checks passed\n", failed);
     return failed != 0;
