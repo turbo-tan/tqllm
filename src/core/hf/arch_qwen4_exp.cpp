@@ -168,6 +168,11 @@ std::string hf_qwen4_exp_prefix(const HfFolder & h) {
     return "model.";
 }
 
+uint64_t hf_qwen4_exp_vocab(const HfFolder & h, const std::string & prefix) {
+    if (h.config().get("vocab_size")) return uint64_t(h.count("vocab_size"));
+    return hf_dim(h.at(prefix + (h.has(prefix + "embed_tokens.trellis") ? "embed_tokens.trellis" : "embed_tokens.weight")), 0);
+}
+
 void hf_map_qwen4_exp(const HfFolder & h, GgufFile & f) {
     const Json & c = h.config();
     const int L = h.count("num_hidden_layers");
@@ -175,9 +180,9 @@ void hf_map_qwen4_exp(const HfFolder & h, GgufFile & f) {
     const uint64_t hd = h.count("linear_value_head_dim", 1), kd = h.count("linear_key_head_dim", 1);
     const bool qwen4_moe = h.architecture() == "Qwen4MoeForConditionalGeneration";
     const std::string P = hf_qwen4_exp_prefix(h);
-    const std::string LM = h.has("language_model.lm_head.weight") ? "language_model.lm_head"
-                         : h.has("lm_head.weight") || h.has("lm_head.trellis") ? "lm_head"
-                                                                  : "model.lm_head";
+    std::string LM = "model.lm_head";
+    for (const char * p : {"lm_head", "language_model.lm_head"})
+        for (const char * part : {".weight", ".trellis"}) if (h.has(std::string(p) + part)) LM = p;  // plain or EXL3
     const std::string M = h.has("language_model.mtp.fc_hidden.weight") ? "language_model.mtp." : "mtp.";
     std::vector<double> ple_layers;
     for (int l = 0; l < L; ++l) if (h.has(P + "layers." + std::to_string(l) + ".ple.key_proj.weight")) ple_layers.push_back(l);
@@ -203,10 +208,11 @@ void hf_map_qwen4_exp(const HfFolder & h, GgufFile & f) {
         if (h.has(e + "ngram_heads_vocab_sizes")) arr("ple.head_vocab_sizes", ints("ngram_heads_vocab_sizes"));
     }
 
-    const uint64_t vocab = (c.get("vocab_size") ? uint64_t(h.count("vocab_size")) : hf_dim(h.at(P + "embed_tokens.weight"), 0));
-    h.tokenizer(f, qwen4_moe ? "qwen4" : "qwen35", vocab);
+    h.tokenizer(f, qwen4_moe ? "qwen4" : "qwen35", hf_qwen4_exp_vocab(h, P));
 
-    if (h.has(LM + ".trellis")) { map_exl3(h, f, P, LM, full); return; }
+    const Json * packed = h.root().get("quantization_config");  // by the folder's own word: any of its matrices may be plain
+    const Json * method = packed ? packed->get("quant_method") : nullptr;
+    if ((method && method->str == "exl3") || h.has(LM + ".trellis")) { map_exl3(h, f, P, LM, full); return; }
 
     const Json * qcfg = h.root().get("quantization");
     const bool mlx_direct = qcfg && ((qcfg->get("mode") && qcfg->get("mode")->str != "affine") ||

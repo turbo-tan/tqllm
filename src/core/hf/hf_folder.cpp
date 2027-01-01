@@ -950,7 +950,7 @@ GgufTensor HfFolder::matrix(const std::string & m, const HfBlockOrder & rows, co
             const uint64_t es = base.type == GGML_F32 ? 4 : base.type == GGML_BF16 || base.type == GGML_F16 ? 2 : 0, n = base.ne[0];
             if (!es || !has(m + ".weight")) throw std::runtime_error("hf: column order on a packed matrix is not supported: " + m);
             GgufTensor t = matrix(m, rows, {});
-            if (!t.make) t = values(m + ".weight", base.type, {n, base.ne[1]});
+            if (!t.make) t = values(m + ".weight", base.type, {base.ne[1], n});  // rows first, as stored
             t.make = hf_reorder_columns(std::move(t.make), cols, n, es);
             return t;
         }
@@ -1885,21 +1885,8 @@ GgufTensor HfFolder::q4_rows(const std::vector<std::string> & ms) const {
         }
     };
     t.warm = [as](int threads) {
-        std::vector<const SafeTensor *> parts; for (const auto & a : *as) for (const SafeTensor * p : {&a.w, &a.s, &a.b}) parts.push_back(p);
-        std::atomic<size_t> next{0}, done{0}; std::vector<std::thread> pool;
-        for (int i = 0; i < std::max(1, threads); ++i) pool.emplace_back([&] {
-            std::vector<char> buf(size_t(1) << 24);
-            for (size_t j; (j = next++) < parts.size();) {
-                const SafeTensor & p = *parts[j]; const tqllm::os::ReadFile f(p.file); if (!f.ok()) continue;
-                for (uint64_t at = 0; at < p.bytes; at += buf.size()) {
-                    const int64_t r = f.read_at(buf.data(), size_t(std::min<uint64_t>(buf.size(), p.bytes - at)), p.begin + at);
-                    if (r <= 0) break;
-                    done += size_t(r);
-                }
-            }
-        });
-        for (auto & th : pool) th.join();
-        return size_t(done);
+        std::vector<SafeTensor> parts; for (const auto & a : *as) parts.insert(parts.end(), {a.w, a.s, a.b});
+        return hf_warm(parts, threads);
     };
     t.make = []() -> std::vector<char> { throw std::runtime_error("hf: a row-gathered table is read by row (gather_rows), not whole"); };
     return t;

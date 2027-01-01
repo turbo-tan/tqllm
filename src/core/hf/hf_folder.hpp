@@ -150,6 +150,10 @@ private:
 uint16_t hf_to_bf16(float v);
 uint16_t hf_to_f16(float v);
 // The bytes of `make` (rows of n values of es bytes) with blocks of columns in a new order: block j is stored block order[j].
+// An order that leaves the matrix is refused: blocks of 0, past `extent` rows (or columns), an index past the blocks.
+void hf_check_order(const HfBlockOrder & o, uint64_t extent, const std::string & what);
+// Reads the stored tensors once so that their pages are cached; the bytes read.
+size_t hf_warm(const std::vector<SafeTensor> & parts, int threads);
 std::function<std::vector<char>()> hf_reorder_columns(std::function<std::vector<char>()> make, HfBlockOrder cols, uint64_t n, uint64_t es);
 // The HF value conversion also applies to exact FITQ tensors stored as byte ranges.
 GgufTensor hf_tensor_values(const SafeTensor & tensor, const std::string & name, uint32_t type, std::vector<uint64_t> shape,
@@ -161,6 +165,7 @@ std::string hf_folder_arch(const std::string & path);
 bool hf_folder_exl3(const std::string & path);
 // Where a Qwen4-MoE folder keeps its text tensors ("model.language_model." and the like).
 std::string hf_qwen4_exp_prefix(const HfFolder & h);
+uint64_t hf_qwen4_exp_vocab(const HfFolder & h, const std::string & prefix);  // vocab_size, else the token table's rows
 // True when `path` is a checkpoint folder of an architecture hf_arch.cpp maps.
 inline bool hf_folder(const std::string & path) { return !hf_folder_arch(path).empty(); }
 

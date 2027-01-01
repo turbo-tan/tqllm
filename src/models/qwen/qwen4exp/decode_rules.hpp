@@ -1279,10 +1279,11 @@ constexpr bool kCpuMissPoolBuilt = false;
 // skip 8 with the pool ran 75-118 tok/s, without it 77-119 (11-20, 2 rounds each), and on .188 the pool beside the copy
 // engine's DMA is the platform fault's trigger (20261120_skip3). Small cards keep it (their CPU-owned experts, F26).
 // Whether CpuMissPool can compute an expert projection of GGUF tensor type `type`: supports all non-trellis GGUF
-// formats plus GGML_TQT (306), excluding trellis formats without a fast CPU decoder (TQT2=307, TQT3=308, FNT=330..346, 380..383).
+// formats plus GGML_TQT (306), excluding trellis formats the pool has no decoder for (TQT2=307, TQT3=308, X3=320, FNT=330..346, 380..383).
 inline bool cpu_miss_supports_type(int type) {
     if (type < 0) return false;
     if (type == 307 || type == 308) return false;        // GGML_TQT2, GGML_TQT3
+    if (type == 320) return false;                       // GGML_X3: a miss is copied to the card
     if (type >= 330 && type <= 346) return false;        // GGML_FNT*: 640- and 512-weight groups, FNT-kX
     if (type >= 380 && type <= 386) return false;        // GGML_FNT*G768
     if (gguf_is_fitq_internal(uint32_t(type))) return false; // GGML_FITQ_* / GGML_FITQ2_*
