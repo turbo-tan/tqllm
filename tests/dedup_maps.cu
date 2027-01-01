@@ -4,6 +4,7 @@
 #include "experts/moe_kernels.cuh"
 #include "formats/weight/quant_kernels.cuh"
 #include "models/qwen/qwen4exp/decode_rules.hpp"
+#include "moe_topk_parity_test.hpp"
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
@@ -145,6 +146,8 @@ int main() {
         cudaFree(d_l); cudaFree(d_so);
         for (int i = 0; i < 2; ++i) { cudaFree(d_w[i]); cudaFree(d_sw[i]); cudaFree(d_id[i]); cudaFree(d_sl[i]); cudaFree(d_gu[i]); cudaFree(d_dn[i]); }
     }
+    if (!moe_topk_parity_test::run_moe_topk_warp_parity_tests("dedup-maps")) ok = false;
+    ++cases;
     // moe_dedup_stats runtime smoke check (exercises cudaMemcpyFromSymbol + nullptr guard).
     {
         tqllm_cuda::moe_dedup_stats(nullptr);

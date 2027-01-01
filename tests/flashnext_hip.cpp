@@ -9,6 +9,7 @@
 #include "formats/weight/quant_kernels.cuh"
 #include "formats/weight/volta_gemv.hpp"
 #include "models/qwen/qwen4exp/qwen4exp_kernels.cuh"
+#include "moe_topk_parity_test.hpp"
 #include "spec/dflash_kernels.cuh"
 
 #include <cublas_v2.h>
@@ -1517,6 +1518,7 @@ void test_moe() {
         (void) cudaStreamDestroy(st);
     }
 
+    check(moe_topk_parity_test::run_moe_topk_warp_parity_tests("flashnext-hip"), "moe topk warp/dedup parity");
     std::printf("ok: moe (router + route_topk_slots + dedup + non-finite + logits_filter)\n");
 }
 

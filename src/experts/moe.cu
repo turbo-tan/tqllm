@@ -174,8 +174,11 @@ __device__ __forceinline__ void topk_warp_body(const float * logits, int * ids, 
             if (j < e) p[q][r] = safe_prob(p[q][r] / sum);
         }
     float selected = 0.f;
-    constexpr int KR = K_FIX > 0 ? K_FIX : 32;  // lane 0 keeps up to KR selected weights in registers and writes each once, scaled (no reload)
-    float kept[KR];
+    // For kk <= 32, each lane holds one winner (lane == i) in scalar registers instead of a
+    // lane-0 kept[32] array, avoiding local-array stack/scratch spills and enabling coalesced
+    // parallel stores across the warp.
+    float my_wv = 0.f;
+    int my_id = 0;
 #pragma unroll
     for (int i = 0; i < (K_FIX > 0 ? K_FIX : kk); ++i) {
         float value = -CUDART_INF_F; int best = e;
@@ -203,11 +206,12 @@ __device__ __forceinline__ void topk_warp_body(const float * logits, int * ids, 
 #endif
         if (best < 0 || best >= e) { best = 0; value = 0.f; }
         const float wv = safe_prob(value);
-        if (!lane) {
+        if (kk <= 32) {
+            if (lane == i) { my_id = best; my_wv = wv; }
+        } else if (!lane) {
             ids[int64_t(token) * kk + i] = best;
             if (s_ids) s_ids[int64_t(token) * kk + i] = best;
-            if (kk <= KR) kept[i < KR ? i : 0] = wv;
-            else weights[int64_t(token) * kk + i] = wv;
+            weights[int64_t(token) * kk + i] = wv;
         }
         selected += wv;
 #pragma unroll
@@ -215,15 +219,18 @@ __device__ __forceinline__ void topk_warp_body(const float * logits, int * ids, 
 #pragma unroll
             for (int q = 0; q < 8; ++q) if (lane + 32 * q + 256 * r == best) p[q][r] = -1.f;
     }
-    if (!lane) {
-        const float total = fmaxf(selected, 6.103515625e-5f);
-        const float factor = (scale == 0.f ? 1.f : scale) / total;
-        if (kk <= KR) {
-#pragma unroll
-            for (int i = 0; i < KR; ++i) if (i < kk) weights[int64_t(token) * kk + i] = kept[i] * factor;
-        } else for (int i = 0; i < kk; ++i) weights[int64_t(token) * kk + i] *= factor;
-        shared_weights[token] = 1.f / (1.f + expf(-shared_logit));
+    const float total = fmaxf(selected, 6.103515625e-5f);
+    const float factor = (scale == 0.f ? 1.f : scale) / total;
+    if (kk <= 32) {
+        if (lane < kk) {
+            ids[int64_t(token) * kk + lane] = my_id;
+            if (s_ids) s_ids[int64_t(token) * kk + lane] = my_id;
+            weights[int64_t(token) * kk + lane] = my_wv * factor;
+        }
+    } else if (!lane) {
+        for (int i = 0; i < kk; ++i) weights[int64_t(token) * kk + i] *= factor;
     }
+    if (!lane) shared_weights[token] = 1.f / (1.f + expf(-shared_logit));
 }
 template <int R>
 __global__ void topk_warp_k(const float * logits, int * ids, float * weights, float * shared_weights, int e, int k, float scale) {
@@ -233,6 +240,7 @@ template <int R>
 __global__ void topk_warp_slots_k(const float * logits, const int * slot_of, int * ids, int * slots, float * weights,
                                   float * shared_weights, int e, int k, float scale, int tail_r, int tail_renorm) {
     topk_warp_body<R>(logits, ids, weights, shared_weights, e, k, scale, blockIdx.x, threadIdx.x);
+    __syncthreads();  // ensure lane 0 observes parallel warp stores to ids/weights before tail_skip and slot lookup
     const int lane = threadIdx.x, token = blockIdx.x;
     if (!lane) {
         int * id = ids + int64_t(token) * k;
