@@ -6,6 +6,7 @@
 #include "device_caps.hpp"
 #include "gemma4_engine.hpp"
 #include "hf_folder.hpp"
+#include "models/muse/glimmer/muse_continuation.hpp"
 #include "split_launch.hpp"
 
 #include <initializer_list>
@@ -101,8 +102,7 @@ void register_builtin_engines() {
                          const std::string kv_fmt =
                              (!o.kv.empty() || !o.cache_k.empty() || !o.cache_v.empty()) ? o.kv_format() : std::string{};
                          const int embed_host = o.embed_host ? 1 : (o.embed_host_set ? 0 : (o.fit ? -1 : 0));
-                         // On by default for one conversation on one card; a resumed prompt can round differently, so not with strict.
-                         const bool keep_chat = slots == 1 && !o.split_layers && !o.split_tp && !o.exact_strict;
+                         const bool keep_chat = muse_keeps_chats(o.split_layers || o.split_tp, o.exact_strict);
                          return make_muse_engine(m, t, c, o.draft_model, kv_fmt, o.split_layers, o.split_at, o.split_tp, slots, embed_host,
                                                  {std::max(0, o.qsa_from), o.tree, o.prompt_cache_or(keep_chat), o.image_bytes, o.exact, o.exact_strict,
                                                   o.prefill_int8, o.prefill_fp8});
