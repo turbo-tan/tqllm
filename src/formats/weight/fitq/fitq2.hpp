@@ -141,6 +141,9 @@ void v2_epilogue(const Mat &, const float * accum, void * out, A8OutMode mode, i
 void v2_epilogue_grouped(const V2DenseSlices &, int rows, const float * accum, void * out,
                          A8OutMode mode, int tokens, int splits, int rot_out, cudaStream_t);
 void v2_dequantize(const Mat &, __half * out, cudaStream_t);
+// Backend-preferred dense decode split-K (in [1, plan_v2_dense_mma().splits] so shared constexpr workspace
+// upper bounds remain valid, and constant over tokens 1..8 and grouped/ungrouped calls for bit-exact parity).
+int v2_dense_decode_splits(int rows, int cols, int tokens, bool plain8) noexcept;
 
 size_t v2_expert_extra_bytes(int rows, int cols, const A8ExpertRoutes & routes, bool paired);
 void v2_expert_gateup_a8(const Mat & g, const Mat & u, int rows, const float * x, const A8ExpertRoutes & routes,

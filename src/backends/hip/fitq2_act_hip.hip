@@ -291,4 +291,18 @@ void v2_dequantize(const Mat & m, __half * out, cudaStream_t s) {
     scratch.release();
 }
 
+// HIP dense decode/WMMA kernels tile 16 rows/CTA for KW=4 (32 for KW=2, vs 128-row CTAs on CUDA), so
+// rows >= 2048 (>= 128 CTAs at KW=4) already saturates wave32 GPUs at splits = 1 and unlocks the fused
+// epilogue when rot_out == 1. For cols >= 4096, 256 < rows < 2048 peaks at splits = 4 (rows <= 256 keeps 8).
+int v2_dense_decode_splits(int rows, int cols, int tokens, bool plain8) noexcept {
+    const int base = plan_v2_dense_mma(rows, cols, tokens, plain8).splits;
+    if (base <= 1 || rows <= 0 || cols <= 0) return base;
+    int hip_sp = 1;
+    if (rows < 2048) {
+        if (cols >= 4096) hip_sp = (rows <= 256) ? 8 : 4;
+        else if (cols >= 2048) hip_sp = 2;
+    }
+    return std::min(base, hip_sp);
+}
+
 }  // namespace tqllm::fitq
