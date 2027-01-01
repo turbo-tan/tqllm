@@ -24,6 +24,26 @@ void check_attn_launch(const char * what) {
 
 constexpr float kNegInf = -3.402823466e+38f;
 
+__device__ __forceinline__ float max_nan(float a, float b) {
+    return (isnan(a) || isnan(b)) ? NAN : fmaxf(a, b);
+}
+
+__device__ __forceinline__ float2 unpack_bf16x2(uint32_t raw) {
+    return make_float2(__bfloat162float(__ushort_as_bfloat16(static_cast<unsigned short>(raw & 0xFFFFu))),
+                       __bfloat162float(__ushort_as_bfloat16(static_cast<unsigned short>(raw >> 16))));
+}
+
+__device__ __forceinline__ void rescale_mqa_head(float & m, float & l, float (&o)[8], float m_tile) {
+    const float m_new = max_nan(m, m_tile);
+    if (m_new != m || !isfinite(m_new) || isnan(l)) {
+        const float a = (l > 0.0f || isnan(l) || isnan(m_new)) ? expf(m - m_new) : 0.0f;
+        l *= a;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) o[k] *= a;
+        m = m_new;
+    }
+}
+
 __global__ void dsa_kv_write_k(const float * __restrict__ k_in, const float * __restrict__ v_in,
                                const float * __restrict__ ik_in,
                                __nv_bfloat16 * __restrict__ k_cache, __nv_bfloat16 * __restrict__ v_cache,
@@ -62,11 +82,12 @@ __global__ void dsa_mqa_k(const float * __restrict__ q, const __nv_bfloat16 * __
 
     const float * qh = q + (size_t(t) * size_t(n_head) + size_t(h)) * size_t(head_dim);
     constexpr int kMaxRegs = 16;  // up to head_dim = 512
-    const int n_iters = (head_dim + 31) >> 5;
 
+    // Fully unrolled compile-time indexing keeps q_reg / o_reg in registers (0 local stack spills).
     float q_reg[kMaxRegs];
     float o_reg[kMaxRegs];
-    for (int i = 0; i < n_iters; ++i) {
+#pragma unroll
+    for (int i = 0; i < kMaxRegs; ++i) {
         const int d = i * 32 + lane;
         q_reg[i] = (d < head_dim) ? (qh[d] * scale) : 0.0f;
         o_reg[i] = 0.0f;
@@ -82,19 +103,21 @@ __global__ void dsa_mqa_k(const float * __restrict__ q, const __nv_bfloat16 * __
         const __nv_bfloat16 * vj = v_cache + size_t(j) * size_t(head_dim);
 
         float dot = 0.0f;
-        for (int i = 0; i < n_iters; ++i) {
+#pragma unroll
+        for (int i = 0; i < kMaxRegs; ++i) {
             const int d = i * 32 + lane;
             if (d < head_dim) dot += q_reg[i] * __bfloat162float(kj[d]);
         }
         const float sc = warp_sum(dot);
 
-        const float m_new = (isnan(m_w) || isnan(sc)) ? NAN : fmaxf(m_w, sc);
+        const float m_new = max_nan(m_w, sc);
         const float alpha = (l_w > 0.0f || isnan(l_w) || isnan(m_new)) ? expf(m_w - m_new) : 0.0f;
         const float p = (m_new == -INFINITY) ? 0.0f : expf(sc - m_new);
         l_w = l_w * alpha + p;
         m_w = m_new;
 
-        for (int i = 0; i < n_iters; ++i) {
+#pragma unroll
+        for (int i = 0; i < kMaxRegs; ++i) {
             const int d = i * 32 + lane;
             if (d < head_dim) o_reg[i] = o_reg[i] * alpha + p * __bfloat162float(vj[d]);
         }
@@ -108,7 +131,8 @@ __global__ void dsa_mqa_k(const float * __restrict__ q, const __nv_bfloat16 * __
         s_m[warp] = m_w;
         s_l[warp] = l_w;
     }
-    for (int i = 0; i < n_iters; ++i) {
+#pragma unroll
+    for (int i = 0; i < kMaxRegs; ++i) {
         const int d = i * 32 + lane;
         if (d < head_dim) s_o[warp * head_dim + d] = o_reg[i];
     }
@@ -199,58 +223,65 @@ __global__ void __launch_bounds__(256) dsa_mqa_16x256_k(
         }
         __syncthreads();
 
+        // 8-key tile online softmax: computes all 8 scores before one shared max/rescale per tile,
+        // cutting alpha-expf/rescale work 8x while staying bit-identical between n == 1 decode and n = 2..8 verify.
+        float sc0[8], sc1[8];
+        float m0_tile = -INFINITY, m1_tile = -INFINITY;
+        bool any_valid = false;
 #pragma unroll
         for (int r = 0; r < 8; ++r) {
             if (!s_valid[r]) continue;
+            any_valid = true;
             const uint4 kr = reinterpret_cast<const uint4 *>(s_k[r])[lane];
-            const __nv_bfloat162 kb0 = *reinterpret_cast<const __nv_bfloat162 *>(&kr.x);
-            const __nv_bfloat162 kb1 = *reinterpret_cast<const __nv_bfloat162 *>(&kr.y);
-            const __nv_bfloat162 kb2 = *reinterpret_cast<const __nv_bfloat162 *>(&kr.z);
-            const __nv_bfloat162 kb3 = *reinterpret_cast<const __nv_bfloat162 *>(&kr.w);
-            const float2 kf0 = __bfloat1622float2(kb0);
-            const float2 kf1 = __bfloat1622float2(kb1);
-            const float2 kf2 = __bfloat1622float2(kb2);
-            const float2 kf3 = __bfloat1622float2(kb3);
+            const float2 kf0 = unpack_bf16x2(kr.x);
+            const float2 kf1 = unpack_bf16x2(kr.y);
+            const float2 kf2 = unpack_bf16x2(kr.z);
+            const float2 kf3 = unpack_bf16x2(kr.w);
 
-            float dot0 = q0[0] * kf0.x + q0[1] * kf0.y + q0[2] * kf1.x + q0[3] * kf1.y +
-                         q0[4] * kf2.x + q0[5] * kf2.y + q0[6] * kf3.x + q0[7] * kf3.y;
-            float dot1 = q1[0] * kf0.x + q1[1] * kf0.y + q1[2] * kf1.x + q1[3] * kf1.y +
-                         q1[4] * kf2.x + q1[5] * kf2.y + q1[6] * kf3.x + q1[7] * kf3.y;
+            const float dot0 = q0[0] * kf0.x + q0[1] * kf0.y + q0[2] * kf1.x + q0[3] * kf1.y +
+                               q0[4] * kf2.x + q0[5] * kf2.y + q0[6] * kf3.x + q0[7] * kf3.y;
+            const float dot1 = q1[0] * kf0.x + q1[1] * kf0.y + q1[2] * kf1.x + q1[3] * kf1.y +
+                               q1[4] * kf2.x + q1[5] * kf2.y + q1[6] * kf3.x + q1[7] * kf3.y;
 
-            const float sc0 = warp_sum(dot0);
-            const float sc1 = warp_sum(dot1);
+            const float s0 = warp_sum(dot0);
+            const float s1 = warp_sum(dot1);
+            sc0[r] = s0;
+            sc1[r] = s1;
+            m0_tile = max_nan(m0_tile, s0);
+            m1_tile = max_nan(m1_tile, s1);
+        }
 
-            const float m0_new = (isnan(m0) || isnan(sc0)) ? NAN : fmaxf(m0, sc0);
-            const float a0 = (l0 > 0.0f || isnan(l0) || isnan(m0_new)) ? expf(m0 - m0_new) : 0.0f;
-            const float p0 = (m0_new == -INFINITY) ? 0.0f : expf(sc0 - m0_new);
-            l0 = l0 * a0 + p0;
-            m0 = m0_new;
+        if (any_valid) {
+            rescale_mqa_head(m0, l0, o0, m0_tile);
+            rescale_mqa_head(m1, l1, o1, m1_tile);
 
-            const float m1_new = (isnan(m1) || isnan(sc1)) ? NAN : fmaxf(m1, sc1);
-            const float a1 = (l1 > 0.0f || isnan(l1) || isnan(m1_new)) ? expf(m1 - m1_new) : 0.0f;
-            const float p1 = (m1_new == -INFINITY) ? 0.0f : expf(sc1 - m1_new);
-            l1 = l1 * a1 + p1;
-            m1 = m1_new;
+            float l0_tile = 0.0f, l1_tile = 0.0f;
+#pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                if (!s_valid[r]) continue;
+                const float p0 = (m0 == -INFINITY) ? 0.0f : expf(sc0[r] - m0);
+                const float p1 = (m1 == -INFINITY) ? 0.0f : expf(sc1[r] - m1);
+                l0_tile += p0;
+                l1_tile += p1;
 
-            const uint4 vr = reinterpret_cast<const uint4 *>(s_v[r])[lane];
-            const __nv_bfloat162 vb0 = *reinterpret_cast<const __nv_bfloat162 *>(&vr.x);
-            const __nv_bfloat162 vb1 = *reinterpret_cast<const __nv_bfloat162 *>(&vr.y);
-            const __nv_bfloat162 vb2 = *reinterpret_cast<const __nv_bfloat162 *>(&vr.z);
-            const __nv_bfloat162 vb3 = *reinterpret_cast<const __nv_bfloat162 *>(&vr.w);
-            const float2 vf0 = __bfloat1622float2(vb0);
-            const float2 vf1 = __bfloat1622float2(vb1);
-            const float2 vf2 = __bfloat1622float2(vb2);
-            const float2 vf3 = __bfloat1622float2(vb3);
+                const uint4 vr = reinterpret_cast<const uint4 *>(s_v[r])[lane];
+                const float2 vf0 = unpack_bf16x2(vr.x);
+                const float2 vf1 = unpack_bf16x2(vr.y);
+                const float2 vf2 = unpack_bf16x2(vr.z);
+                const float2 vf3 = unpack_bf16x2(vr.w);
 
-            o0[0] = o0[0] * a0 + p0 * vf0.x; o0[1] = o0[1] * a0 + p0 * vf0.y;
-            o0[2] = o0[2] * a0 + p0 * vf1.x; o0[3] = o0[3] * a0 + p0 * vf1.y;
-            o0[4] = o0[4] * a0 + p0 * vf2.x; o0[5] = o0[5] * a0 + p0 * vf2.y;
-            o0[6] = o0[6] * a0 + p0 * vf3.x; o0[7] = o0[7] * a0 + p0 * vf3.y;
+                o0[0] = fmaf(p0, vf0.x, o0[0]); o0[1] = fmaf(p0, vf0.y, o0[1]);
+                o0[2] = fmaf(p0, vf1.x, o0[2]); o0[3] = fmaf(p0, vf1.y, o0[3]);
+                o0[4] = fmaf(p0, vf2.x, o0[4]); o0[5] = fmaf(p0, vf2.y, o0[5]);
+                o0[6] = fmaf(p0, vf3.x, o0[6]); o0[7] = fmaf(p0, vf3.y, o0[7]);
 
-            o1[0] = o1[0] * a1 + p1 * vf0.x; o1[1] = o1[1] * a1 + p1 * vf0.y;
-            o1[2] = o1[2] * a1 + p1 * vf1.x; o1[3] = o1[3] * a1 + p1 * vf1.y;
-            o1[4] = o1[4] * a1 + p1 * vf2.x; o1[5] = o1[5] * a1 + p1 * vf2.y;
-            o1[6] = o1[6] * a1 + p1 * vf3.x; o1[7] = o1[7] * a1 + p1 * vf3.y;
+                o1[0] = fmaf(p1, vf0.x, o1[0]); o1[1] = fmaf(p1, vf0.y, o1[1]);
+                o1[2] = fmaf(p1, vf1.x, o1[2]); o1[3] = fmaf(p1, vf1.y, o1[3]);
+                o1[4] = fmaf(p1, vf2.x, o1[4]); o1[5] = fmaf(p1, vf2.y, o1[5]);
+                o1[6] = fmaf(p1, vf3.x, o1[6]); o1[7] = fmaf(p1, vf3.y, o1[7]);
+            }
+            l0 += l0_tile;
+            l1 += l1_tile;
         }
         __syncthreads();
     }
@@ -333,63 +364,284 @@ __global__ void dsa_mqa_16x256_merge_k(const float * __restrict__ split_buf, flo
     out[(size_t(t) * nh + size_t(h)) * 256u + size_t(d)] = s_any_nan ? NAN : (acc * s_inv_l);
 }
 
-// Fast coalesced warp-per-key indexer scoring for NemoChonk Nano (idx_n_head=4, tile=8) & Flash (idx_n_head=8, tile=8).
-// Reads each BF16 ik_cache row ONCE via 64-bit coalesced loads and scores up to kTileT query tokens x kIdxH heads.
+__device__ __forceinline__ void unpack_bf16x4(uint32_t raw0, uint32_t raw1, float2 & k0, float2 & k1) {
+    k0 = unpack_bf16x2(raw0);
+    k1 = unpack_bf16x2(raw1);
+}
+
+__device__ __forceinline__ float acc_f4(float acc, float4 qv, float2 k0, float2 k1) {
+    acc = fmaf(qv.x, k0.x, acc);
+    acc = fmaf(qv.y, k0.y, acc);
+    acc = fmaf(qv.z, k1.x, acc);
+    acc = fmaf(qv.w, k1.y, acc);
+    return acc;
+}
+
+template <int kIdxH, int kU>
+__device__ __forceinline__ void score_indexer_tok(
+        const uint4 (&s_k)[16][128], const float * __restrict__ iq_t, const float * __restrict__ iw_t,
+        float * __restrict__ score_row, uint32_t lane, uint32_t j_tile, uint32_t kc_base, uint32_t active_keys,
+        int64_t max_j_t, float w_scale) {
+    const float4 * iq4 = reinterpret_cast<const float4 *>(iq_t);
+    float dot[kU][kIdxH] = {};
+#pragma unroll 1
+    for (int c = 0; c < 16; ++c) {
+        uint4 raw[kU];
+#pragma unroll
+        for (int u = 0; u < kU; ++u) raw[u] = s_k[c][((kc_base + uint32_t(u)) * 32u + lane) ^ uint32_t(c)];
+
+        float2 k0[kU], k1[kU];
+#pragma unroll
+        for (int u = 0; u < kU; ++u) unpack_bf16x4(raw[u].x, raw[u].y, k0[u], k1[u]);
+#pragma unroll
+        for (int h = 0; h < kIdxH; ++h) {
+            const float4 q0 = __ldg(iq4 + h * 32 + c * 2);
+#pragma unroll
+            for (int u = 0; u < kU; ++u) dot[u][h] = acc_f4(dot[u][h], q0, k0[u], k1[u]);
+        }
+#pragma unroll
+        for (int u = 0; u < kU; ++u) unpack_bf16x4(raw[u].z, raw[u].w, k0[u], k1[u]);
+#pragma unroll
+        for (int h = 0; h < kIdxH; ++h) {
+            const float4 q1 = __ldg(iq4 + h * 32 + c * 2 + 1);
+#pragma unroll
+            for (int u = 0; u < kU; ++u) dot[u][h] = acc_f4(dot[u][h], q1, k0[u], k1[u]);
+        }
+    }
+
+    float iw_s[kIdxH];
+#pragma unroll
+    for (int h = 0; h < kIdxH; ++h) iw_s[h] = __ldg(iw_t + h) * w_scale;
+
+#pragma unroll
+    for (int u = 0; u < kU; ++u) {
+        const uint32_t j = j_tile + (kc_base + uint32_t(u)) * 32u + lane;
+        if (j < active_keys) {
+            float total = 0.0f;
+#pragma unroll
+            for (int h = 0; h < kIdxH; ++h) {
+                if (dot[u][h] > 0.0f) total = fmaf(dot[u][h], iw_s[h], total);
+            }
+            score_row[size_t(j)] = (int64_t(j) <= max_j_t) ? total : kNegInf;
+        }
+    }
+}
+
+// Lightweight single-token (n == 1) zero-shuffle persistent indexer scoring (NemoChonk Nano kIdxH=4 & Flash kIdxH=8).
+// Uses warp-private 8 KiB uint4[16][32] SMEM tiles (16 KiB/CTA, 0 CTA barriers) and the exact same c = 0..15
+// unpack_bf16x4 + acc_f4 FMA chain as dsa_indexer_scores_128_k so n == 1 and n = 2..8 are bit-identical.
+template <int kIdxH>
+__global__ void __launch_bounds__(64) dsa_indexer_scores_128_n1_k(
+        const float * __restrict__ iq, const float * __restrict__ iw,
+        const __nv_bfloat16 * __restrict__ ik_cache, float * __restrict__ scores_buf,
+        int pos, int seq_len, const int * __restrict__ d_pos) {
+    constexpr uint32_t kWarps = 2u;
+    constexpr uint32_t kTileKeys = kWarps * 32u;  // 64 keys per CTA step
+    const uint32_t tid = uint32_t(threadIdx.x);
+    const uint32_t warp = tid >> 5;  // 0..1
+    const uint32_t lane = tid & 31u;  // 0..31
+
+    __shared__ __align__(16) uint4 s_k[kWarps][16][32];  // 16 KiB exact (8 KiB/warp, 0 bank conflicts on 128-bit R/W)
+
+    const int64_t base_pos = int64_t(d_pos ? *d_pos : pos);
+    const int64_t active_64 = base_pos + 1;
+    const uint32_t active_keys =
+        (active_64 <= 0) ? 0u : ((active_64 < int64_t(seq_len)) ? uint32_t(active_64) : uint32_t(seq_len));
+    const uint32_t active_tiles = (active_keys > 0u) ? (1u + (active_keys - 1u) / kTileKeys) : 0u;
+
+    const float w_scale = rsqrtf(float(kIdxH * 128));
+    const float4 * iq4 = reinterpret_cast<const float4 *>(iq);
+    float iw_s[kIdxH];
+#pragma unroll
+    for (int h = 0; h < kIdxH; ++h) iw_s[h] = __ldg(iw + h) * w_scale;
+
+    const uint32_t k_half = lane >> 4;  // 0..1
+    const uint32_t col8 = lane & 15u;   // 0..15
+
+    for (uint32_t tile = uint32_t(blockIdx.x); tile < active_tiles; tile += uint32_t(gridDim.x)) {
+        const uint32_t j0 = tile * kTileKeys + warp * 32u;
+        if (j0 >= active_keys) break;
+
+        if (j0 + 32u <= active_keys) {
+#pragma unroll 4
+            for (uint32_t rk = 0u; rk < 16u; ++rk) {
+                const uint32_t k_loc = rk + k_half * 16u;
+                s_k[warp][col8][k_loc ^ col8] =
+                    __ldg(reinterpret_cast<const uint4 *>(ik_cache + size_t(j0 + k_loc) * 128u) + col8);
+            }
+        } else {
+            for (uint32_t rk = 0u; rk < 16u; ++rk) {
+                const uint32_t k_loc = rk + k_half * 16u;
+                uint4 v = make_uint4(0u, 0u, 0u, 0u);
+                if (j0 + k_loc < active_keys) {
+                    v = __ldg(reinterpret_cast<const uint4 *>(ik_cache + size_t(j0 + k_loc) * 128u) + col8);
+                }
+                s_k[warp][col8][k_loc ^ col8] = v;
+            }
+        }
+        __syncwarp();
+
+        float dot[kIdxH] = {};
+#pragma unroll 1
+        for (int c = 0; c < 16; ++c) {
+            const uint4 raw = s_k[warp][c][lane ^ uint32_t(c)];
+            float2 k0, k1;
+            unpack_bf16x4(raw.x, raw.y, k0, k1);
+#pragma unroll
+            for (int h = 0; h < kIdxH; ++h) {
+                const float4 q0 = __ldg(iq4 + h * 32 + c * 2);
+                dot[h] = acc_f4(dot[h], q0, k0, k1);
+            }
+            unpack_bf16x4(raw.z, raw.w, k0, k1);
+#pragma unroll
+            for (int h = 0; h < kIdxH; ++h) {
+                const float4 q1 = __ldg(iq4 + h * 32 + c * 2 + 1);
+                dot[h] = acc_f4(dot[h], q1, k0, k1);
+            }
+        }
+        const uint32_t j = j0 + lane;
+        if (j < active_keys) {
+            float total = 0.0f;
+#pragma unroll
+            for (int h = 0; h < kIdxH; ++h) {
+                if (dot[h] > 0.0f) total = fmaf(dot[h], iw_s[h], total);
+            }
+            scores_buf[size_t(j)] = total;
+        }
+        __syncwarp();
+    }
+
+    const int64_t tail_n = int64_t(seq_len) - int64_t(active_keys);
+    if (tail_n > 0) {
+        float * row = scores_buf + size_t(active_keys);
+        const int64_t stride = int64_t(gridDim.x) * int64_t(kTileKeys);
+        for (int64_t j = int64_t(blockIdx.x) * int64_t(kTileKeys) + int64_t(tid); j < tail_n; j += stride) {
+            row[size_t(j)] = kNegInf;
+        }
+    }
+}
+
+// Zero-shuffle 128-key shared-tile persistent indexer scoring for NemoChonk Nano (kIdxH=4) & Flash (kIdxH=8).
+// 4 warps cooperatively transpose 128 BF16 ik_cache rows via coalesced uint4 loads into a bank-conflict-free
+// XOR-swizzled 32 KiB uint4[16][128] SMEM tile (STS.128 / LDS.128), then reuse each uniform float4 iq broadcast
+// across up to 4 keys per lane (0 warp shuffles, 100% warp utilization for all nt = 1..8). Every kU in {1, 2, 4}
+// executes the exact same c = 0..15 unpack_bf16x4 + acc_f4 FMA chain, guaranteeing bit-identical scores to n == 1.
 template <int kIdxH, int kTileT>
 __global__ void __launch_bounds__(128) dsa_indexer_scores_128_k(
         const float * __restrict__ iq, const float * __restrict__ iw,
         const __nv_bfloat16 * __restrict__ ik_cache, float * __restrict__ scores_buf,
         int pos, int n, int seq_len, const int * __restrict__ d_pos) {
-    const int base_pos = d_pos ? *d_pos : pos;
+    constexpr uint32_t kTileKeys = 128u;
+
+    const int64_t base_pos = int64_t(d_pos ? *d_pos : pos);
     const int t0 = int(blockIdx.y) * kTileT;
     const int nt = min(kTileT, n - t0);
-    const int warp = threadIdx.x >> 5;  // 0..3
-    const int lane = threadIdx.x & 31;  // 0..31
-    const int j = int(blockIdx.x) * 4 + warp;
+    const uint32_t tid = uint32_t(threadIdx.x);
+    const uint32_t warp = tid >> 5;   // 0..3
+    const uint32_t lane = tid & 31u;  // 0..31
 
-    extern __shared__ __align__(16) float sh[];
-    float * s_iq = sh;                        // [nt * kIdxH * 128] (<= 32 KiB)
-    float * s_iw = s_iq + nt * kIdxH * 128;   // [nt * kIdxH]
+    __shared__ __align__(16) uint4 s_k[16][128];  // 32 KiB exact (0 bank conflicts on 128-bit R/W)
 
     const float w_scale = rsqrtf(float(kIdxH * 128));
-    const int q_elems = nt * (kIdxH * 128);
     const float * iq_base = iq + size_t(t0) * size_t(kIdxH * 128);
-    for (int i = threadIdx.x; i < q_elems; i += 128) s_iq[i] = iq_base[i];
-    const int w_elems = nt * kIdxH;
     const float * iw_base = iw + size_t(t0) * size_t(kIdxH);
-    for (int i = threadIdx.x; i < w_elems; i += 128) s_iw[i] = iw_base[i] * w_scale;
-    __syncthreads();
 
-    if (j >= seq_len) return;
-    if (j > base_pos + t0 + nt - 1) {
-        if (lane == 0) {
-            for (int t = 0; t < nt; ++t) scores_buf[size_t(t0 + t) * size_t(seq_len) + size_t(j)] = kNegInf;
+    const int64_t max_j_tile = base_pos + int64_t(t0 + nt - 1);
+    const uint32_t active_keys =
+        (max_j_tile < 0) ? 0u : ((max_j_tile + 1 < int64_t(seq_len)) ? uint32_t(max_j_tile + 1) : uint32_t(seq_len));
+    const uint32_t active_tiles = (active_keys > 0u) ? (1u + (active_keys - 1u) / kTileKeys) : 0u;
+
+    const uint32_t r0 = tid >> 4;     // 0..7 (8 keys per load pass)
+    const uint32_t col8 = tid & 15u;  // 0..15 (8 BF16 = 16 B per lane -> 16 lanes = 1 full 256 B key)
+
+    for (uint32_t tile = uint32_t(blockIdx.x); tile < active_tiles; tile += uint32_t(gridDim.x)) {
+        const uint32_t j_tile = tile * kTileKeys;
+        if (j_tile + kTileKeys <= active_keys) {
+#pragma unroll 4
+            for (uint32_t rk = 0u; rk < 16u; ++rk) {
+                const uint32_t k_loc = rk * 8u + r0;
+                s_k[col8][k_loc ^ col8] =
+                    __ldg(reinterpret_cast<const uint4 *>(ik_cache + size_t(j_tile + k_loc) * 128u) + col8);
+            }
+        } else {
+            for (uint32_t rk = 0u; rk < 16u; ++rk) {
+                const uint32_t k_loc = rk * 8u + r0;
+                uint4 v = make_uint4(0u, 0u, 0u, 0u);
+                if (j_tile + k_loc < active_keys) {
+                    v = __ldg(reinterpret_cast<const uint4 *>(ik_cache + size_t(j_tile + k_loc) * 128u) + col8);
+                }
+                s_k[col8][k_loc ^ col8] = v;
+            }
         }
+        __syncthreads();
+
+        int tb = 0;
+        for (; tb + 4 <= nt; tb += 4) {
+            const int lt = tb + int(warp);
+            score_indexer_tok<kIdxH, 4>(
+                s_k, iq_base + size_t(lt) * size_t(kIdxH * 128), iw_base + size_t(lt) * size_t(kIdxH),
+                scores_buf + size_t(t0 + lt) * size_t(seq_len), lane, j_tile, 0u, active_keys,
+                base_pos + int64_t(t0 + lt), w_scale);
+        }
+        const int rem = nt - tb;
+        if (rem >= 2) {
+            const int lt = tb + int(warp >> 1);
+            const uint32_t kc = (warp & 1u) * 2u;
+            score_indexer_tok<kIdxH, 2>(
+                s_k, iq_base + size_t(lt) * size_t(kIdxH * 128), iw_base + size_t(lt) * size_t(kIdxH),
+                scores_buf + size_t(t0 + lt) * size_t(seq_len), lane, j_tile, kc, active_keys,
+                base_pos + int64_t(t0 + lt), w_scale);
+            tb += 2;
+        }
+        if (tb < nt) {
+            const int lt = tb;
+            score_indexer_tok<kIdxH, 1>(
+                s_k, iq_base + size_t(lt) * size_t(kIdxH * 128), iw_base + size_t(lt) * size_t(kIdxH),
+                scores_buf + size_t(t0 + lt) * size_t(seq_len), lane, j_tile, warp, active_keys,
+                base_pos + int64_t(t0 + lt), w_scale);
+        }
+        __syncthreads();
+    }
+
+    const int64_t tail_n = int64_t(seq_len) - int64_t(active_keys);
+    if (tail_n > 0) {
+        const int64_t stride = int64_t(gridDim.x) * int64_t(kTileKeys);
+        for (int t = 0; t < nt; ++t) {
+            float * row = scores_buf + size_t(t0 + t) * size_t(seq_len) + size_t(active_keys);
+            for (int64_t j = int64_t(blockIdx.x) * int64_t(kTileKeys) + int64_t(tid); j < tail_n; j += stride) {
+                row[size_t(j)] = kNegInf;
+            }
+        }
+    }
+}
+
+// Alignment-safe fallback for idx_dim == 128 (idx_n_head in {4, 8}) matching the exact sequential d = 0..127
+// fmaf accumulation order of dsa_indexer_scores_128[_n1]_k so mixed-alignment calls stay bit-identical.
+__global__ void dsa_indexer_scores_128_unaligned_k(
+        const float * __restrict__ iq, const float * __restrict__ iw,
+        const __nv_bfloat16 * __restrict__ ik_cache, float * __restrict__ scores_buf,
+        int idx_n_head, int pos, int seq_len, const int * __restrict__ d_pos) {
+    const int64_t j = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int t = int(blockIdx.y);
+    if (j >= int64_t(seq_len)) return;
+    const int64_t max_j = int64_t(d_pos ? *d_pos : pos) + int64_t(t);
+    float * out = scores_buf + size_t(t) * size_t(seq_len) + size_t(j);
+    if (j > max_j) {
+        *out = kNegInf;
         return;
     }
-
-    const uint2 raw = __ldg(reinterpret_cast<const uint2 *>(ik_cache + size_t(j) * 128u) + lane);
-    const __nv_bfloat162 b01 = *reinterpret_cast<const __nv_bfloat162 *>(&raw.x);
-    const __nv_bfloat162 b23 = *reinterpret_cast<const __nv_bfloat162 *>(&raw.y);
-    const float2 f01 = __bfloat1622float2(b01);
-    const float2 f23 = __bfloat1622float2(b23);
-
-    for (int t = 0; t < nt; ++t) {
-        if (j > base_pos + t0 + t) {
-            if (lane == 0) scores_buf[size_t(t0 + t) * size_t(seq_len) + size_t(j)] = kNegInf;
-            continue;
-        }
-        float total = 0.0f;
-#pragma unroll
-        for (int h = 0; h < kIdxH; ++h) {
-            const float4 qv = reinterpret_cast<const float4 *>(s_iq + (t * kIdxH + h) * 128)[lane];
-            const float dh = warp_sum(qv.x * f01.x + qv.y * f01.y + qv.z * f23.x + qv.w * f23.y);
-            if (lane == 0 && dh > 0.0f) total += dh * s_iw[t * kIdxH + h];
-        }
-        if (lane == 0) {
-            scores_buf[size_t(t0 + t) * size_t(seq_len) + size_t(j)] = total;
-        }
+    const float w_scale = (idx_n_head == 4) ? rsqrtf(512.0f) : rsqrtf(1024.0f);
+    const __nv_bfloat16 * kj = ik_cache + size_t(j) * 128u;
+    const float * iq_t = iq + size_t(t) * size_t(idx_n_head * 128);
+    const float * iw_t = iw + size_t(t) * size_t(idx_n_head);
+    float total = 0.0f;
+    for (int h = 0; h < idx_n_head; ++h) {
+        const float * qh = iq_t + size_t(h) * 128u;
+        float acc = 0.0f;
+        for (int d = 0; d < 128; ++d) acc = fmaf(qh[d], __bfloat162float(kj[d]), acc);
+        if (acc > 0.0f) total = fmaf(acc, iw_t[h] * w_scale, total);
     }
+    *out = total;
 }
 
 // Coalesced warp-per-key generic indexer scoring for arbitrary (idx_n_head, idx_dim <= 512).
@@ -739,22 +991,42 @@ void dsa_indexer_topk(const float * iq, const float * iw, const __nv_bfloat16 * 
     if (seq_len <= 0) return;
     // Keep decode & speculative verify (n <= kDsaMqaMaxSplitTokens = 8) or dynamic d_pos on FP32 query scoring so
     // verify selects bit-identical top-K keys to single-token decode; use BF16 TC/WMMA for prefill (n > 8, !d_pos).
-    const bool use_tc = (n > kDsaMqaMaxSplitTokens) && !d_pos &&
-                        (idx_dim == 128) && (idx_n_head == 4 || idx_n_head == 8) && tqllm::has_bf16();
+    const bool fast_idx_shape = (idx_dim == 128) && (idx_n_head == 4 || idx_n_head == 8);
+    const bool use_tc = (n > kDsaMqaMaxSplitTokens) && !d_pos && fast_idx_shape && tqllm::has_bf16();
     if (use_tc) {
         dsa_indexer_scores_tc128(iq, iw, ik_cache, scores_buf, idx_n_head, pos, n, seq_len, s);
         check_attn_launch("dsa_indexer_scores_tc128");
-    } else if (idx_dim == 128 && (idx_n_head == 4 || idx_n_head == 8)) {
-        const int nt_max = (n < 8) ? n : 8;
-        const size_t smem = size_t(nt_max * (idx_n_head * 128 + idx_n_head)) * sizeof(float);
-        const dim3 grid(unsigned((seq_len + 3) / 4), unsigned((n + 7) / 8));
-        if (idx_n_head == 4) {
-            dsa_indexer_scores_128_k<4, 8><<<grid, 128, smem, s>>>(iq, iw, ik_cache, scores_buf, pos, n, seq_len, d_pos);
-            check_attn_launch("dsa_indexer_scores_128x4");
+    } else if (fast_idx_shape && ((reinterpret_cast<uintptr_t>(iq) & 15u) == 0u) &&
+               ((reinterpret_cast<uintptr_t>(ik_cache) & 15u) == 0u)) {
+        const int sm_count = tqllm::device_caps().sm_count;
+        if (n == 1) {
+            const int key_tiles = 1 + (seq_len - 1) / 64;
+            const int persistent = (sm_count > 0) ? (8 * sm_count) : key_tiles;
+            const unsigned grid_x = unsigned((key_tiles < persistent) ? key_tiles : persistent);
+            if (idx_n_head == 4) {
+                dsa_indexer_scores_128_n1_k<4><<<grid_x, 64, 0, s>>>(iq, iw, ik_cache, scores_buf, pos, seq_len, d_pos);
+                check_attn_launch("dsa_indexer_scores_128x4_n1");
+            } else {
+                dsa_indexer_scores_128_n1_k<8><<<grid_x, 64, 0, s>>>(iq, iw, ik_cache, scores_buf, pos, seq_len, d_pos);
+                check_attn_launch("dsa_indexer_scores_128x8_n1");
+            }
         } else {
-            dsa_indexer_scores_128_k<8, 8><<<grid, 128, smem, s>>>(iq, iw, ik_cache, scores_buf, pos, n, seq_len, d_pos);
-            check_attn_launch("dsa_indexer_scores_128x8");
+            const int key_tiles = 1 + (seq_len - 1) / 128;
+            const int persistent = (sm_count > 0) ? (4 * sm_count) : key_tiles;
+            const unsigned grid_x = unsigned((key_tiles < persistent) ? key_tiles : persistent);
+            const dim3 grid(grid_x, unsigned((n + 7) / 8));
+            if (idx_n_head == 4) {
+                dsa_indexer_scores_128_k<4, 8><<<grid, 128, 0, s>>>(iq, iw, ik_cache, scores_buf, pos, n, seq_len, d_pos);
+                check_attn_launch("dsa_indexer_scores_128x4");
+            } else {
+                dsa_indexer_scores_128_k<8, 8><<<grid, 128, 0, s>>>(iq, iw, ik_cache, scores_buf, pos, n, seq_len, d_pos);
+                check_attn_launch("dsa_indexer_scores_128x8");
+            }
         }
+    } else if (fast_idx_shape) {
+        const dim3 grid(unsigned(1 + (seq_len - 1) / 256), unsigned(n));
+        dsa_indexer_scores_128_unaligned_k<<<grid, 256, 0, s>>>(iq, iw, ik_cache, scores_buf, idx_n_head, pos, seq_len, d_pos);
+        check_attn_launch("dsa_indexer_scores_128_unaligned");
     } else {
         const size_t smem = size_t(idx_n_head * idx_dim + idx_n_head) * sizeof(float);
         if (smem > 48u * 1024u)

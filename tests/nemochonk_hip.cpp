@@ -14,6 +14,7 @@
 #include "nemochonk_cuda.hpp"
 #include "nemochonk_cuda_impl.hpp"
 #include "nemochonk_cuda_test_util.hpp"
+#include "nemochonk_dsa_opt_tests.hpp"
 #include "nemochonk_hc_split_tests.hpp"
 #include "nemochonk_hip_fp_tests.hpp"
 #include "nemochonk_kernels.cuh"
@@ -1794,6 +1795,7 @@ int main() {
     nemochonk_cuda_test::run_router_sigmoid_topk_edge_tests("nemochonk-hip");
     test_moe_and_gumbel_and_dsa();
     nemochonk_cuda_test::run_hc_read_rmsnorm_and_split_tests("nemochonk-hip");
+    nemochonk_cuda_test::run_nemochonk_dsa_opt_tests("nemochonk-hip");
     test_lazy_vmm_kv();
     test_end_to_end_engine_parity();
     std::puts("PASS: nemochonk-hip");
