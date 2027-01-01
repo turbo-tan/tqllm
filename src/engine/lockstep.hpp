@@ -90,11 +90,12 @@ private:
 // rank 1: one call from rank 0 applied to `e`; false at stop
 inline bool apply(Engine & e, Reader & r, bool & recoverable) {
     const auto op = Op(r.get<uint32_t>());
-    // The sender may already be waiting for this prefill (or a collective drain_idle). If decoding or running it
-    // fails, the follower must close the link instead of treating it as a symmetric engine failure.
+    // The sender may already be waiting for this prefill (or a collective idle/request-end sync). If decoding or
+    // running it fails, the follower must close the link instead of treating it as a symmetric engine failure.
     recoverable = op != Op::prompt_images && op != Op::spec_begin &&
                   op != Op::generate_spec && op != Op::prefill_state && op != Op::lora &&
-                  !(op == Op::drain_idle && e.drain_idle_collective());
+                  !((op == Op::drain_idle || op == Op::spec_abort || op == Op::spec_finish) &&
+                    e.drain_idle_collective());
     switch (op) {
     case Op::stop: return false;
     case Op::step: {

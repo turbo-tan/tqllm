@@ -1243,6 +1243,26 @@ int Ds41Cuda::host_tier_layer_max_miss(int local_layer) const {
     return int(std::max<size_t>(size_t(cfg.n_experts_used), cls_blocks / (host_tier_copy_back ? 2u : 1u)));
 }
 
+bool Ds41Cuda::host_tier_can_attach_now() const noexcept {
+    if (unusable.load(std::memory_order_acquire) || !host_tier || !bank || !host_tier_fitted_once) return false;
+    const int before = host_tier->attached_chunks();
+    const int cap = host_tier_target_chunks;
+    if (cap <= 0 || before >= cap || host_tier_min_viable_chunks > cap) return false;
+    const uint64_t chunk_b = uint64_t(host_tier->chunk_bytes());
+    const uint64_t local_ranks = uint64_t(std::max(1, tp ? tp->local_ranks() : 1));
+    const uint64_t fit_need = uint64_t(host_tier_plan.reserve_bytes) +
+                              ds41_host_tier_fit_margin(chunk_b, local_ranks, /*lazy_host_b=*/0u, /*first_fit=*/false);
+    uint64_t avail_b = 0;
+    try {
+        avail_b = uint64_t(host_available_ram_bytes());
+    } catch (...) {
+        return false;
+    }
+    return ds41_host_tier_attach_chunks(before, cap, host_tier_min_viable_chunks,
+                                        avail_b, fit_need, chunk_b,
+                                        /*first_fit=*/false, int(local_ranks)) > 0;
+}
+
 void Ds41Cuda::fit_host_tier_for_request(size_t extra_host_need) {
     // Allow initial attach on first request; afterwards only detach under pressure on request paths
     // (re-attaching happens from drain_idle() to avoid synchronous cudaMallocHost spikes per request).
@@ -1275,7 +1295,11 @@ void Ds41Cuda::fit_host_tier(size_t extra_host_need, bool allow_reattach, int ma
         : 0;
     const bool want_attach = target_add > 0;
     host_tier_fitted_once = true;
-    if (!want_detach && !want_attach) return;
+    if (!want_detach && !want_attach) {
+        if ((first_fit || allow_reattach) && before < cap_chunks)
+            host_tier_reattach_block = Ds41HostTierBlock::Ram;
+        return;
+    }
     // Calibrate CPU/DDR/PCIe once BEFORE cudaMallocHost pins tens of GiB of host RAM so kernel page
     // compaction / reclaim never skews the measurement or gets pushed into swap by temporary probe buffers.
     if (want_attach && !cpu_lane_calibrated) calibrate_cpu_lane_once();
@@ -1336,6 +1360,8 @@ void Ds41Cuda::fit_host_tier(size_t extra_host_need, bool allow_reattach, int ma
         host_tier_detach_all(*host_tier, host_tier_chunks);
         host_tier_enabled_in_bank = false;
         host_tier_copy_back = false;
+        host_tier_reattach_block = (vram_stopped || alloc_failed) ? Ds41HostTierBlock::Resource
+                                                                  : Ds41HostTierBlock::Ram;
         host_tier_discard_pages->store(false, std::memory_order_relaxed);
         if (before > 0) {
             std::fprintf(stderr, "deepseek41: layers %d..%d, pinned host expert tier detached under RAM pressure (%.1f GiB reserve)\n",
@@ -1361,9 +1387,12 @@ void Ds41Cuda::fit_host_tier(size_t extra_host_need, bool allow_reattach, int ma
     }
     if (first_fit && local_ranks > 1) {
         // On multi-GPU, anchor steady-state re-attach ceiling to the coordinated startup attachment count so
-        // uncoordinated drain_idle() calls never race across peer ranks or push host RAM into swap.
+        // serialized drain_idle() recovery stays within each rank's fair startup RAM share.
         host_tier_target_chunks = now;
     }
+    host_tier_reattach_block = ds41_host_tier_reattach_block(
+        now, host_tier_target_chunks, now - before, target_add,
+        first_fit, ram_stopped, vram_stopped || alloc_failed);
     const size_t attached_bytes = size_t(now) * host_tier->chunk_bytes();
     const auto cov = host_tier->effective_coverage(host_tier_total_experts_b, host_tier_vram_bank_b);
     const Ds41HostTierMode mode = ds41_host_tier_mode(attached_bytes, cov.total_bytes, cov.vram_bytes);
@@ -1412,6 +1441,7 @@ void Ds41Cuda::shrink_host_rows() {
     if (host_rows.capacity() > keep * 2) {
         host_rows.resize(keep);
         host_rows.shrink_to_fit();
+        notify_memory_released(/*freed_resource=*/true);
     }
 }
 

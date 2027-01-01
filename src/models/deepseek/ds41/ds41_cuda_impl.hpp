@@ -394,7 +394,9 @@ struct Ds41Cuda final : Engine, MemoryLoans, ChunkedPrefill {
         return compute_resume(prompt, make_image_span_keys(images));
     }
     bool first_logits(std::vector<float> &out) const override;
+    bool idle_pending() const override;
     void drain_idle() override;
+    bool drain_idle_collective() const noexcept override { return tp != nullptr; }
     void set_sampling(float temperature, float top_p, int top_k, uint64_t seed, float presence = 0.f) override;
     void set_penalties(float repeat, float frequency) override;
     void set_full_logits(bool flag) override { full_logits_ = flag; }
@@ -476,7 +478,7 @@ struct Ds41Cuda final : Engine, MemoryLoans, ChunkedPrefill {
     Ds41SwaPoints swa_points;                    // rows of recent prompt ends, for rewinds past the ring (#294)
     std::vector<std::vector<char>> swa_point_rows;  // per slot: rows x local layers; empty = the ring never wraps
     bool valid = true, ignore_eos = false, first_logits_ready = false, full_logits_ = false;
-    bool unusable = false;  // Unlike an invalid prefix, this also prevents restarting at position zero.
+    std::atomic<bool> unusable{false};  // Unlike an invalid prefix, this also prevents restarting at position zero.
     void require_usable() const {
         if (unusable) throw std::runtime_error("deepseek41: cannot restart after a failed stream drain or split shutdown");
     }
@@ -635,8 +637,11 @@ struct Ds41Cuda final : Engine, MemoryLoans, ChunkedPrefill {
     int host_tier_min_viable_chunks = 0;
     int host_tier_target_chunks = 0;
     bool host_tier_fitted_once = false;
+    Ds41HostTierBlock host_tier_reattach_block = Ds41HostTierBlock::None;
     bool host_tier_enabled_in_bank = false;
     bool host_tier_copy_back = false;
+    bool lent_retry_pending = false;
+    std::atomic<bool> cluster_idle_pending{false};
     std::shared_ptr<std::atomic<bool>> host_tier_discard_pages = std::make_shared<std::atomic<bool>>(false);
     HostPinnedChunkTable host_tier_chunks;
     std::unique_ptr<HostExpertTier> host_tier;
@@ -956,6 +961,12 @@ struct Ds41Cuda final : Engine, MemoryLoans, ChunkedPrefill {
     void calibrate_cpu_lane_once();
     void fit_host_tier(size_t extra_host_need = 0, bool allow_reattach = true, int max_chunks_override = -1);
     void fit_host_tier_for_request(size_t extra_host_need = 0);
+    bool host_tier_can_attach_now() const noexcept;
+    bool has_actionable_idle_work(bool include_refill = true) const noexcept;
+    void notify_memory_released(bool freed_resource = true) noexcept;
+    void sync_idle_pending(bool include_refill = true) noexcept;
+    void finish_request_idle() noexcept;
+    void fail_split_idle() noexcept;
     size_t current_peer_drip_budget() const;
     void shrink_host_rows();
     Ds41WorkShape work_shape() const;
@@ -992,8 +1003,12 @@ struct Ds41Cuda final : Engine, MemoryLoans, ChunkedPrefill {
         flush_deferred_async_promotes();
     }
     void release_mm_img_host() noexcept {
-        if (!pf_session.active && pending_images.empty() && mm_img_host.capacity() > 0)
-            std::vector<float>().swap(mm_img_host);
+        if (!pf_session.active && pending_images.empty()) {
+            const bool had_buf = mm_img_host.capacity() > 0;
+            if (had_buf) std::vector<float>().swap(mm_img_host);
+            if (had_buf || host_tier_reattach_block == Ds41HostTierBlock::Ram)
+                notify_memory_released(/*freed_resource=*/had_buf);
+        }
     }
     void clear_session_state() noexcept {
         cached_tokens.clear();

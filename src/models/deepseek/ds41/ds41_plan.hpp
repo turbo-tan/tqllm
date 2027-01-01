@@ -997,6 +997,20 @@ inline int ds41_host_tier_attach_chunks(int attached_now, int max_chunks, int mi
                                    first_fit, local_ranks);
 }
 
+enum class Ds41HostTierBlock : uint8_t { None = 0, Ram, Resource };
+
+// Whether a fit_host_tier() pass should pause idle_pending() re-attachment retries until host/device
+// memory frees up, preventing AheadWorker/Scheduler spin loops when RAM, VRAM, or allocation floors
+// cap attachment below `cap_chunks`.
+inline Ds41HostTierBlock ds41_host_tier_reattach_block(
+    int now, int cap_chunks, int added, int target_add,
+    bool first_fit, bool ram_stopped, bool resource_stopped) noexcept {
+    if (cap_chunks <= 0 || now >= cap_chunks) return Ds41HostTierBlock::None;
+    if (resource_stopped) return Ds41HostTierBlock::Resource;
+    if (first_fit || ram_stopped || target_add <= 0 || added < target_add) return Ds41HostTierBlock::Ram;
+    return Ds41HostTierBlock::None;
+}
+
 // Wave slot limit for short non-layer-major prefills: caps wave size to `max_hot_stream` (at least `n_experts_used`)
 // under exclusive scan-guard mode so misses stream cleanly through staging instead of falling back to ensure().
 inline int ds41_short_prefill_wave_slots(int bank_slots, int tier_cap, int n_experts_used,

@@ -262,7 +262,7 @@ void register_ds41() {
                          if (o.split_layers) {
                              return launch_layer_split(
                                  o,
-                                 [&]() -> std::unique_ptr<Engine> { return split_ds41_rank(g, c, slots, o, split_comm(o, "ds41-v7")); },
+                                 [&]() -> std::unique_ptr<Engine> { return split_ds41_rank(g, c, slots, o, split_comm(o, "ds41-v8")); },
                                  [&](const std::vector<int> & devices) {
                                      return split_ds41_inproc(g, c, slots, o, devices);
                                  });
