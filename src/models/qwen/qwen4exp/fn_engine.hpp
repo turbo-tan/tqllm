@@ -93,6 +93,8 @@ struct FnServe {
         size_t have = 0;
         int chunk = 0;
         int block = 0;
+        size_t raw_plan_need = 0;
+        size_t ledger_plan_need = 0;
     };
     LastPlanDiag last_plan_diag_{};
     ~FnServe() {
@@ -287,11 +289,11 @@ class FlashNextEngine final : public tqllm::Engine, public tqllm::ConversationSt
     size_t mk_gpu_cache_bytes() const noexcept;
     size_t reclaim_mk_gpu_cache(size_t target_bytes = SIZE_MAX);
     void reclaim_mk_gpu_cache_for_plan(size_t plan_need, size_t headroom, size_t extra_free);
-    void make_prefill_room(size_t short_bytes);
     void park_note(const char * what, tqllm::ConversationStateStore::Put put) const;
 public:
     FnServe::LastPlanDiag last_plan_diag() const noexcept { return f_.last_plan_diag_; }
     size_t plan_budget() const noexcept { return f_.plan_budget; }
+    void make_prefill_room(size_t short_bytes);
     tqllm::ConversationStates * conversation_states() override { return this; }
     tqllm::MongrelKvInjector * mongrel_kv_injector() override;
     tqllm::MongrelKvCapabilities mongrel_kv_capabilities() const override;

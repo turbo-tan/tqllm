@@ -289,7 +289,7 @@ void write_manifest(const std::string & path, const std::string & gguf, const st
         << "experts=" << pack << "\n"
         << "slots=4\n"
         << "drafts=0\n"
-        << "chunk=512\n";
+        << "chunk=16384\n";
     if (!out) throw std::runtime_error("failed to write manifest " + path);
 }
 
@@ -406,13 +406,34 @@ void run_mode_suite(const std::string & manifest, bool exact_mode) {
     const auto diag_clean = eng.last_plan_diag();
     check(diag_clean.planned && diag_clean.from_budget && diag_clean.room > 0u && diag_clean.chunk >= 256,
           tag + "clean prompt must run planner with from_budget=true");
+    check(diag_clean.raw_plan_need > diag_clean.ledger_plan_need + (size_t(256) << 20),
+          tag + "raw chunk-sized plan need must exceed sized ledger need by >256 MiB (raw=" +
+              std::to_string(diag_clean.raw_plan_need >> 20) + " MiB, sized=" +
+              std::to_string(diag_clean.ledger_plan_need >> 20) + " MiB)");
 
-    // 2. Cold MHSP inject -> warm GPU cache hit (exact stats + bit-exact decode parity).
-    const auto page0 = make_verified_mhsp(kCtx, 16u, 500u, "fn-t0", 0u);
+    // 2. Cold MHSP inject -> warm GPU cache hit (exact stats + bit-exact decode parity),
+    //    plus cache_generation == 0 bypass (never looks up or inserts into GPU cache).
+    const auto page0 = make_verified_mhsp(kCtx, 16u, 500u, "fn-t0", 1u);
     const std::vector<uint32_t> suffix = {120u, 240u, 360u, 480u};
     const auto st0 = mk->mongrel_kv_gpu_cache_stats();
     check(st0.hits == 0u && st0.misses == 0u && st0.entries == 0u && st0.bytes == 0u,
           tag + "expected empty initial GPU cache");
+
+    {
+        auto page_gen0 = page0;
+        page_gen0.cache_generation = 0u;
+        check(mk->inject_mongrel_kv(0, page_gen0).empty(), tag + "gen0 MHSP inject 1 failed");
+        const auto out_g0_1 = run_greedy(eng, suffix, 4u);
+        mk->clear_mongrel_kv(0);
+        check(mk->inject_mongrel_kv(0, page_gen0).empty(), tag + "gen0 MHSP inject 2 failed");
+        const auto out_g0_2 = run_greedy(eng, suffix, 4u);
+        check(out_g0_2 == out_g0_1, tag + "gen0 MHSP repeat output mismatch");
+        mk->clear_mongrel_kv(0);
+        const auto st_g0 = mk->mongrel_kv_gpu_cache_stats();
+        check(st_g0.hits == 0u && st_g0.misses == 0u && st_g0.entries == 0u &&
+              st_g0.bytes == 0u && st_g0.evictions == 0u,
+              tag + "cache_generation == 0 must skip Flash-Next GPU cache lookup and insert");
+    }
 
     check(mk->inject_mongrel_kv(0, page0).empty(), tag + "cold MHSP inject failed");
     const auto st1 = mk->mongrel_kv_gpu_cache_stats();
@@ -430,6 +451,20 @@ void run_mode_suite(const std::string & manifest, bool exact_mode) {
     check(out_warm == out_cold, tag + "warm MHSP cache hit must match cold inject output bit-for-bit");
     mk->clear_mongrel_kv(0);
 
+    // cache_generation == 0 with a resident gen>=1 entry must neither hit nor evict it.
+    {
+        auto page_gen0 = page0;
+        page_gen0.cache_generation = 0u;
+        check(mk->inject_mongrel_kv(0, page_gen0).empty(), tag + "gen0 inject with warm cache failed");
+        check(run_greedy(eng, suffix, 4u) == out_cold, tag + "gen0 output must match cold baseline");
+        mk->clear_mongrel_kv(0);
+        const auto st_g0_warm = mk->mongrel_kv_gpu_cache_stats();
+        check(st_g0_warm.hits == st2.hits && st_g0_warm.misses == st2.misses &&
+              st_g0_warm.entries == st2.entries && st_g0_warm.bytes == st2.bytes &&
+              st_g0_warm.evictions == st2.evictions,
+              tag + "gen0 inject must leave resident gen>=1 GPU cache untouched and never hit");
+    }
+
     // 3. Planner invariance with POPULATED GPU cache (must choose identical from_budget, room, chunk, block).
     const auto out_with_cache = run_greedy(eng, long_prompt, 4u);
     const auto diag_with_cache = eng.last_plan_diag();
@@ -441,41 +476,153 @@ void run_mode_suite(const std::string & manifest, bool exact_mode) {
           tag + "populated GPU cache must keep planned (from_budget, room, chunk, block) invariant");
     check(out_with_cache == out_clean, tag + "populated GPU cache must preserve exact normal prompt output");
 
-    // 4. Tight-VRAM planner eviction reclaim: populate cache, tighten VramBudget so free_now() < plan_need + headroom,
-    //    and prove the planner evicts mk_gpu_cache_ cleanly without PlanShort/OOM while preserving (from_budget, room, chunk, block).
+    // 4. Sized-plan preservation test: free VRAM covers the sized ledger plan (ledger_plan.need)
+    //    but NOT the raw pre-sizing chunk plan (raw_plan_need). Both a same-request MHSP inject +
+    //    planned 320-token suffix prefill AND a normal planned prefill must preserve cached entries
+    //    (entries > 0, zero evictions) instead of wiping the cache against raw plan.need.
     {
         std::vector<MongrelKvVerifiedPage> fill_pages;
         for (uint32_t i = 0; i < 4u; ++i) {
-            fill_pages.push_back(make_verified_mhsp(kCtx, 16u, 700u + i * 19u, "fn-fill-" + std::to_string(i), 0u));
+            fill_pages.push_back(make_verified_mhsp(kCtx, 16u, 700u + i * 19u, "fn-fill-" + std::to_string(i), 1u));
             check(mk->inject_mongrel_kv(0, fill_pages.back()).empty(), tag + "fill cache inject failed");
             mk->clear_mongrel_kv(0);
         }
-        const auto st_pre_tight = mk->mongrel_kv_gpu_cache_stats();
-        check(st_pre_tight.entries >= 4u && st_pre_tight.bytes >= 4u * entry_bytes,
-              tag + "expected >=4 cached MHSP entries before tight-VRAM planner test");
+        const auto page_same_req = make_verified_mhsp(kCtx, 16u, 777u, "fn-same-req", 1u);
+        const auto st_pre_mid = mk->mongrel_kv_gpu_cache_stats();
+        check(st_pre_mid.entries >= 4u && st_pre_mid.bytes >= 4u * entry_bytes,
+              tag + "expected >=4 cached MHSP entries before sized-plan preservation test");
 
-        // Cap process VRAM so device_free_bytes() sits ~576 MiB above current usage: enough for the
-        // ~260-300 MiB synthetic prefill to succeed, yet below both plan_budget and (plan.need +
-        // kNoBorrowHeadroom), triggering planner-side GPU cache eviction in both default and --exact modes.
-        const size_t used_now = tqllm::process_vram_bytes();
-        const size_t tight_ceiling = used_now + (size_t(576) << 20);
-        tqllm::VramBudget tight_budget(tight_ceiling);
-        const auto out_tight = run_greedy(eng, long_prompt, 4u);
-        const auto diag_tight = eng.last_plan_diag();
-        const auto st_post_tight = mk->mongrel_kv_gpu_cache_stats();
-        check(st_post_tight.evictions > st_pre_tight.evictions &&
-              st_post_tight.entries == 0u && st_post_tight.bytes == 0u,
-              tag + "tight-VRAM planner must evict Flash-Next GPU cache entries to reclaim room");
-        check(diag_tight.planned && diag_tight.chunk == diag_clean.chunk && diag_tight.block == diag_clean.block,
-              tag + "tight-VRAM planner with cache reclaim must preserve chunk/block");
-        if (exact_mode) {
-            check(diag_tight.from_budget == diag_clean.from_budget && diag_tight.room == diag_clean.room,
-                  tag + "exact single-slot mode must preserve from_budget/room while reclaiming cache");
+        // Warm S().model_ for reuse_model with a distinct prompt before tightening VramBudget so
+        // 4a does not hit the prompt cache and runs a full 320-token planned prefill.
+        std::vector<uint32_t> warm_prompt(320u);
+        for (size_t i = 0; i < warm_prompt.size(); ++i) {
+            warm_prompt[i] = 101u + static_cast<uint32_t>((i * 17u) % 4000u);
         }
-        check(out_tight == out_clean, tag + "tight-VRAM planner output mismatch");
+        (void) run_greedy(eng, warm_prompt, 4u);
+
+        // Pick a simulated free-VRAM window comfortably above sized ledger_plan_need and strictly below
+        // raw_plan_need (in exact=on raw_plan_need stays at chunk=16384 ~3.2 GiB so even default 1 GiB
+        // min_free_bytes headroom permits fresh cold insert inside the budget; in exact=off prefill_choice
+        // steps chunk to min_chunk=2048 ~1.1 GiB so ~704 MiB sits cleanly between sized ~300 MiB and raw ~1.1 GiB).
+        const size_t mid_free = exact_mode
+            ? std::max(diag_clean.ledger_plan_need + (size_t(1088) << 20),
+                       (diag_clean.ledger_plan_need + diag_clean.raw_plan_need) / 2u)
+            : (diag_clean.ledger_plan_need + (size_t(320) << 20));
+        check(mid_free > diag_clean.ledger_plan_need && mid_free < diag_clean.raw_plan_need,
+              tag + "mid_free must lie strictly between sized ledger need and raw chunk need");
+
+        const size_t used_now = tqllm::process_vram_bytes();
+        tqllm::VramBudget mid_budget(used_now + mid_free);
+        const size_t free_under_budget = tqllm::device_free_bytes();
+
+        // 4a. Normal planned prefill under mid_budget: must preserve all cached entries.
+        const auto st_before_norm = mk->mongrel_kv_gpu_cache_stats();
+        const auto out_mid = run_greedy(eng, long_prompt, 4u);
+        const auto diag_mid = eng.last_plan_diag();
+        const auto st_after_norm = mk->mongrel_kv_gpu_cache_stats();
+        check(diag_mid.planned &&
+              diag_mid.ledger_plan_need <= free_under_budget &&
+              diag_mid.raw_plan_need > free_under_budget,
+              tag + "4a free VRAM must cover sized ledger plan (" +
+                  std::to_string(diag_mid.ledger_plan_need >> 20) + " MiB) but not raw plan (" +
+                  std::to_string(diag_mid.raw_plan_need >> 20) + " MiB) at free=" +
+                  std::to_string(free_under_budget >> 20) + " MiB");
+        check(st_after_norm.entries > 0u &&
+              st_after_norm.entries == st_before_norm.entries &&
+              st_after_norm.evictions == st_before_norm.evictions,
+              tag + "4a sized-plan prefill must preserve GPU cache entries (zero evictions)");
+        check(out_mid == out_clean, tag + "4a mid-VRAM normal prompt output mismatch");
+        if (exact_mode) {
+            check(diag_mid.from_budget == diag_clean.from_budget &&
+                  diag_mid.room == diag_clean.room &&
+                  diag_mid.chunk == diag_clean.chunk &&
+                  diag_mid.block == diag_clean.block,
+                  tag + "4a exact single-slot mode must preserve (from_budget, room, chunk, block)");
+        }
+
+        // 4b. Same-request MHSP inject + planned 320-token suffix prefill under mid_budget:
+        //     the cache entry just populated by inject_mongrel_kv must survive the request's own prefill
+        //     and hit on the next request.
+        if (!exact_mode) {
+            mk->set_mongrel_kv_gpu_cache_limits({kMongrelKvGpuCacheMaxEntries, kMongrelKvGpuCacheMaxBytes, size_t(128) << 20});
+        }
+        check(mk->inject_mongrel_kv(0, page_same_req).empty(), tag + "4b cold MHSP inject under mid_budget failed");
+        const auto st_after_inj = mk->mongrel_kv_gpu_cache_stats();
+        check(st_after_inj.entries > st_after_norm.entries,
+              tag + "4b cold MHSP inject under mid_budget must populate GPU cache");
+        const size_t free_before_mk_pf = tqllm::device_free_bytes();
+        const auto out_mk_pf = run_greedy(eng, long_prompt, 4u);
+        const auto diag_mk_pf = eng.last_plan_diag();
+        const auto st_after_mk_pf = mk->mongrel_kv_gpu_cache_stats();
+        check(diag_mk_pf.planned &&
+              diag_mk_pf.ledger_plan_need <= free_before_mk_pf &&
+              diag_mk_pf.raw_plan_need > free_before_mk_pf,
+              tag + "4b MHSP suffix prefill free VRAM must lie between sized ledger need (" +
+                  std::to_string(diag_mk_pf.ledger_plan_need >> 20) + " MiB) and raw plan need (" +
+                  std::to_string(diag_mk_pf.raw_plan_need >> 20) + " MiB) at free=" +
+                  std::to_string(free_before_mk_pf >> 20) + " MiB");
+        check(st_after_mk_pf.entries > 0u &&
+              st_after_mk_pf.entries == st_after_inj.entries &&
+              st_after_mk_pf.evictions == st_after_inj.evictions,
+              tag + "4b same-request MHSP prefill must not wipe the cache entry just populated by inject_mongrel_kv");
+        mk->clear_mongrel_kv(0);
+
+        check(mk->inject_mongrel_kv(0, page_same_req).empty(), tag + "4b warm re-inject after planned prefill failed");
+        const auto st_rehit = mk->mongrel_kv_gpu_cache_stats();
+        check(st_rehit.hits == st_after_mk_pf.hits + 1u && st_rehit.misses == st_after_mk_pf.misses,
+              tag + "4b page_same_req must hit warm GPU cache immediately after its own planned prefill");
+        check(run_greedy(eng, long_prompt, 4u) == out_mk_pf,
+              tag + "4b warm re-inject planned suffix output must match cold run");
+        mk->clear_mongrel_kv(0);
+        mk->set_mongrel_kv_gpu_cache_limits(MongrelKvGpuCacheLimits{});
     }
 
     if (exact_mode) return;  // Remaining cache/fault/eviction checks are mode-independent; run once in default mode.
+
+    // 4c. make_prefill_room(short_bytes) partial LRU eviction:
+    //     a small shortfall (< total cached bytes) must evict only the LRU entries needed to cover
+    //     short_bytes, leaving hot MRU entries resident and hittable.
+    {
+        mk->set_mongrel_kv_gpu_cache_limits({4u, kMongrelKvGpuCacheMaxBytes, 0u});
+        std::vector<MongrelKvVerifiedPage> lru_pages;
+        for (uint32_t i = 0; i < 4u; ++i) {
+            lru_pages.push_back(make_verified_mhsp(kCtx, 16u, 810u + i * 29u, "fn-lru-" + std::to_string(i), 1u));
+            check(mk->inject_mongrel_kv(0, lru_pages.back()).empty(), tag + "4c partial-LRU fill inject failed");
+            mk->clear_mongrel_kv(0);
+        }
+        // Cache now holds [lru_pages[3] (MRU), lru_pages[2], lru_pages[1], lru_pages[0] (LRU)].
+        const auto st_p0 = mk->mongrel_kv_gpu_cache_stats();
+        check(st_p0.entries == 4u && st_p0.bytes == 4u * entry_bytes,
+              tag + "4c expected 4 entries before partial make_prefill_room");
+
+        eng.make_prefill_room(entry_bytes);
+        const auto st_p1 = mk->mongrel_kv_gpu_cache_stats();
+        check(st_p1.entries == 3u && st_p1.bytes == 3u * entry_bytes &&
+              st_p1.evictions == st_p0.evictions + 1u,
+              tag + "4c make_prefill_room(entry_bytes) must evict exactly 1 LRU entry and leave 3 resident");
+
+        // MRU entry lru_pages[3] must still hit.
+        check(mk->inject_mongrel_kv(0, lru_pages[3]).empty(), tag + "4c MRU re-inject failed");
+        mk->clear_mongrel_kv(0);
+        const auto st_p2 = mk->mongrel_kv_gpu_cache_stats();
+        check(st_p2.hits == st_p1.hits + 1u && st_p2.misses == st_p1.misses,
+              tag + "4c MRU entry must remain resident and hit after partial make_prefill_room");
+
+        // Evicted LRU entry lru_pages[0] must miss (and re-insert, bringing entries back to 4).
+        check(mk->inject_mongrel_kv(0, lru_pages[0]).empty(), tag + "4c evicted LRU re-inject failed");
+        mk->clear_mongrel_kv(0);
+        const auto st_p3 = mk->mongrel_kv_gpu_cache_stats();
+        check(st_p3.misses == st_p2.misses + 1u && st_p3.entries == 4u,
+              tag + "4c evicted LRU entry must miss on re-inject");
+
+        // Shortfall of (2 * entry_bytes - 1) must evict exactly 2 LRU entries and leave 2 resident.
+        eng.make_prefill_room(2u * entry_bytes - 1u);
+        const auto st_p4 = mk->mongrel_kv_gpu_cache_stats();
+        check(st_p4.entries == 2u && st_p4.bytes == 2u * entry_bytes &&
+              st_p4.evictions == st_p3.evictions + 2u,
+              tag + "4c make_prefill_room(2*entry_bytes - 1) must evict 2 LRU entries and leave 2 resident");
+        mk->set_mongrel_kv_gpu_cache_limits(MongrelKvGpuCacheLimits{});
+    }
 
     // 5. Hit-failure eviction + fallback to normal miss hydration (fault=2):
     //    Must NOT leave failing entry wedged at MRU head; must evict, fall back to miss hydration, and succeed.
@@ -520,10 +667,10 @@ void run_mode_suite(const std::string & manifest, bool exact_mode) {
         check(mk->mongrel_kv_gpu_cache_stats().hits == st_t0.hits,
               tag + "tampered warm MHSP hit must not increment hits");
 
-        auto page_g1 = page0;
-        page_g1.cache_generation = 1u;
+        auto page_g2 = page0;
+        page_g2.cache_generation = 2u;
         const auto st_g0 = mk->mongrel_kv_gpu_cache_stats();
-        check(mk->inject_mongrel_kv(0, page_g1).empty(), tag + "gen1 inject failed");
+        check(mk->inject_mongrel_kv(0, page_g2).empty(), tag + "gen2 inject failed");
         mk->clear_mongrel_kv(0);
         const auto st_g1 = mk->mongrel_kv_gpu_cache_stats();
         check(st_g1.evictions >= st_g0.evictions + 1u && st_g1.misses == st_g0.misses + 1u && st_g1.entries == 1u,
@@ -533,7 +680,7 @@ void run_mode_suite(const std::string & manifest, bool exact_mode) {
         mk->set_mongrel_kv_gpu_cache_limits({2u, kMongrelKvGpuCacheMaxBytes, 0u});
         std::vector<MongrelKvVerifiedPage> extra;
         for (uint32_t i = 0; i < 3u; ++i) {
-            extra.push_back(make_verified_mhsp(kCtx, 16u, 900u + i * 23u, "fn-ev-" + std::to_string(i), 1u));
+            extra.push_back(make_verified_mhsp(kCtx, 16u, 900u + i * 23u, "fn-ev-" + std::to_string(i), 2u));
             check(mk->inject_mongrel_kv(0, extra.back()).empty(), tag + "entry-cap inject failed");
             mk->clear_mongrel_kv(0);
         }

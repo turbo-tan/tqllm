@@ -1257,17 +1257,20 @@ struct NemotronHEngine final : OneTokenEngine, MongrelKvInjector {
                                    (static_cast<uint64_t>(hp.n_attn_layers) << 16u) ^
                                    (static_cast<uint64_t>(hp.n_embd) ^ (static_cast<uint64_t>(hp.ssm_d_state) << 8u));
         const uint64_t cur_gen = page.cache_generation;
-        for (auto it = mk_gpu_cache_.begin(); it != mk_gpu_cache_.end(); ) {
-            if (it->key.cache_generation != cur_gen) {
-                mk_gpu_cache_bytes_ -= it->total_bytes;
-                it = mk_gpu_cache_.erase(it);
-                ++mk_gpu_cache_stats_.evictions;
-            } else {
-                ++it;
+        const bool use_gpu_cache = (cur_gen != 0u);
+        MongrelKvGpuCacheKey cache_key;
+        if (use_gpu_cache) {
+            for (auto it = mk_gpu_cache_.begin(); it != mk_gpu_cache_.end(); ) {
+                if (it->key.cache_generation != cur_gen) {
+                    mk_gpu_cache_bytes_ -= it->total_bytes;
+                    it = mk_gpu_cache_.erase(it);
+                    ++mk_gpu_cache_stats_.evictions;
+                } else {
+                    ++it;
+                }
             }
+            cache_key = MongrelKvGpuCacheKey::from_verified(page, context_, geom_hash, cur_gen);
         }
-        const MongrelKvGpuCacheKey cache_key =
-            MongrelKvGpuCacheKey::from_verified(page, context_, geom_hash, cur_gen);
 
         auto rollback_device_state = [&](const std::vector<std::pair<size_t, size_t>> & touched_attn) noexcept {
             (void) cudaStreamSynchronize(stream);
@@ -1294,58 +1297,61 @@ struct NemotronHEngine final : OneTokenEngine, MongrelKvInjector {
         };
 
         // Fast path: bounded GPU hydrated source cache hit (D2D only, zero CPU CHSP decode / conv transpose / H2D).
+        // Pages without a known host-cache generation (cache_generation == 0) skip lookup & insert.
         // On hit failure, rollback touched state, evict the failing entry, and fall back to normal hydration.
-        for (auto it = mk_gpu_cache_.begin(); it != mk_gpu_cache_.end(); ++it) {
-            if (!(it->key == cache_key)) continue;
-            if (auto verr = page.verify_pinned_integrity(); !verr.ok()) {
-                return verr.code + ": " + verr.message;
+        if (use_gpu_cache) {
+            for (auto it = mk_gpu_cache_.begin(); it != mk_gpu_cache_.end(); ++it) {
+                if (!(it->key == cache_key)) continue;
+                if (auto verr = page.verify_pinned_integrity(); !verr.ok()) {
+                    return verr.code + ": " + verr.message;
+                }
+                mk_gpu_cache_.splice(mk_gpu_cache_.begin(), mk_gpu_cache_, it);
+                const auto & hit = mk_gpu_cache_.front();
+                std::vector<std::pair<size_t, size_t>> touched_attn;
+                touched_attn.reserve(hit.kc.size());
+                bool hit_ok = false;
+                try {
+                    for (size_t m = 0; m < hit.conv_state.size(); ++m) {
+                        if (hit.conv_state[m].p && hit.conv_state[m].bytes > 0u) {
+                            ck(cudaMemcpyAsync(conv_state_[m].p, hit.conv_state[m].p,
+                                               hit.conv_state[m].bytes, cudaMemcpyDeviceToDevice, stream));
+                        }
+                        if (hit.ssm_state[m].p && hit.ssm_state[m].bytes > 0u) {
+                            ck(cudaMemcpyAsync(ssm_state_[m].p, hit.ssm_state[m].p,
+                                               hit.ssm_state[m].bytes, cudaMemcpyDeviceToDevice, stream));
+                        }
+                    }
+                    for (size_t a = 0; a < hit.kc.size(); ++a) {
+                        touched_attn.emplace_back(hit.kc[a].bytes, hit.vc[a].bytes);
+                        if (hit.kc[a].p && hit.kc[a].bytes > 0u) {
+                            ck(cudaMemcpyAsync(kc_[a].p, hit.kc[a].p, hit.kc[a].bytes, cudaMemcpyDeviceToDevice, stream));
+                        }
+                        if (hit.vc[a].p && hit.vc[a].bytes > 0u) {
+                            ck(cudaMemcpyAsync(vc_[a].p, hit.vc[a].p, hit.vc[a].bytes, cudaMemcpyDeviceToDevice, stream));
+                        }
+                    }
+                    if (mk_test_fault_ == 2) {
+                        mk_test_fault_ = 0;
+                        throw std::runtime_error("injected Nemotron-H GPU cache hit fault");
+                    }
+                    ck(cudaStreamSynchronize(stream));
+                    mk_guard_.arm(hit.n_pos, page.pinned_sha256);
+                    ++mk_gpu_cache_stats_.hits;
+                    hit_ok = true;
+                } catch (...) {
+                    rollback_device_state(touched_attn);
+                    if (!mk_gpu_cache_.empty()) {
+                        mk_gpu_cache_bytes_ -= mk_gpu_cache_.front().total_bytes;
+                        mk_gpu_cache_.pop_front();
+                        ++mk_gpu_cache_stats_.evictions;
+                    }
+                    ++mk_gpu_cache_stats_.hit_fallbacks;
+                }
+                if (hit_ok) return {};
+                break;
             }
-            mk_gpu_cache_.splice(mk_gpu_cache_.begin(), mk_gpu_cache_, it);
-            const auto & hit = mk_gpu_cache_.front();
-            std::vector<std::pair<size_t, size_t>> touched_attn;
-            touched_attn.reserve(hit.kc.size());
-            bool hit_ok = false;
-            try {
-                for (size_t m = 0; m < hit.conv_state.size(); ++m) {
-                    if (hit.conv_state[m].p && hit.conv_state[m].bytes > 0u) {
-                        ck(cudaMemcpyAsync(conv_state_[m].p, hit.conv_state[m].p,
-                                           hit.conv_state[m].bytes, cudaMemcpyDeviceToDevice, stream));
-                    }
-                    if (hit.ssm_state[m].p && hit.ssm_state[m].bytes > 0u) {
-                        ck(cudaMemcpyAsync(ssm_state_[m].p, hit.ssm_state[m].p,
-                                           hit.ssm_state[m].bytes, cudaMemcpyDeviceToDevice, stream));
-                    }
-                }
-                for (size_t a = 0; a < hit.kc.size(); ++a) {
-                    touched_attn.emplace_back(hit.kc[a].bytes, hit.vc[a].bytes);
-                    if (hit.kc[a].p && hit.kc[a].bytes > 0u) {
-                        ck(cudaMemcpyAsync(kc_[a].p, hit.kc[a].p, hit.kc[a].bytes, cudaMemcpyDeviceToDevice, stream));
-                    }
-                    if (hit.vc[a].p && hit.vc[a].bytes > 0u) {
-                        ck(cudaMemcpyAsync(vc_[a].p, hit.vc[a].p, hit.vc[a].bytes, cudaMemcpyDeviceToDevice, stream));
-                    }
-                }
-                if (mk_test_fault_ == 2) {
-                    mk_test_fault_ = 0;
-                    throw std::runtime_error("injected Nemotron-H GPU cache hit fault");
-                }
-                ck(cudaStreamSynchronize(stream));
-                mk_guard_.arm(hit.n_pos, page.pinned_sha256);
-                ++mk_gpu_cache_stats_.hits;
-                hit_ok = true;
-            } catch (...) {
-                rollback_device_state(touched_attn);
-                if (!mk_gpu_cache_.empty()) {
-                    mk_gpu_cache_bytes_ -= mk_gpu_cache_.front().total_bytes;
-                    mk_gpu_cache_.pop_front();
-                    ++mk_gpu_cache_stats_.evictions;
-                }
-                ++mk_gpu_cache_stats_.hit_fallbacks;
-            }
-            if (hit_ok) return {};
-            break;
+            ++mk_gpu_cache_stats_.misses;
         }
-        ++mk_gpu_cache_stats_.misses;
 
         const ChspTargetContract contract = nemotron_h_build_chsp_contract(hp, context_);
         // Phase 1: full host decode, pure-NoPE & geometry validation (zero GPU mutation on error).
@@ -1438,7 +1444,7 @@ struct NemotronHEngine final : OneTokenEngine, MongrelKvInjector {
 
         // Best-effort populate bounded GPU hydrated source cache via D2D copy when VRAM headroom permits.
         // Keep `ce` declared outside try so any in-flight D2D copies on `stream` drain before destruction on throw.
-        if (total_upload_bytes > 0u && mk_gpu_cache_limits_.max_entries > 0u &&
+        if (use_gpu_cache && total_upload_bytes > 0u && mk_gpu_cache_limits_.max_entries > 0u &&
             total_upload_bytes <= mk_gpu_cache_limits_.max_bytes) {
             const size_t free_b = tqllm::device_free_bytes();
             const bool has_headroom =

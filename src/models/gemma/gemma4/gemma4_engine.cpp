@@ -1104,19 +1104,21 @@ struct Gemma4Engine final : OneTokenEngine, MongrelKvInjector {
                                    (static_cast<uint64_t>(hp_.n_head) << 12u) ^
                                    static_cast<uint64_t>(hp_.n_swa);
         const uint64_t cur_gen = page.cache_generation;
-        // Drop stale GPU cache entries if host caches were invalidated (export/delete).
-        for (auto it = mk_gpu_cache_.begin(); it != mk_gpu_cache_.end(); ) {
-            if (it->key.cache_generation != cur_gen) {
-                mk_gpu_cache_bytes_ -= it->total_bytes;
-                it = mk_gpu_cache_.erase(it);
-                ++mk_gpu_cache_stats_.evictions;
-            } else {
-                ++it;
+        const bool use_gpu_cache = (cur_gen != 0u);
+        MongrelKvGpuCacheKey cache_key;
+        if (use_gpu_cache) {
+            // Drop stale GPU cache entries if host caches were invalidated (export/delete).
+            for (auto it = mk_gpu_cache_.begin(); it != mk_gpu_cache_.end(); ) {
+                if (it->key.cache_generation != cur_gen) {
+                    mk_gpu_cache_bytes_ -= it->total_bytes;
+                    it = mk_gpu_cache_.erase(it);
+                    ++mk_gpu_cache_stats_.evictions;
+                } else {
+                    ++it;
+                }
             }
+            cache_key = MongrelKvGpuCacheKey::from_verified(page, context_, geom_hash, cur_gen);
         }
-
-        const MongrelKvGpuCacheKey cache_key =
-            MongrelKvGpuCacheKey::from_verified(page, context_, geom_hash, cur_gen);
 
         // Keep the host SWA table alive through stream synchronization (both normal and rollback paths).
         std::vector<int32_t> h_swa_min;
@@ -1153,62 +1155,65 @@ struct Gemma4Engine final : OneTokenEngine, MongrelKvInjector {
         };
 
         // Fast path: hydrated GPU source cache hit (D2D only, zero CPU decode / PCIe H2D).
+        // Pages without a known host-cache generation (cache_generation == 0) skip lookup & insert.
         // On hit failure, rollback touched state, evict the failing entry, and fall back to normal hydration.
-        for (auto it = mk_gpu_cache_.begin(); it != mk_gpu_cache_.end(); ++it) {
-            if (!(it->key == cache_key)) continue;
-            if (auto verr = page.verify_pinned_integrity(); !verr.ok()) {
-                return verr.code + ": " + verr.message;
+        if (use_gpu_cache) {
+            for (auto it = mk_gpu_cache_.begin(); it != mk_gpu_cache_.end(); ++it) {
+                if (!(it->key == cache_key)) continue;
+                if (auto verr = page.verify_pinned_integrity(); !verr.ok()) {
+                    return verr.code + ": " + verr.message;
+                }
+                mk_gpu_cache_.splice(mk_gpu_cache_.begin(), mk_gpu_cache_, it);
+                const auto & hit = mk_gpu_cache_.front();
+                std::vector<std::tuple<uint16_t, size_t, size_t, size_t>> touched;
+                touched.reserve(hit.layers.size());
+                bool hit_ok = false;
+                try {
+                    for (const auto & sl : hit.layers) {
+                        if (sl.layer_id >= kc_.size() || sl.layer_id >= vc_.size()) {
+                            throw std::runtime_error("cached GPU slab layer_id out of range");
+                        }
+                        touched.emplace_back(sl.layer_id, sl.offset_elems, sl.k_bytes, sl.v_bytes);
+                        if (sl.k_bytes > 0u && sl.k.p) {
+                            ck(cudaMemcpyAsync(kc_[sl.layer_id].as<uint16_t>() + sl.offset_elems, sl.k.p,
+                                               sl.k_bytes, cudaMemcpyDeviceToDevice, stream_));
+                        }
+                        if (sl.v_bytes > 0u && sl.v.p) {
+                            ck(cudaMemcpyAsync(vc_[sl.layer_id].as<uint16_t>() + sl.offset_elems, sl.v.p,
+                                               sl.v_bytes, cudaMemcpyDeviceToDevice, stream_));
+                        }
+                    }
+                    if (mk_test_fault_ == 2) {
+                        mk_test_fault_ = 0;
+                        throw std::runtime_error("injected Gemma4 GPU cache hit fault");
+                    }
+                    apply_swa_table(hit.skipped_swa_layers, hit.swa_skip_lo, hit.swa_skip_hi);
+                    ck(cudaStreamSynchronize(stream_));
+                    cached_.clear();
+                    first_ok_ = false;
+                    swa_skip_lo_ = hit.swa_skip_lo;
+                    swa_skip_hi_ = hit.swa_skip_hi;
+                    swa_skip_layer_.assign(hp_.n_layer, 0u);
+                    for (uint16_t skipped_id : hit.skipped_swa_layers) {
+                        if (skipped_id < swa_skip_layer_.size()) swa_skip_layer_[skipped_id] = 1u;
+                    }
+                    mk_guard_.arm(hit.new_position, page.pinned_sha256);
+                    ++mk_gpu_cache_stats_.hits;
+                    hit_ok = true;
+                } catch (...) {
+                    rollback_device_state(touched);
+                    if (!mk_gpu_cache_.empty()) {
+                        mk_gpu_cache_bytes_ -= mk_gpu_cache_.front().total_bytes;
+                        mk_gpu_cache_.pop_front();
+                        ++mk_gpu_cache_stats_.evictions;
+                    }
+                    ++mk_gpu_cache_stats_.hit_fallbacks;
+                }
+                if (hit_ok) return {};
+                break;
             }
-            mk_gpu_cache_.splice(mk_gpu_cache_.begin(), mk_gpu_cache_, it);
-            const auto & hit = mk_gpu_cache_.front();
-            std::vector<std::tuple<uint16_t, size_t, size_t, size_t>> touched;
-            touched.reserve(hit.layers.size());
-            bool hit_ok = false;
-            try {
-                for (const auto & sl : hit.layers) {
-                    if (sl.layer_id >= kc_.size() || sl.layer_id >= vc_.size()) {
-                        throw std::runtime_error("cached GPU slab layer_id out of range");
-                    }
-                    touched.emplace_back(sl.layer_id, sl.offset_elems, sl.k_bytes, sl.v_bytes);
-                    if (sl.k_bytes > 0u && sl.k.p) {
-                        ck(cudaMemcpyAsync(kc_[sl.layer_id].as<uint16_t>() + sl.offset_elems, sl.k.p,
-                                           sl.k_bytes, cudaMemcpyDeviceToDevice, stream_));
-                    }
-                    if (sl.v_bytes > 0u && sl.v.p) {
-                        ck(cudaMemcpyAsync(vc_[sl.layer_id].as<uint16_t>() + sl.offset_elems, sl.v.p,
-                                           sl.v_bytes, cudaMemcpyDeviceToDevice, stream_));
-                    }
-                }
-                if (mk_test_fault_ == 2) {
-                    mk_test_fault_ = 0;
-                    throw std::runtime_error("injected Gemma4 GPU cache hit fault");
-                }
-                apply_swa_table(hit.skipped_swa_layers, hit.swa_skip_lo, hit.swa_skip_hi);
-                ck(cudaStreamSynchronize(stream_));
-                cached_.clear();
-                first_ok_ = false;
-                swa_skip_lo_ = hit.swa_skip_lo;
-                swa_skip_hi_ = hit.swa_skip_hi;
-                swa_skip_layer_.assign(hp_.n_layer, 0u);
-                for (uint16_t skipped_id : hit.skipped_swa_layers) {
-                    if (skipped_id < swa_skip_layer_.size()) swa_skip_layer_[skipped_id] = 1u;
-                }
-                mk_guard_.arm(hit.new_position, page.pinned_sha256);
-                ++mk_gpu_cache_stats_.hits;
-                hit_ok = true;
-            } catch (...) {
-                rollback_device_state(touched);
-                if (!mk_gpu_cache_.empty()) {
-                    mk_gpu_cache_bytes_ -= mk_gpu_cache_.front().total_bytes;
-                    mk_gpu_cache_.pop_front();
-                    ++mk_gpu_cache_stats_.evictions;
-                }
-                ++mk_gpu_cache_stats_.hit_fallbacks;
-            }
-            if (hit_ok) return {};
-            break;
+            ++mk_gpu_cache_stats_.misses;
         }
-        ++mk_gpu_cache_stats_.misses;
 
         MkkvTargetContract contract;
         contract.context_length = context_;
@@ -1286,7 +1291,7 @@ struct Gemma4Engine final : OneTokenEngine, MongrelKvInjector {
 
         // Best-effort populate bounded GPU hydrated source cache via D2D copy when VRAM headroom permits.
         // Keep `ce` declared outside try so any in-flight D2D copies on `stream_` drain before destruction on throw.
-        if (total_upload_bytes > 0u && mk_gpu_cache_limits_.max_entries > 0u &&
+        if (use_gpu_cache && total_upload_bytes > 0u && mk_gpu_cache_limits_.max_entries > 0u &&
             total_upload_bytes <= mk_gpu_cache_limits_.max_bytes) {
             const size_t free_b = tqllm::device_free_bytes();
             const bool has_headroom =

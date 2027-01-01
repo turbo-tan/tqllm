@@ -386,7 +386,7 @@ void run_test(const fs::path & tmp) {
     check(eng_mk != nullptr && ref_mk != nullptr, "nemotron_h must expose MongrelKvInjector");
     if (!eng_mk || !ref_mk) return;
 
-    const auto page0 = make_verified_chsp(hp, kCtx, 12u, 1000u, "nemotron-t0", 0u);
+    const auto page0 = make_verified_chsp(hp, kCtx, 12u, 1000u, "nemotron-t0", 1u);
 
     // Phase 1: Normal request warms up, captures, and replays decode graph.
     const std::vector<uint32_t> p_norm1 = {1u, 5u, 9u, 13u, 17u, 21u, 25u, 29u};
@@ -410,6 +410,32 @@ void run_test(const fs::path & tmp) {
     const auto st0 = eng_mk->mongrel_kv_gpu_cache_stats();
     check(st0.hits == 0u && st0.misses == 0u && st0.entries == 0u && st0.bytes == 0u,
           "Phase 2 expected empty initial GPU cache");
+    const std::vector<uint32_t> p_suffix = {3u, 11u, 19u, 27u};
+
+    // Phase 2a: Page with cache_generation == 0 must skip both GPU cache lookup and insert.
+    {
+        auto page_gen0 = page0;
+        page_gen0.cache_generation = 0u;
+        check(eng_mk->inject_mongrel_kv(0, page_gen0).empty(), "Phase 2a gen0 inject 1 failed");
+        check(ref_mk->inject_mongrel_kv(0, page_gen0).empty(), "Phase 2a ref gen0 inject failed");
+        const auto out_g0_1 = run_greedy(*eng, p_suffix, 6u);
+        const auto lg_g0_1 = read_logits(*eng);
+        const auto out_g0_ref = run_greedy(*ref, p_suffix, 6u);
+        const auto lg_g0_ref = read_logits(*ref);
+        check(out_g0_1 == out_g0_ref && max_abs_diff(lg_g0_1, lg_g0_ref) == 0.0f,
+              "Phase 2a gen0 graph vs eager mismatch");
+        eng_mk->clear_mongrel_kv(0);
+        ref_mk->clear_mongrel_kv(0);
+
+        check(eng_mk->inject_mongrel_kv(0, page_gen0).empty(), "Phase 2a gen0 inject 2 failed");
+        check(run_greedy(*eng, p_suffix, 6u) == out_g0_ref, "Phase 2a gen0 repeat mismatch");
+        eng_mk->clear_mongrel_kv(0);
+        const auto st_g0 = eng_mk->mongrel_kv_gpu_cache_stats();
+        check(st_g0.hits == 0u && st_g0.misses == 0u && st_g0.entries == 0u &&
+              st_g0.bytes == 0u && st_g0.evictions == 0u,
+              "Phase 2a cache_generation == 0 must skip GPU cache lookup and insert");
+    }
+
     check(eng_mk->inject_mongrel_kv(0, page0).empty(), "Phase 2 eng inject failed");
     check(ref_mk->inject_mongrel_kv(0, page0).empty(), "Phase 2 ref inject failed");
     const auto st2 = eng_mk->mongrel_kv_gpu_cache_stats();
@@ -417,7 +443,6 @@ void run_test(const fs::path & tmp) {
           "Phase 2 cold CHSP inject must record miss=1, hit=0, entries=1, bytes>0");
     const size_t entry_bytes = st2.bytes;
 
-    const std::vector<uint32_t> p_suffix = {3u, 11u, 19u, 27u};
     const auto out2_eng = run_greedy(*eng, p_suffix, 6u);
     const auto lg2_eng = read_logits(*eng);
     const auto out2_ref = run_greedy(*ref, p_suffix, 6u);
@@ -425,7 +450,7 @@ void run_test(const fs::path & tmp) {
     check(out2_eng == out2_ref && max_abs_diff(lg2_eng, lg2_ref) == 0.0f,
           "Phase 2 CHSP graph vs eager mismatch");
     const GraphStats gs2 = get_graph_stats(*eng);
-    check(gs2.captures == gs1.captures && gs2.invalidations == 0u && gs2.replays == gs1.replays + 5u,
+    check(gs2.captures == gs1.captures && gs2.invalidations == 0u && gs2.replays == gs1.replays + 15u,
           "Phase 2 CHSP inject must preserve captured decode graph");
 
     // Phase 3: clear_mongrel_kv -> normal request matches pre-injection baseline with zero graph invalidations.
@@ -453,6 +478,19 @@ void run_test(const fs::path & tmp) {
           "Phase 4 cached CHSP must preserve captured decode graph");
     eng_mk->clear_mongrel_kv(0);
 
+    // Phase 4b: cache_generation == 0 with a resident gen>=1 entry must neither hit nor evict it.
+    {
+        auto page_gen0 = page0;
+        page_gen0.cache_generation = 0u;
+        check(eng_mk->inject_mongrel_kv(0, page_gen0).empty(), "Phase 4b gen0 inject with warm cache failed");
+        check(run_greedy(*eng, p_suffix, 6u) == out2_ref, "Phase 4b gen0 parity mismatch");
+        eng_mk->clear_mongrel_kv(0);
+        const auto st4b = eng_mk->mongrel_kv_gpu_cache_stats();
+        check(st4b.hits == st4.hits && st4b.misses == st4.misses &&
+              st4b.entries == st4.entries && st4b.bytes == st4.bytes && st4b.evictions == st4.evictions,
+              "Phase 4b gen0 inject must leave resident gen>=1 GPU cache untouched and never hit");
+    }
+
     // Phase 5a: Tampered page on warm GPU cache hit fails closed without touching GPU state.
     {
         MongrelKvVerifiedPage tampered = page0;
@@ -471,9 +509,9 @@ void run_test(const fs::path & tmp) {
     }
 
     // Phase 5b: Generation invalidation + entry-cap & byte-cap LRU eviction + headroom guard.
-    auto page_gen1 = page0;
-    page_gen1.cache_generation = 1u;
-    check(eng_mk->inject_mongrel_kv(0, page_gen1).empty(), "Phase 5b gen1 inject failed");
+    auto page_gen2 = page0;
+    page_gen2.cache_generation = 2u;
+    check(eng_mk->inject_mongrel_kv(0, page_gen2).empty(), "Phase 5b gen2 inject failed");
     eng_mk->clear_mongrel_kv(0);
     const auto st5b = eng_mk->mongrel_kv_gpu_cache_stats();
     check(st5b.evictions == st4.evictions + 1u && st5b.misses == st4.misses + 1u && st5b.entries == 1u,
@@ -481,7 +519,7 @@ void run_test(const fs::path & tmp) {
 
     std::vector<MongrelKvVerifiedPage> extra;
     for (uint32_t i = 0; i < 4u; ++i) {
-        extra.push_back(make_verified_chsp(hp, kCtx, 12u, 2000u + i * 31u, "nemotron-ev-" + std::to_string(i), 1u));
+        extra.push_back(make_verified_chsp(hp, kCtx, 12u, 2000u + i * 31u, "nemotron-ev-" + std::to_string(i), 2u));
     }
     eng_mk->set_mongrel_kv_gpu_cache_limits({2u, kMongrelKvGpuCacheMaxBytes, 0u});
     for (size_t i = 0; i < 3u; ++i) {
@@ -511,11 +549,11 @@ void run_test(const fs::path & tmp) {
 
     // Phase 5c: Hit-failure eviction + fallback (fault=2) and F2 upload rollback scrubbing (fault=1).
     eng_mk->set_mongrel_kv_gpu_cache_limits(MongrelKvGpuCacheLimits{});
-    check(eng_mk->inject_mongrel_kv(0, page_gen1).empty(), "Phase 5c warm-up inject failed");
+    check(eng_mk->inject_mongrel_kv(0, page_gen2).empty(), "Phase 5c warm-up inject failed");
     eng_mk->clear_mongrel_kv(0);
     const auto st_w = eng_mk->mongrel_kv_gpu_cache_stats();
     eng_mk->inject_mongrel_kv_test_fault(2);
-    check(eng_mk->inject_mongrel_kv(0, page_gen1).empty(),
+    check(eng_mk->inject_mongrel_kv(0, page_gen2).empty(),
           "Phase 5c hit-failure fallback must succeed via normal miss hydration");
     const auto st_fb = eng_mk->mongrel_kv_gpu_cache_stats();
     check(st_fb.hit_fallbacks == st_w.hit_fallbacks + 1u &&

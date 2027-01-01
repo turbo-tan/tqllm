@@ -332,13 +332,15 @@ void run_test(const fs::path & tmp) {
 
     MongrelKvConfig cfg = MongrelKvConfig::disabled();
     cfg.allow_inline_pages = true;
+    MongrelKvHostCache host_cache;
     MongrelKvLoadRequest lreq;
     lreq.has_inline_page = true;
     lreq.inline_page_bytes = mkkv_wire;
     lreq.tenant_id = "graph-test";
     MongrelKvVerifiedPage verified;
-    const auto lerr = load_and_verify_mongrel_kv(cfg, lreq, verified);
-    check(lerr.ok(), "load_and_verify_mongrel_kv failed: " + lerr.message);
+    const auto lerr = load_and_verify_mongrel_kv(cfg, lreq, verified, &host_cache);
+    check(lerr.ok() && verified.cache_generation >= 1u,
+          "load_and_verify_mongrel_kv failed: " + lerr.message);
     if (!lerr.ok()) return;
 
     // Phase 1: Normal request (warms up, captures, and replays the bucket-512 decode graph on `eng`).
@@ -372,6 +374,34 @@ void run_test(const fs::path & tmp) {
     const MongrelKvGpuCacheStats st0 = eng_mk->mongrel_kv_gpu_cache_stats();
     check(st0.hits == 0u && st0.misses == 0u && st0.entries == 0u && st0.bytes == 0u,
           "Phase 2 expected empty initial GPU cache stats");
+    const std::vector<uint32_t> p_suffix = {3u, 17u, 25u, 39u};
+
+    // Phase 2a: Page with cache_generation == 0 must skip both GPU cache lookup and insert.
+    {
+        MongrelKvVerifiedPage gen0 = verified;
+        gen0.cache_generation = 0u;
+        check(eng_mk->inject_mongrel_kv(0, gen0).empty(), "Phase 2a gen0 inject 1 failed");
+        check(ref_mk->inject_mongrel_kv(0, gen0).empty(), "Phase 2a ref gen0 inject failed");
+        const auto out_g0_1 = run_greedy(*eng, p_suffix, 6u);
+        const auto lg_g0_1 = read_logits(*eng);
+        const auto out_g0_ref = run_greedy(*ref, p_suffix, 6u);
+        const auto lg_g0_ref = read_logits(*ref);
+        check(out_g0_1 == out_g0_ref && max_abs_diff(lg_g0_1, lg_g0_ref) == 0.0f,
+              "Phase 2a gen0 graph vs eager mismatch");
+        eng_mk->clear_mongrel_kv(0);
+        ref_mk->clear_mongrel_kv(0);
+
+        check(eng_mk->inject_mongrel_kv(0, gen0).empty(), "Phase 2a gen0 inject 2 failed");
+        const auto out_g0_2 = run_greedy(*eng, p_suffix, 6u);
+        check(out_g0_2 == out_g0_ref, "Phase 2a gen0 repeat output mismatch");
+        eng_mk->clear_mongrel_kv(0);
+
+        const auto st_g0 = eng_mk->mongrel_kv_gpu_cache_stats();
+        check(st_g0.hits == 0u && st_g0.misses == 0u && st_g0.entries == 0u &&
+              st_g0.bytes == 0u && st_g0.evictions == 0u,
+              "Phase 2a cache_generation == 0 must neither look up nor populate GPU cache");
+    }
+
     const std::string inj_eng = eng_mk->inject_mongrel_kv(0, verified);
     const std::string inj_ref = ref_mk->inject_mongrel_kv(0, verified);
     check(inj_eng.empty() && inj_ref.empty(), "Phase 2 inject failed: " + inj_eng + " / " + inj_ref);
@@ -380,7 +410,6 @@ void run_test(const fs::path & tmp) {
           "Phase 2 cold inject must record miss=1, hit=0, entries=1, bytes>0");
     const size_t single_entry_bytes = st2.bytes;
 
-    const std::vector<uint32_t> p_suffix = {3u, 17u, 25u, 39u};
     const auto out2_eng = run_greedy(*eng, p_suffix, 6u);
     const auto lg2_eng = read_logits(*eng);
     const auto out2_ref = run_greedy(*ref, p_suffix, 6u);
@@ -390,9 +419,9 @@ void run_test(const fs::path & tmp) {
           "Phase 2 sparse MKKV graph vs eager mismatch (diff=" + std::to_string(diff2) + ")");
 
     const GraphStats gs2 = get_graph_stats(*eng);
-    check(gs2.captures == gs1.captures && gs2.invalidations == 0u && gs2.replays == gs1.replays + 5u,
+    check(gs2.captures == gs1.captures && gs2.invalidations == 0u && gs2.replays == gs1.replays + 15u,
           "Phase 2 sparse MKKV must preserve captured graph (expected captures=1 inv=0 replays=" +
-              std::to_string(gs1.replays + 5u) + ", got " + std::to_string(gs2.captures) + "/" +
+              std::to_string(gs1.replays + 15u) + ", got " + std::to_string(gs2.captures) + "/" +
               std::to_string(gs2.invalidations) + "/" + std::to_string(gs2.replays) + ")");
 
     // Phase 3: clear_mongrel_kv -> normal request crossing q_pos >= swa_skip_hi (12) in both prefill
@@ -438,6 +467,20 @@ void run_test(const fs::path & tmp) {
     check(gs4.captures == gs1.captures && gs4.invalidations == 0u && gs4.replays == gs3.replays + 5u,
           "Phase 4 cached sparse MKKV must preserve captured graph");
     eng_mk->clear_mongrel_kv(0);
+
+    // Phase 4b: cache_generation == 0 with a resident gen>=1 entry must neither hit nor evict it.
+    {
+        MongrelKvVerifiedPage gen0 = verified;
+        gen0.cache_generation = 0u;
+        check(eng_mk->inject_mongrel_kv(0, gen0).empty(), "Phase 4b gen0 inject with warm cache failed");
+        const auto out4b = run_greedy(*eng, p_suffix, 6u);
+        check(out4b == out2_ref, "Phase 4b gen0 parity mismatch");
+        eng_mk->clear_mongrel_kv(0);
+        const auto st4b = eng_mk->mongrel_kv_gpu_cache_stats();
+        check(st4b.hits == st4.hits && st4b.misses == st4.misses &&
+              st4b.entries == st4.entries && st4b.bytes == st4.bytes && st4b.evictions == st4.evictions,
+              "Phase 4b gen0 inject must leave resident gen>=1 GPU cache untouched and never hit");
+    }
 
     // Phase 5a: Tampered page on a warm GPU cache hit must fail closed before mutating GPU state.
     MongrelKvVerifiedPage tampered = verified;
