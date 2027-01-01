@@ -150,6 +150,10 @@ private:
 uint16_t hf_to_bf16(float v);
 uint16_t hf_to_f16(float v);
 // The bytes of `make` (rows of n values of es bytes) with blocks of columns in a new order: block j is stored block order[j].
+// An order that leaves the matrix is refused: blocks of 0, past `extent` rows (or columns), an index past the blocks.
+void hf_check_order(const HfBlockOrder & o, uint64_t extent, const std::string & what);
+// Reads the stored tensors once so that their pages are cached; the bytes read.
+size_t hf_warm(const std::vector<SafeTensor> & parts, int threads);
 std::function<std::vector<char>()> hf_reorder_columns(std::function<std::vector<char>()> make, HfBlockOrder cols, uint64_t n, uint64_t es);
 // The HF value conversion also applies to exact FITQ tensors stored as byte ranges.
 GgufTensor hf_tensor_values(const SafeTensor & tensor, const std::string & name, uint32_t type, std::vector<uint64_t> shape,
