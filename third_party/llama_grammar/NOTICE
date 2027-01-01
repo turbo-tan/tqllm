@@ -1,0 +1,10 @@
+GBNF grammars and the JSON-schema converter from llama.cpp (https://github.com/ggml-org/llama.cpp), commit afe77e18f, MIT
+licence, Copyright (c) 2023-2026 The ggml authors: src/llama-grammar.{h,cpp} and common/{json-schema-to-grammar,json-schema,
+json,trie,unicode}.{h,cpp}.
+Local changes: unicode.{h,cpp} are named gbnf_unicode.{h,cpp} (third_party/jinja has a unicode.h); json.cpp keeps nlohmann's own
+assertion; a grammar that does not parse reports its error to the caller instead of stderr;
+the left-recursion check visits a rule once; a call that needs too much work throws (gbnf_work_left); a token rule takes a special
+token, which has no text here; an integer bound outside int64 is clamped. shim/ replaces llama.h, llama-impl.h,
+llama-vocab.h, llama-sampler.h and common.h.
+nlohmann_json.hpp is JSON for Modern C++ (https://github.com/nlohmann/json), MIT licence, Copyright (c) 2013-2026 Niels Lohmann,
+as llama.cpp vendors it; only json.cpp and tests/grammar.cpp include it.

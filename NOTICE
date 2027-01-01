@@ -28,6 +28,10 @@ This product includes third-party code under its own licence:
   MIT License, Copyright (c) 2023-2026 The ggml authors (licenses/ggml-MIT.txt) and Copyright (c) 2025 Turboderp
   (licenses/exllamav3-MIT.txt).
 
+* third_party/llama_grammar - the GBNF grammar engine and the JSON-schema converter from llama.cpp (commit afe77e18f; changes in its
+  NOTICE file). MIT License, Copyright (c) 2023-2026 The ggml authors. Licence: third_party/llama_grammar/LICENSE. With it
+  JSON for Modern C++, MIT License, Copyright (c) 2013-2026 Niels Lohmann (licence named at the top of nlohmann_json.hpp).
+
 * third_party/ggml_mmq - the CUDA MMQ (quantised matrix-multiply) kernels from llama.cpp ggml/src/ggml-cuda (commit fb4b273);
   the tile loaders of the codebook expert formats changed to read tqLLM's bank layout (third_party/ggml_mmq/NOTICE).
   MIT License, Copyright (c) 2023-2026 The ggml authors. Licence: licenses/ggml-MIT.txt.

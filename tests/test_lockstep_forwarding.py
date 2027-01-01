@@ -17,6 +17,8 @@ NOT_FORWARDED = {
     "prefill_ahead": "false: nothing is read ahead",
     "conversation_states": "conversation states live on one GPU",
     "readouts": "readouts are refused on a split engine",
+    "supports_constraint": "false: a grammar is refused on a split engine (HTTP 400)",
+    "set_constraint": "the base class refuses a grammar and ignores none",
     "weight_views": "a rank holds only its own layers",
     "mongrel_kv_injector": "MongrelKV page injection runs on single-GPU engines only; split engines fail closed",
 }

@@ -45,6 +45,8 @@ public:
     // end of generation: EOS, or the GGUF's end-of-turn / end-of-message ids when it names them (GLM ends a turn with
     // <|user|> / <|observation|>, not its EOS)
     bool is_eog(uint32_t id) const { return id == eos_id_ || id == eot_id_ || id == eom_id_; }
+    size_t vocab_size() const { return id_to_piece_.size(); }
+    const std::unordered_map<std::string, uint32_t> & specials() const { return special_to_id_; }
     // the id of a special token by its text, ~0u when the vocabulary has none
     uint32_t special_id(const std::string & text) const {
         const auto it = special_to_id_.find(text);

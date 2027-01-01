@@ -246,6 +246,8 @@ void Model::set_lora(const std::vector<float> & scales) {
     for (float v : scales)
         if (v != 0.f) throw std::runtime_error("runtime LoRA is not supported for this model");
 }
+bool Model::supports_constraint() const { return impl_->e->supports_constraint(); }
+void Model::set_constraint(std::shared_ptr<const TokenConstraint> c) { impl_->e->set_constraint(std::move(c)); }
 void Model::set_ignore_eos(bool on) { impl_->e->set_ignore_eos(on); }
 void Model::set_first_token_hook(std::function<void()> hook) { impl_->e->set_first_token_hook(std::move(hook)); }
 void Model::set_continuation(int phase) { impl_->e->set_continuation(phase); }

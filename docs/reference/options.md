@@ -365,6 +365,25 @@ def write_tqab(path, w_attn, w_ffn, dirs, w_stream=None):  # dirs [entries][hidd
 
 The file is read once when the server starts; restart it to change the file.
 
+## Structured output (JSON schema, grammar)
+
+Request fields with llama.cpp's names and meaning; they need no server option:
+
+- `"response_format": {"type": "json_schema", "json_schema": {"schema": {...}}}` or `{"type": "json_object"}` (with an optional
+  `"schema"`); the Responses API's `text.format` too
+- `"json_schema": {...}`: the schema itself
+- `"grammar": "root ::= ..."`: a GBNF grammar
+
+Every token of the answer is then one the grammar allows, greedy or sampled, drafts included; the sampler leaves the other tokens
+out before top-k and top-p. With thinking on, the thinking is free and the grammar starts after it. With `tools`, a reply matches the
+schema or is a tool call; a custom `grammar` cannot be used with `tools`. A reply cut by `max_tokens` is cut JSON, as elsewhere.
+The schema converter is llama.cpp's and leaves out what it cannot express: the range of a `"number"` (an `"integer"` keeps it), a
+`"pattern"` without `^` and `$`, and a `maxLength` or `maxItems` above 2,000. Check these in the answer. In a grammar, `<name>` and
+`<[id]>` take a special token; text in quotes never does. A reply whose grammar leaves no token to write, or is so ambiguous that
+checking it costs too much, ends in an error; other requests go on.
+A schema or grammar that does not parse is HTTP 400, as is any of these fields on an engine without grammar support: today Qwen4 / Flash-Next
+on CUDA has it, without `--split`.
+
 ## Request sampling numbers
 
 `top_k` accepts integers from 0 to INT_MAX; sampling currently uses at most 16 candidates.

@@ -4,6 +4,7 @@
 #include "core/pinned_host_cuda.hpp"
 #include "fn_phases.hpp"
 #include "token_sampling.hpp"
+#include "constrained_pick.hpp"
 #include <cstring>
 #include <map>
 
@@ -35,10 +36,43 @@ void FlashNextEngine::verify(const uint32_t * tokens, int n, uint32_t pos, uint3
     if (next) for (int i = 0; i < n; ++i) next[i] = uint32_t(std::max_element(lg.begin() + long(size_t(i) * V), lg.begin() + long(size_t(i + 1) * V)) - lg.begin() - long(size_t(i) * V));
 }
 
+const tqllm::TokenConstraint * FlashNextEngine::constraint_now() {
+    auto & sl = S();
+    if (!sl.con_from_) return nullptr;
+    if (!sl.con_) { sl.con_ = sl.con_from_->clone(); sl.con_upto_ = 0; }
+    for (; sl.con_upto_ < sl.out_.size(); ++sl.con_upto_)
+        if (!sl.con_->accept(uint32_t(sl.out_[sl.con_upto_]))) throw tqllm::ConstraintError("the reply left its grammar");
+    return sl.con_.get();
+}
+
+void FlashNextEngine::constrain_greedy(std::vector<int> & v, const float * rows, const int * block, const int * parents) {
+    const auto * now = constraint_now();
+    if (!now) return;
+    tqllm::ConstraintRows states(*now, block, parents, int(v.size()));
+    for (int i = 0; i < int(v.size()); ++i) {
+        if (i > 0 && v[size_t(parents ? parents[i] : i - 1)] != block[i]) continue;  // off the drawn path: never read
+        const auto * st = states.row(i);
+        uint8_t ok = 0;
+        if (st) st->allowed(&v[size_t(i)], 1, &ok);
+        if (!st || ok) continue;
+        const auto top = tqllm::allowed_top(*st, f_.cp->head_logits_device(rows + size_t(i) * size_t(f_.cp->config.hidden), 1), 0.f);
+        if (top.empty()) throw tqllm::ConstraintError("the grammar allows no token here");
+        v[size_t(i)] = top[0].second;
+    }
+}
+
 std::vector<int> FlashNextEngine::pick(const float * rows, int n, const int * block, int64_t pos0, const std::vector<int> * drafts,
                                        const int * parents, const int * depths) {
     auto & checkpoint = *f_.cp;
-    if (S().temp_ <= 0.f) return checkpoint.head_argmax_rows(rows, n);
+    if (S().temp_ <= 0.f) {
+        auto v = checkpoint.head_argmax_rows(rows, n);
+        constrain_greedy(v, rows, block, parents);
+        return v;
+    }
+    const auto * con = constraint_now();
+    std::unique_ptr<tqllm::ConstraintRows> con_rows;
+    if (con) con_rows = std::make_unique<tqllm::ConstraintRows>(*con, block, parents, n);
+    std::vector<uint8_t> con_keep; std::vector<int> con_ids;
     // presence penalty: logit - presence for the tokens in the window (the output so far, then this block's drafts)
     const int lastn = presence_lastn_cfg();
     const bool pen = S().presence_ > 0.f;
@@ -98,7 +132,7 @@ std::vector<int> FlashNextEngine::pick(const float * rows, int n, const int * bl
         } else {
             cand = std::move(fast_cands[size_t(i)]);
         }
-        if (cand.empty()) {  // more candidates than the filter returns (a flat row): this row's logits on the host
+        auto row_logits = [&] {  // this row's logits on the host
             std::vector<float> lg;
             if (graph_filtered && S().model_->full_graphs.head_out) {
                 const size_t V = size_t(checkpoint.vocab_rows());
@@ -109,6 +143,27 @@ std::vector<int> FlashNextEngine::pick(const float * rows, int n, const int * bl
             } else {
                 lg = checkpoint.head_logits_device(rows + size_t(i) * size_t(checkpoint.config.hidden), 1);
             }
+            return lg;
+        };
+        if (con) {  // the allowed candidates only; rebuilt from the logits when the 1e-7 filter may have cut some that count
+            const auto * st = con_rows->row(i);
+            if (!st) continue;  // behind a forbidden draft (batched slots draw every row): never read
+            con_ids.clear(); for (auto & c : cand) con_ids.push_back(c.second);
+            con_keep.assign(cand.size(), 0);
+            st->allowed(con_ids.data(), con_ids.size(), con_keep.data());
+            size_t w = 0; float top = 0.f;
+            for (size_t j = 0; j < cand.size(); ++j) if (con_keep[j]) { top = std::max(top, cand[j].first); cand[w++] = cand[j]; }
+            cand.resize(w);
+            if (top < 1e-3f) {
+                const auto best = tqllm::allowed_top(*st, row_logits(), 16.f * S().temp_);
+                if (best.empty()) throw tqllm::ConstraintError("the grammar allows no token here");
+                cand.clear();
+                for (auto & b : best) cand.push_back({std::exp((b.first - best[0].first) / S().temp_), b.second});
+                already_sorted = false;
+            }
+        }
+        if (cand.empty()) {  // more candidates than the filter returns (a flat row)
+            const auto lg = row_logits();
             const size_t V = lg.size(); float mx = lg[0]; for (size_t v = 1; v < V; ++v) mx = std::max(mx, lg[v]);
             for (size_t v = 0; v < V; ++v) { const float p = std::exp((lg[v] - mx) / S().temp_); if (p > 1e-9f) cand.push_back({p, int(v)}); }
             already_sorted = false;
@@ -404,7 +459,7 @@ bool FlashNextEngine::spec_advance() try {
         ph.mark("blocked");
         const bool overlapped = head && (!run.split || run.head_only);
         const float sample_head_t = (!greedy_head && head && !run.split && S().temp_ > 0.f) ? S().temp_ : 0.f;
-        const int sample_head_k = sample_head_topk_budget(sample_head_t, S().top_k_, S().presence_, presence_lastn_cfg(),
+        const int sample_head_k = S().con_from_ ? 0 : sample_head_topk_budget(sample_head_t, S().top_k_, S().presence_, presence_lastn_cfg(),
                                                           DecodeModel::FullStepGraphs::kSampleTopkMax);
         auto rows = block.chain() ? S().model_->step(tree_toks, nullptr, nullptr, greedy_head, -1, sample_head_t, sample_head_k)
                                   : S().model_->step_tree(tree_toks, tree_par, tree_dep, greedy_head, sample_head_t, sample_head_k);
@@ -414,6 +469,7 @@ bool FlashNextEngine::spec_advance() try {
             ck(cudaStreamSynchronize(cudaStreamPerThread));
             v.resize(tree_toks.size());
             for (size_t i = 0; i < tree_toks.size(); ++i) v[i] = int(S().model_->full_graphs.h_verify_ids[i]);
+            constrain_greedy(v, rows->p, tree_toks.data(), block.chain() ? nullptr : tree_par.data());
         } else {
             std::vector<int> chain_drafts;
             if (block.chain()) chain_drafts.assign(tree_toks.begin() + 1, tree_toks.end());
@@ -536,7 +592,7 @@ bool FlashNextEngine::spec_advance() try {
         chain.start(y); chain.append(dr.begin(), dr.end());
         const auto & block = chain.tok;
         const float sample_head_t = (!greedy_head && head && !run.split && S().temp_ > 0.f) ? S().temp_ : 0.f;
-        const int sample_head_k = sample_head_topk_budget(sample_head_t, S().top_k_, S().presence_, presence_lastn_cfg(),
+        const int sample_head_k = S().con_from_ ? 0 : sample_head_topk_budget(sample_head_t, S().top_k_, S().presence_, presence_lastn_cfg(),
                                                           DecodeModel::FullStepGraphs::kSampleTopkMax);
         auto rows = S().model_->step(block, nullptr, nullptr, greedy_head, -1, sample_head_t, sample_head_k);
         ph.mark("trunk");
@@ -545,6 +601,7 @@ bool FlashNextEngine::spec_advance() try {
             ck(cudaStreamSynchronize(cudaStreamPerThread));
             v.resize(block.size());
             for (size_t i = 0; i < block.size(); ++i) v[i] = int(S().model_->full_graphs.h_verify_ids[i]);
+            constrain_greedy(v, rows->p, block.data(), nullptr);
         } else {
             v = head ? pick(rows->p, int(block.size()), block.data(), int64_t(S().out_.size()), &dr) : std::vector<int>(block.size());
         }
@@ -715,8 +772,15 @@ void FlashNextEngine::spec_step(const int * ids, int n, bool * done) {
     std::vector<std::pair<DecodeModel *, int>> accepts;
     for (size_t a = 0; a < act.size(); ++a) {  // pick each slot; all roll back below, before any MTP catch-up reuses the arena
         select_slot(ids[act[a]]); auto & sl = S();
-        const auto v = greedy ? std::vector<int>(all.begin() + long(off), all.begin() + long(off + blocks[a].size()))
-                              : pick(rows_d->p + off * size_t(f_.cp->config.hidden), int(blocks[a].size()), blocks[a].data());
+        const float * slot_rows = rows_d->p + off * size_t(f_.cp->config.hidden);
+        std::vector<int> v;
+        try {
+            v = greedy ? std::vector<int>(all.begin() + long(off), all.begin() + long(off + blocks[a].size()))
+                       : pick(slot_rows, int(blocks[a].size()), blocks[a].data());
+            if (greedy) constrain_greedy(v, slot_rows, blocks[a].data(), nullptr);
+        } catch (const tqllm::ConstraintError & e) {  // this slot ends here and spec_finish throws; its neighbours go on
+            sl.con_error_ = e.what(); v.assign(blocks[a].size(), kEndOfTurn);
+        }
         off += blocks[a].size();
         chain.tok = blocks[a];
         const int m = keep_rows(sl, chain, v).rows();
