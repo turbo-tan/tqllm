@@ -101,8 +101,10 @@ std::vector<char> make_quant_bytes(uint32_t type, size_t elems, std::mt19937 & r
     std::vector<char> raw(nblk * size_t(bpb));
     std::uniform_int_distribution<int> dist(0, 255);
     for (auto & c : raw) c = char(dist(rng));
-    const uint16_t small_d = 0x2000;
-    const uint16_t small_m = 0x1c00;
+    // FP16 2^-11 / 2^-12. The Q4_K / Q5_K blocks decode to positive weights only, so the sums do not cancel: with 2^-7 the
+    // shared expert's output passes 65504 and the half-precision sums of --exact off turn a 256+ token chunk into inf / NaN.
+    const uint16_t small_d = 0x1000;
+    const uint16_t small_m = 0x0c00;
     for (size_t b = 0; b < nblk; ++b) {
         char * p = raw.data() + b * size_t(bpb);
         if (type == tqllm::GGML_Q4_K || type == tqllm::GGML_Q5_K) {
