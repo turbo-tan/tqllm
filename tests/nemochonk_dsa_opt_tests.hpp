@@ -74,18 +74,18 @@ inline void run_nemochonk_dsa_opt_tests(const char * tag) {
         return out;
     };
 
-    // 1. Indexer: bit-exact n=1 (n1_k) vs n=2..8 (all kU={4,2,1} paths) & n=9 (d_pos, blockIdx.y>0),
-    //    persistent multi-step (> 8*sm*64 keys, host-uploaded BF16 to stay portable on >=128-SM GPUs),
-    //    negative pos, NaN/+Inf parity, and aligned vs misaligned bit-exact parity (cancellation probe).
+    // 1. Indexer: bit-exact n=1 (n1_k) vs n=2..8 (n2_k, n34_k, 128_k) & n=9 (d_pos, blockIdx.y>0),
+    //    persistent multi-step (> 8*sm*128 keys, host-uploaded BF16 to stay portable on >=128-SM GPUs),
+    //    negative pos (including multi-step tail fill), NaN/+Inf parity, and aligned vs misaligned parity.
     {
-        constexpr int idx_d = 128, hist = 317, stride = 403, top_k = 16;
+        constexpr int idx_d = 128, hist = 317, stride = 403, top_k = 16, long_seq = 32768;
         std::vector<float> ik_bf;
         const auto ik_h = to_bf16_vec(rng.vec(size_t(hist) * idx_d, 0.35f), &ik_bf);
         DevBuf<__nv_bfloat16> d_ikc{ik_h.size()};
         d_ikc.upload(ik_h);
 
         const int sm = std::max(1, tqllm::device_caps().sm_count);
-        const int p_hist = 8 * sm * 64 + 195;
+        const int p_hist = std::max(long_seq, 8 * sm * 128) + 195;
         const int p_stride = p_hist + 173;
         const auto p_ik_h = to_bf16_vec(rng.vec(size_t(p_hist) * idx_d, 0.3f));
         DevBuf<__nv_bfloat16> dp_ikc{p_ik_h.size()};
@@ -144,7 +144,7 @@ inline void run_nemochonk_dsa_opt_tests(const char * tag) {
                 DevBuf<int> d_tk{size_t(n) * top_k}, d_pos_dev{1u};
                 d_iq.upload(iq); d_iw.upload(iw); d_pos_dev.upload(std::vector<int>{pos});
                 poison_f32(d_sc.p, size_t(n) * stride);
-                const int * dp = (n > 8) ? d_pos_dev.p : nullptr;  // n=9 exercises blockIdx.y==1, nt==1 on 128_k
+                const int * dp = (n > 8 || n == 2 || n == 3) ? d_pos_dev.p : nullptr;  // n=2/3/9 also exercise d_pos
                 dsa_indexer_topk(d_iq.p, d_iw.p, d_ikc.p, d_sc.p, d_tk.p, idx_h, idx_d, dp ? 0 : pos, n, top_k,
                                  nullptr, nullptr, dp, stride);
                 CHECK(cudaDeviceSynchronize() == cudaSuccess);
@@ -159,36 +159,42 @@ inline void run_nemochonk_dsa_opt_tests(const char * tag) {
                 }
             }
 
-            // 1b. Persistent multi-step (> 8 * sm * 64 keys) bit-exact n=5 (kU=4 + kU=1) vs n=1 + trailing kNegInf.
-            constexpr int p_n = 5;
-            const int p_pos = p_hist - p_n;
-            const auto p_iq = rng.vec(size_t(p_n) * size_t(idx_h) * idx_d, 0.3f);
-            const auto p_iw = rng.vec(size_t(p_n) * size_t(idx_h), 0.5f);
-            DevBuf<float> dp_iq{p_iq.size()}, dp_iw{p_iw.size()}, dp_sc{size_t(p_n) * size_t(p_stride)};
-            DevBuf<int> dp_tk{size_t(p_n) * top_k};
+            // 1b. Persistent multi-step (>= 32768 and > 8*sm*128 keys) bit-exact n in {2..5} vs n=1 + trailing kNegInf.
+            //     Exercises multi-tile persistence in n2_k (n=2), n34_k (n=3 and n=4 at seq>=32768), and 128_k (n=5).
+            constexpr int p_max_n = 5;
+            const auto p_iq = rng.vec(size_t(p_max_n) * size_t(idx_h) * idx_d, 0.3f);
+            const auto p_iw = rng.vec(size_t(p_max_n) * size_t(idx_h), 0.5f);
+            DevBuf<float> dp_iq{p_iq.size()}, dp_iw{p_iw.size()}, dp_sc{size_t(p_max_n) * size_t(p_stride)};
+            DevBuf<int> dp_tk{size_t(p_max_n) * top_k};
             dp_iq.upload(p_iq); dp_iw.upload(p_iw);
-            poison_f32(dp_sc.p, size_t(p_n) * size_t(p_stride));
-            dsa_indexer_topk(dp_iq.p, dp_iw.p, dp_ikc.p, dp_sc.p, dp_tk.p, idx_h, idx_d, p_pos, p_n, top_k,
-                             nullptr, nullptr, nullptr, p_stride);
-            CHECK(cudaDeviceSynchronize() == cudaSuccess);
-            const auto p_sc = dp_sc.download(size_t(p_n) * size_t(p_stride));
-            const auto p_tk = dp_tk.download(size_t(p_n) * top_k);
-            for (int t : {0, 4}) {
-                check_solo_bit_exact(dp_iq.p, dp_iw.p, dp_ikc.p, p_sc, p_tk, idx_h, p_pos, t, p_stride, true);
-            }
-
-            // 1c. Negative pos (active_keys == 0 -> pure kNegInf tail fill) for n=1 (n1_k) and n=5 (128_k).
-            for (int neg_n : {1, 5}) {
-                poison_f32(dp_sc.p, size_t(neg_n) * 263u);
-                dsa_indexer_topk(dp_iq.p, dp_iw.p, dp_ikc.p, dp_sc.p, dp_tk.p, idx_h, idx_d, -20, neg_n, 4,
-                                 nullptr, nullptr, nullptr, 263);
+            for (int p_n = 2; p_n <= p_max_n; ++p_n) {
+                const int p_pos = p_hist - p_n;
+                poison_f32(dp_sc.p, size_t(p_n) * size_t(p_stride));
+                dsa_indexer_topk(dp_iq.p, dp_iw.p, dp_ikc.p, dp_sc.p, dp_tk.p, idx_h, idx_d, p_pos, p_n, top_k,
+                                 nullptr, nullptr, nullptr, p_stride);
                 CHECK(cudaDeviceSynchronize() == cudaSuccess);
-                for (float v : dp_sc.download(size_t(neg_n) * 263u)) CHECK(v == kNegInf);
+                const auto p_sc = dp_sc.download(size_t(p_n) * size_t(p_stride));
+                const auto p_tk = dp_tk.download(size_t(p_n) * top_k);
+                for (int t : {0, p_n - 1}) {
+                    check_solo_bit_exact(dp_iq.p, dp_iw.p, dp_ikc.p, p_sc, p_tk, idx_h, p_pos, t, p_stride, true);
+                }
             }
 
-            // 1d. Non-finite iq/iw parity (NaN dot skips ReLU; NaN/+Inf iw propagates on positive dot) n=2 vs n=1.
-            {
-                constexpr int nf_n = 2, nf_seq = 64, nf_pos = nf_seq - nf_n;
+            // 1c. Negative pos (active_keys == 0 -> pure kNegInf tail fill, including multi-step wrap at p_stride)
+            //     across n1_k, n2_k, n34_k (n=3 & n=4 long), and 128_k.
+            for (int neg_n = 1; neg_n <= p_max_n; ++neg_n) {
+                const int neg_stride = (neg_n >= 2) ? p_stride : 263;
+                poison_f32(dp_sc.p, size_t(neg_n) * size_t(neg_stride));
+                dsa_indexer_topk(dp_iq.p, dp_iw.p, dp_ikc.p, dp_sc.p, dp_tk.p, idx_h, idx_d, -20, neg_n, 4,
+                                 nullptr, nullptr, nullptr, neg_stride);
+                CHECK(cudaDeviceSynchronize() == cudaSuccess);
+                for (float v : dp_sc.download(size_t(neg_n) * size_t(neg_stride))) CHECK(v == kNegInf);
+            }
+
+            // 1d. Non-finite iq/iw parity (NaN dot skips ReLU; NaN/+Inf iw propagates on positive dot) n=2,3,5 vs n=1.
+            for (int nf_n : {2, 3, 5}) {
+                constexpr int nf_seq = 64;
+                const int nf_pos = nf_seq - nf_n;
                 auto nf_iq = rng.vec(size_t(nf_n) * size_t(idx_h) * idx_d, 0.3f);
                 auto nf_iw = rng.vec(size_t(nf_n) * size_t(idx_h), 0.5f);
                 nf_iq[0] = std::numeric_limits<float>::quiet_NaN();
