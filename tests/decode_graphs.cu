@@ -30,25 +30,32 @@ int main() {
     int * counter = nullptr; check(cudaMalloc(&counter, sizeof(int))); check(cudaMemset(counter, 0, sizeof(int)));
     DecodeGraphs g;
     const int owners = 300, layers = 6, steps = 5;
-    size_t free0 = 0, total = 0;
+    // Where the CPU and the GPU share one memory (GB10) other programs move the free figure by more than 8 MiB in a run. So: up to
+    // three rounds, and one within the limit is enough. What a released owner leaves behind shows in every round.
+    long long used = 0;
     long launched = 0;
-    for (int o = 0; o < owners; ++o) {
-        const uint64_t owner = next_graph_owner();
-        bool first_plain = true;
-        for (int s = 0; s < steps; ++s)
-            for (int l = 0; l < layers; ++l) { const bool cap = step(g, owner, l, 1 + (o % 4), counter); if (s == 0 && cap) first_plain = false; ++launched; }
-        if (!first_plain) { expect(false, "owner " + std::to_string(o) + ": first step runs plain"); break; }
+    bool plain = true;
+    for (int round = 0; round < 3 && plain; ++round) {
+        size_t free0 = 0, free1 = 0, total = 0;
+        for (int o = 0; o < owners; ++o) {
+            const uint64_t owner = next_graph_owner();
+            for (int s = 0; s < steps; ++s)
+                for (int l = 0; l < layers; ++l) { const bool cap = step(g, owner, l, 1 + (o % 4), counter); if (s == 0 && cap) plain = false; ++launched; }
+            if (!plain) { expect(false, "owner " + std::to_string(o) + ": first step runs plain"); break; }
+            check(cudaStreamSynchronize(cudaStreamPerThread));
+            g.release(owner);  // the request ended
+            if (o == 9) check(cudaMemGetInfo(&free0, &total));  // after the CUDA graph runtime warmed up
+        }
         check(cudaStreamSynchronize(cudaStreamPerThread));
-        g.release(owner);  // the request ended
-        if (o == 9) check(cudaMemGetInfo(&free0, &total));  // after the CUDA graph runtime warmed up
+        check(cudaMemGetInfo(&free1, &total));
+        used = (long long)free0 - (long long)free1;
+        if (used <= (8ll << 20)) break;
+        std::printf("round %d: %lld KiB used, measured again\n", round + 1, used >> 10);
     }
-    check(cudaStreamSynchronize(cudaStreamPerThread));
-    size_t free1 = 0; check(cudaMemGetInfo(&free1, &total));
     int ran = 0; check(cudaMemcpy(&ran, counter, sizeof(int), cudaMemcpyDeviceToHost));
     expect(ran == int(launched * 4), "every step ran its kernels, captured or plain (" + std::to_string(ran) + ")");
     expect(g.execs() == 0 && g.warm_entries() == 0, "released owners leave no execs and no warm-up entries");
-    expect(free1 + (size_t(8) << 20) >= free0, "device memory after " + std::to_string(owners) + " owners within 8 MiB of after 10 (" +
-           std::to_string((long long)(free0 - free1) >> 10) + " KiB used)");
+    expect(used <= (8ll << 20), "device memory after " + std::to_string(owners) + " owners within 8 MiB of after 10 (" + std::to_string(used >> 10) + " KiB used)");
     // a new owner after a released one with the same shapes updates the released owner's execs: no instantiation
     {
         const uint64_t a = next_graph_owner(), b = next_graph_owner();
