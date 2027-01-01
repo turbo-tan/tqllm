@@ -72,6 +72,9 @@ static void test_responses_request() {
     CHECK(s(at(c, "reasoning_effort")) == "high");
     CHECK(at(c, "stream") && at(c, "stream")->num != 0);
     CHECK(tqserve::responses_to_chat("{\"input\":\"hi\"}", err).find("\"user\"") != std::string::npos);
+    // structured output: text.format is chat's response_format
+    const Json f = tqllm::parse_json(tqserve::responses_to_chat(R"({"input":"hi","text":{"format":{"type":"json_schema","name":"x","schema":{"type":"object"}}}})", err));
+    CHECK(at(f, "response_format") && s(at(*at(f, "response_format"), "type")) == "json_schema" && at(*at(f, "response_format"), "schema"));
 }
 
 static void test_responses_answer() {

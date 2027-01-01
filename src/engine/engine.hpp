@@ -171,6 +171,11 @@ struct Engine {
     // ignore_eos (OpenAI / vLLM / llama.cpp request field): decode to max_tokens through end-of-sequence tokens, for
     // fixed-length benchmarks. Engines that have no stop of their own ignore it.
     virtual void set_ignore_eos(bool) {}
+    // a grammar on the active slot's next request (tqllm/token_constraint.hpp), greedy or sampled; null ends the last one
+    virtual bool supports_constraint() const { return false; }
+    virtual void set_constraint(std::shared_ptr<const TokenConstraint> c) {
+        if (c) throw std::runtime_error("this engine has no grammar support");
+    }
     // called on the engine thread as soon as the next spec_begin has picked the first output token (before its
     // remaining prefill work, e.g. the MTP catch-up), so a stream can send it; empty: none
     virtual void set_first_token_hook(std::function<void()>) {}

@@ -1,6 +1,7 @@
 #pragma once
 #include <functional>
 #include "tqllm/options.hpp"
+#include "tqllm/token_constraint.hpp"
 #include "tqllm/tokenizer.hpp"
 #include "tqllm/weight_view.hpp"
 #include <cstdint>
@@ -66,6 +67,9 @@ public:
     // Runtime LoRA (EngineOptions::lora): adapters loaded, and the active slot's scales for its next request (one per adapter)
     int lora_count() const;
     void set_lora(const std::vector<float> & scales);
+    // after set_sampling: the active slot's next reply only takes tokens the constraint allows (tqllm/grammar.hpp); null: none
+    bool supports_constraint() const;
+    void set_constraint(std::shared_ptr<const TokenConstraint> constraint);
     void set_ignore_eos(bool on);  // decode to max_tokens through end-of-sequence tokens (fixed-length benchmarks)
     void set_first_token_hook(std::function<void()> hook);  // the next spec_begin calls it once its first token is picked
     void set_continuation(int phase);  // thinking budget: 1 phase 1, 2 phase 2 (continues phase 1), 0 neither (Engine::set_continuation)

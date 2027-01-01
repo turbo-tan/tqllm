@@ -170,6 +170,10 @@ class FlashNextEngine final : public tqllm::Engine, public tqllm::ConversationSt
         // penalty window of the output (TQFN_PRESENCE_LASTN, default 64; 0 = the whole output, as vLLM / OpenAI);
         // pen_seen_ marks the tokens of out_[0, pen_upto_) for the whole-output window
         float presence_ = 0.f; std::vector<uint8_t> pen_seen_; size_t pen_upto_ = 0;
+        // a grammar on the reply (Engine::set_constraint): con_next_ waits for spec_begin, which takes it (a start without one
+        // has none); con_from_ as the reply starts, con_ after out_[0, con_upto_)
+        std::shared_ptr<const tqllm::TokenConstraint> con_next_, con_from_; std::unique_ptr<tqllm::TokenConstraint> con_; size_t con_upto_ = 0;
+        std::string con_error_;  // a batched step could not go on under the grammar: spec_finish throws it
         // sampled requests: Gumbel noise keyed by (seed_, output index) for the target's draw and the coupled draft pick;
         // loose_draws_ numbers the draws made without an output index (their own keys, above every output index)
         uint64_t seed_ = 0x9e3779b97f4a7c15ull; uint32_t loose_draws_ = 0;
@@ -344,7 +348,8 @@ private:
     // the shared caches copy misses on the active slot's stream
     std::unique_ptr<Device<float>> verify_logits_;
     void bind() { if (S().model_ && S().model_->miss_stream) { f_.cache->set_miss_stream(S().model_->miss_stream); if (f_.mtp_cache) f_.mtp_cache->set_miss_stream(S().model_->miss_stream); } }
-    static bool is_eos(int t) { return t == 248046 || t == 248044; }
+    static constexpr int kEndOfTurn = 248046;
+    static bool is_eos(int t) { return t == kEndOfTurn || t == 248044; }
     // the path to commit; its tokens join the slot's reply (reply_step.hpp)
     static tqllm::spec::SpecWalk<int> keep_rows(SlotState & sl, const tqllm::spec::SpecBlock<int> & block, const std::vector<int> & v) {
         return tqllm::flashnext::keep_rows(sl.out_, sl.generate_, block, v, is_eos);
@@ -360,6 +365,10 @@ private:
     // drafter, and only the rows on the drawn path are filled (the others stay -1)
     std::vector<int> pick(const float * rows, int n, const int * block = nullptr, int64_t pos0 = -1, const std::vector<int> * drafts = nullptr,
                           const int * parents = nullptr, const int * depths = nullptr);
+    // the slot's grammar after its output so far; null without one
+    const tqllm::TokenConstraint * constraint_now();
+    // greedy rows under a grammar: a token it forbids becomes the best allowed one of that row
+    void constrain_greedy(std::vector<int> & v, const float * rows, const int * block, const int * parents);
     // sampled request: the next draft launch for output index `pos` picks by the target's noise (DecodeModel::set_draft_noise)
     void draft_noise(uint32_t pos) {
         S().model_->set_draft_noise(S().temp_ > 0.f, S().seed_, pos, S().temp_, tqllm::flashnext::coupled_draft_log_cut(S().top_k_, S().top_p_));
@@ -439,6 +448,7 @@ public:
         const auto lk = ep_lock();
         struct Done { FlashNextEngine & e; SlotState & sl; ~Done() { sl.serving_ = false; sl.last_used_ = ++e.use_clock_; e.ep_note_state(); } } done{*this, S()};
         bind();
+        if (!S().con_error_.empty()) throw tqllm::ConstraintError(std::exchange(S().con_error_, {}));
         while (spec_advance()) {}
         if (S().model_ && S().model_->mtp_pending) S().d1_ = S().model_->mtp_batch_end();
         // steps, drafted, accepted drafts, decode us, prefill us (tqserve timings)
@@ -549,6 +559,11 @@ public:
     void set_sampling(float temperature, float top_p, int top_k, uint64_t seed, float presence = 0.f) override {
         S().presence_ = presence > 0.f ? presence : 0.f;
         S().temp_ = temperature; S().top_p_ = top_p > 0.f && top_p <= 1.f ? top_p : 1.f; S().top_k_ = top_k; S().seed_ = seed ? seed : 0x9e3779b97f4a7c15ull; S().loose_draws_ = 0; S().rng_.seed(seed ? seed : 0x9e3779b97f4a7c15ull);
+    }
+    bool supports_constraint() const override { return !f_.cp->run.split; }
+    void set_constraint(std::shared_ptr<const tqllm::TokenConstraint> c) override {
+        require(!c || supports_constraint(), "Flash-Next: no grammar with --split");
+        S().con_next_ = std::move(c);
     }
     uint32_t step(uint32_t, uint32_t, bool, float *) override { throw std::runtime_error("Flash-Next serves through spec_begin / spec_advance"); }
     // teacher-forced scoring (tqkld): n tokens at positions pos.. through the trunk, every position's logits kept on the

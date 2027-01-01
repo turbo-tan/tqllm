@@ -162,6 +162,11 @@ inline std::string responses_to_chat(const std::string & body, std::string & err
             out.obj.emplace_back("tool_choice", O({{"type", S("function")}, {"function", O({{"name", S(str_of(field(*tc, "name")))}})}}));
     }
     copy_if(out, in, "max_output_tokens", "max_tokens");
+    if (const auto * t = field(in, "text"))  // text.format {"type": "json_schema", "schema": ...} is chat's response_format
+        if (const auto * f = field(*t, "format"); f && f->kind == Json::Object) {
+            Json raw; raw.kind = Json::Raw; raw.str = body.substr(f->src_begin, f->src_end - f->src_begin);  // its numbers as written
+            out.obj.emplace_back("response_format", std::move(raw));
+        }
     copy_if(out, in, "temperature", "temperature");
     copy_if(out, in, "top_p", "top_p");
     copy_if(out, in, "stream", "stream");

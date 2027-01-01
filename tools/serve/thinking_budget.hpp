@@ -2,6 +2,7 @@
 // Generic thinking-budget resolution and lossless token-ID Phase-2 continuation helpers
 // shared across all model families served by tqserve (Qwen, DeepSeek, MiniMax, Inkling, Mistral, Muse-1.5).
 #include "muse_channels.hpp"
+#include "request_grammar.hpp"
 #include "tqllm/tokenizer.hpp"
 
 #include <algorithm>
@@ -190,6 +191,7 @@ inline ReqT make_budget_phase2(const ReqT & parsed, const std::vector<uint32_t> 
     phase2.mistral_may_think = false;
     phase2.tools = false;  // combine_budget_phases() runs full tool extraction once over all_raw
     phase2.continuation = 2;
+    phase2.grammar.constraint = constraint_after(parsed.grammar.constraint, {&raw_phase1_ids, &forced_ids});  // a grammar goes on where phase 1 left it
     phase2.top_logprobs = -1;
     phase2.logprob_ids.clear();
     phase2.readouts.clear();

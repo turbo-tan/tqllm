@@ -13,6 +13,7 @@
 #include "mistral_tools.hpp"
 #include "muse_channels.hpp"
 #include "thinking_budget.hpp"
+#include "request_grammar.hpp"
 #include "readouts.hpp"
 #include "tool_opener.hpp"
 #include "reply_text.hpp"
@@ -241,6 +242,7 @@ struct ChatRequest {
     // "prompt": [[ids], ...]: several prompts in one call, each with its readouts (tqserve runs them back to back)
     std::vector<std::vector<uint32_t>> batch_prompts;
     std::vector<std::vector<Readout>> batch_readouts;
+    RequestGrammar grammar;  // grammar / json_schema / response_format (request_grammar.hpp)
     bool ignore_eos = false;  // decode to max_tokens through end-of-sequence tokens (vLLM / llama.cpp field)
     bool stream = false;  // SSE (chat.completion.chunk / text_completion chunks, final usage + timings, [DONE])
     std::vector<std::string> images;  // image_url parts in prompt order (data: URIs)
@@ -352,6 +354,7 @@ inline ChatRequest parse_request(const std::string & body, uint32_t default_max_
         req.stream = stream && stream->kind == tqllm::Json::Bool && stream->num != 0;
         const auto * ieos = root.get("ignore_eos");
         req.ignore_eos = ieos && ieos->kind == tqllm::Json::Bool && ieos->num != 0;
+        if (!(req.error = read_request_grammar(root, body, req.ignore_eos, req.grammar)).empty()) return req;
         const auto * rti = root.get("return_token_ids");
         req.return_token_ids = rti && rti->kind == tqllm::Json::Bool && rti->num != 0;
 
@@ -1159,6 +1162,7 @@ inline DecodeResult decode(const tqllm::Tokenizer & tokenizer, tqllm::Model & mo
         if (!req.lora.empty()) model.set_lora(req.lora);
         model.set_penalties(req.repeat_penalty, req.frequency_penalty);
         model.set_ignore_eos(req.ignore_eos);
+        model.set_constraint(req.grammar.constraint);
         model.set_continuation(req.continuation);
         begin_readouts(model, req);
         try {
@@ -1935,6 +1939,7 @@ inline DecodeResult decode_stream(const tqllm::Tokenizer & tokenizer, tqllm::Mod
     if (!req.lora.empty()) model.set_lora(req.lora);
     model.set_penalties(req.repeat_penalty, req.frequency_penalty);
     model.set_ignore_eos(req.ignore_eos);
+    model.set_constraint(req.grammar.constraint);
     model.set_continuation(req.continuation);
     // the prefill chooses the first token before its remaining work (MTP catch-up, bank refill): engines with the hook
     // stream it from there, the others right after spec_begin, so the time to first token is the prefill's

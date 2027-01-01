@@ -486,6 +486,15 @@ private:
         return job->cancel.load(std::memory_order_relaxed) ||
                (job->req.is_cancelled && job->req.is_cancelled());
     }
+    void fail_slot(int s, const std::exception & e) {  // the request is lost, not the server: this runs on the engine thread
+        auto & job = active_[size_t(s)];
+        job->result.error = std::string("generation failed: ") + e.what();
+        abort_slot(s);
+        clear_mongrel_kv_if_active(s, *job);
+        phase_[size_t(s)] = SlotPhase::Idle;
+        complete(job);
+        if (const std::string lost = check_cuda_context(); !lost.empty()) fail_everything(lost);
+    }
     void cancel_slot(int s) {
         auto & job = active_[size_t(s)];
         if (job->req.observation) job->req.observation->finish("cancelled");
@@ -495,14 +504,7 @@ private:
                 model_.select_slot(s);
                 model_.spec_stop();
                 finish_slot(s);
-            } catch (const std::exception & e) {  // the request is lost, not the server: this runs on the engine thread
-                job->result.error = std::string("generation failed: ") + e.what();
-                abort_slot(s);
-                clear_mongrel_kv_if_active(s, *job);
-                phase_[size_t(s)] = SlotPhase::Idle;
-                complete(job);
-                if (const std::string lost = check_cuda_context(); !lost.empty()) fail_everything(lost);
-            }
+            } catch (const std::exception & e) { fail_slot(s, e); }
             return;
         }
         job->result.finish_reason = "cancelled";
@@ -573,6 +575,7 @@ private:
         if (!job->req.lora.empty()) model_.set_lora(job->req.lora);
         model_.set_penalties(job->req.repeat_penalty, job->req.frequency_penalty);
         model_.set_ignore_eos(job->req.ignore_eos);
+        model_.set_constraint(job->req.grammar.constraint);
         model_.set_continuation(job->req.continuation);
         if (job->req.observation) job->req.observation->prefill(job->result.prompt_tokens);
         begin_readouts(model_, job->req);
@@ -916,7 +919,8 @@ private:
                     model_.spec_step(ids, done);
                     for (size_t i = 0; i < ids.size(); ++i) {
                         auto & job = active_[size_t(ids[i])];
-                        if (done[i] || step_done(*job, ids[i])) finish_slot(ids[i]);
+                        try { if (done[i] || step_done(*job, ids[i])) finish_slot(ids[i]); }
+                        catch (const tqllm::ConstraintError & e) { fail_slot(ids[i], e); }  // its grammar, not the batch
                     }
                 } catch (const std::exception & e) {
                     for (int id : ids) {

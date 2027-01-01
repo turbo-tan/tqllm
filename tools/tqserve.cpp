@@ -1686,6 +1686,10 @@ int main(int argc, char ** argv) {
                     return true;
                 };
                 std::optional<tqserve::DecodeResult> post_reply;
+                if (parsed.ok) {  // after the thinking budget: budget 0 closes the thinking in the prompt
+                    parsed.error = tqserve::attach_grammar(parsed, tokenizer, model.supports_constraint(), tqserve::serve_options().think_close);
+                    parsed.ok = parsed.error.empty();
+                }
                 if (!parsed.ok) {
                     status = 400;
                     body = tqserve::json_error(parsed.error);

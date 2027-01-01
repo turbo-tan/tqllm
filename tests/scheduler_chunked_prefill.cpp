@@ -78,6 +78,7 @@ struct MockConfig {
     bool chunked_enabled = true;
     int chunk_sz = 4;
     int slots = 2;
+    int constraint_slot = -1;  // this slot's grammar fails in its second batched step
     int finish_fails = 0;  // the next calls of spec_finish throw
     uint32_t forecast = 0;       // prefix_reuse
     uint32_t forecast_later = 0;  // prefix_reuse after the first `forecast_calls` questions
@@ -270,7 +271,7 @@ public:
             }
             st.tok = (st.tok + 1u) % 26u;
             st.out.push_back(st.tok);
-            st.done = (st.out.size() >= st.count);
+            st.done = (st.out.size() >= st.count) || (ids[i] == cfg_.constraint_slot && st.out.size() >= 2);
             done[i] = st.done;
         }
         {
@@ -292,6 +293,7 @@ public:
     std::vector<uint32_t> spec_finish(uint64_t * stats) override {
         auto & st = slot_[size_t(cur_)];
         if (st.pf_active) throw std::runtime_error("spec_finish called while prefilling");
+        if (cur_ == cfg_.constraint_slot) { cfg_.constraint_slot = -1; throw tqllm::ConstraintError("the grammar allows no token here"); }
         if (cfg_.finish_fails > 0) { --cfg_.finish_fails; throw std::runtime_error("out of memory: mock finish"); }
         if (stats) {
             stats[0] = st.out.size();
@@ -1589,6 +1591,33 @@ int main() {
         check(eerr.find("mongrel_kv_disabled") != std::string::npos && cfg.export_calls.load() == 0,
               "test 21: TQLLM_MONGRELKV=OFF reports disabled cleanly");
 #endif
+    }
+
+    // Test 22: a request whose grammar cannot go on fails alone; its neighbour in the same batched step finishes.
+    {
+        MockConfig cfg;
+        cfg.chunked_enabled = true; cfg.chunk_sz = 4; cfg.slots = 2; cfg.constraint_slot = 1;
+        g_cfg = &cfg;
+        std::promise<void> decoding, queued;
+        std::shared_future<void> go = queued.get_future();
+        std::atomic<int> steps{0};
+        cfg.on_decode_step = [&](int s) { if (s == 0 && steps.fetch_add(1) == 0) { decoding.set_value(); go.wait(); } };
+        tqllm::Model model("scheduler-chunked.fixture", "", 1024, 2);
+        tqserve::Scheduler sched(tok, model, 1024);
+        tqserve::ChatRequest a, b;
+        a.chat = b.chat = false; a.return_token_ids = b.return_token_ids = true;
+        a.prompt_ids = make_prompt(4, 1); a.max_tokens = 40;
+        b.prompt_ids = make_prompt(4, 9); b.max_tokens = 30;
+        auto fa = std::async(std::launch::async, [&] { return sched.submit(a); });
+        decoding.get_future().wait();
+        auto fb = std::async(std::launch::async, [&] { return sched.submit(b); });
+        while (sched.status_json().find("\"queued\":0") != std::string::npos && sched.status_json().find("\"busy\":2") == std::string::npos) std::this_thread::yield();
+        queued.set_value();
+        const auto ra = fa.get(), rb = fb.get();
+        check(rb.error.find("allows no token") != std::string::npos, "test 22: the request with the dead grammar reports it");
+        check(ra.error.empty() && ra.token_ids.size() == 40, "test 22: its neighbour finishes");
+        const auto rc = sched.submit(b);  // the slot is free again
+        check(rc.error.empty() && rc.token_ids.size() == 30, "test 22: the slot serves the next request");
     }
 
     std::filesystem::remove_all(dir);

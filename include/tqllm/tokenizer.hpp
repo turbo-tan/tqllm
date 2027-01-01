@@ -45,6 +45,8 @@ public:
     // end of generation: EOS, or the GGUF's end-of-turn / end-of-message ids when it names them (GLM ends a turn with
     // <|user|> / <|observation|>, not its EOS)
     bool is_eog(uint32_t id) const { return id == eos_id_ || id == eot_id_ || id == eom_id_; }
+    size_t vocab_size() const { return id_to_piece_.size(); }
+    const std::unordered_map<std::string, uint32_t> & specials() const { return special_to_id_; }
     // the id of a special token by its text, ~0u when the vocabulary has none
     uint32_t special_id(const std::string & text) const {
         const auto it = special_to_id_.find(text);
@@ -55,6 +57,13 @@ public:
     bool is_safe_cut_special(const std::string & text) const;
     // unique per-load vocabulary identity (refreshed on every load(), shared by copies of an immutable tokenizer)
     uint64_t generation() const { return generation_; }
+    // what the grammars read of this vocabulary: made by the first caller, kept until load(), shared by copies
+    template <class Make> std::shared_ptr<const void> grammar_vocab(Make && make) const {
+        const auto g = grammar_;
+        std::lock_guard<std::mutex> lk(g->m);
+        if (!g->vocab) g->vocab = make();
+        return g->vocab;
+    }
 private:
     std::vector<std::string> id_to_piece_;
     std::unordered_map<std::string, uint32_t> piece_to_id_;
@@ -96,5 +105,7 @@ private:
         std::unordered_map<std::string, std::pair<std::vector<uint32_t>, std::vector<uint32_t>>> map;
     };
     std::shared_ptr<PieceCache> cache_ = std::make_shared<PieceCache>();
+    struct GrammarVocab { std::mutex m; std::shared_ptr<const void> vocab; };
+    std::shared_ptr<GrammarVocab> grammar_ = std::make_shared<GrammarVocab>();
 };
 }
