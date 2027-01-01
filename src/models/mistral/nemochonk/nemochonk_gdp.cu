@@ -176,48 +176,131 @@ __global__ void gdp_conv_state_store_k(const float * __restrict__ q_raw, const f
     for (int j = 0; j < hist; ++j) stp[j] = in_base[size_t(n - hist + j) * size_t(stride)];
 }
 
-// Fast specialized kernel for NemoChonk Nano (D_k == 128, D_v == 64):
+__device__ __forceinline__ float gdp_decay_dev(float alpha, float dt_b, float a_h, float decay_min) {
+    float g = softplus_dev(alpha + dt_b) * a_h;
+    if (decay_min < 0.0f && !isnan(g)) g = fminf(fmaxf(g, decay_min), 0.0f);
+    return expf(g);
+}
+
+// Bit-exact shared primitives between gdp_recurrence_128x64_k (n < 4) and
+// gdp_recurrence_128x64_smem_prefill_k + gdp_rmsnorm_64_inplace_k (n >= 4):
+// identical L2-norm, 4+4 FMA + 16-way binary reduction tree, and warp RMSNorm FP32 order.
+template <bool kScaled>
+__device__ __forceinline__ void gdp_l2_norm_128_warp(
+        const float * __restrict__ src, float * __restrict__ dst_smem, float scale, bool vec_aligned, int lane) {
+    const int lr0 = lane * 4;
+    float4 v4;
+    if (vec_aligned) {
+        v4 = __ldg(reinterpret_cast<const float4 *>(src + lr0));
+    } else {
+        v4 = make_float4(__ldg(src + lr0 + 0), __ldg(src + lr0 + 1), __ldg(src + lr0 + 2), __ldg(src + lr0 + 3));
+    }
+    const float sq = fmaf(v4.w, v4.w, fmaf(v4.z, v4.z, fmaf(v4.y, v4.y, v4.x * v4.x)));
+    float inv = rsqrtf(warp_sum(sq) + kGdpL2Eps);
+    if constexpr (kScaled) inv *= scale;
+    *reinterpret_cast<float4 *>(dst_smem + lr0) = make_float4(v4.x * inv, v4.y * inv, v4.z * inv, v4.w * inv);
+}
+
+__device__ __forceinline__ float gdp_dot4_pair(
+        float s0, float s1, float s2, float s3, float s4, float s5, float s6, float s7, float4 a0, float4 a1) {
+    const float d0 = fmaf(s3, a0.w, fmaf(s2, a0.z, fmaf(s1, a0.y, s0 * a0.x)));
+    const float d1 = fmaf(s7, a1.w, fmaf(s6, a1.z, fmaf(s5, a1.y, s4 * a1.x)));
+    return d0 + d1;
+}
+
+__device__ __forceinline__ float gdp_half_dot_64(
+        const float s_lo[32], const float s_hi[32], const float * __restrict__ s_qk, int row0) {
+    float p[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int g = i * 2;
+        const int ra = row0 + g * 4;
+        const int rb = ra + 4;
+        const float da = gdp_dot4_pair(s_lo[g * 4 + 0], s_lo[g * 4 + 1], s_lo[g * 4 + 2], s_lo[g * 4 + 3],
+                                       s_hi[g * 4 + 0], s_hi[g * 4 + 1], s_hi[g * 4 + 2], s_hi[g * 4 + 3],
+                                       *reinterpret_cast<const float4 *>(s_qk + ra),
+                                       *reinterpret_cast<const float4 *>(s_qk + 64 + ra));
+        const float db = gdp_dot4_pair(s_lo[g * 4 + 4], s_lo[g * 4 + 5], s_lo[g * 4 + 6], s_lo[g * 4 + 7],
+                                       s_hi[g * 4 + 4], s_hi[g * 4 + 5], s_hi[g * 4 + 6], s_hi[g * 4 + 7],
+                                       *reinterpret_cast<const float4 *>(s_qk + rb),
+                                       *reinterpret_cast<const float4 *>(s_qk + 64 + rb));
+        p[i] = da + db;
+    }
+    return (p[0] + p[1]) + (p[2] + p[3]);
+}
+
+__device__ __forceinline__ float gdp_dot16_halfwarp(
+        float s0, float s1, float s2, float s3, float s4, float s5, float s6, float s7, float4 a0, float4 a1) {
+    float dot = gdp_dot4_pair(s0, s1, s2, s3, s4, s5, s6, s7, a0, a1);
+    // Ascending butterfly (1, 2, 4, 8) yields the exact binary tree of gdp_half_dot_64 + s_part[j] + s_part[64+j].
+    dot += __shfl_xor_sync(0xffffffffu, dot, 1);
+    dot += __shfl_xor_sync(0xffffffffu, dot, 2);
+    dot += __shfl_xor_sync(0xffffffffu, dot, 4);
+    dot += __shfl_xor_sync(0xffffffffu, dot, 8);
+    return dot;
+}
+
+__device__ __forceinline__ void gdp_rmsnorm_64_warp(
+        const float * src, float * dst, float w0, float w1, float rms_eps, int lane) {
+    const float v0 = src[lane];
+    const float v1 = src[lane + 32];
+    const float oss = warp_sum(v0 * v0) + warp_sum(v1 * v1);
+    // Broadcast lane 0's scale so all 64 columns share one exact inv_o even if FMA-contraction differs across half-warps.
+    const float inv_o = __shfl_sync(0xffffffffu, rsqrtf(fmaf(oss, 1.0f / 64.0f, rms_eps)), 0);
+    dst[lane] = v0 * inv_o * w0;
+    dst[lane + 32] = v1 * inv_o * w1;
+}
+
+// Fast specialized kernel for NemoChonk Nano/Flash (D_k == 128, D_v == 64):
 // 1 block of 128 threads (4 warps) per head. Splits S[128, 64] as 2 threads per column j:
-// thread tx has j = tx & 63 and half = tx >> 6 (rows [half*64 .. half*64+63]).
-// Entire rectangular state stays in registers across all n tokens (1 HBM read + 1 HBM write per chunk).
-__global__ void gdp_recurrence_128x64_k(const float * __restrict__ q_act, const float * __restrict__ k_act,
-                                        const float * __restrict__ v_act, const float * __restrict__ gate_raw,
-                                        const float * __restrict__ alpha_raw, const float * __restrict__ beta_raw,
-                                        const float * __restrict__ ssm_a, const float * __restrict__ dt_bias,
-                                        const float * __restrict__ ssm_norm, float * __restrict__ state,
-                                        float * __restrict__ gdp_out,
-                                        int H, int R, float decay_min, float rms_eps, int n,
-                                        bool v_hr_order, bool beta_hr_order, int gate_row_stride) {
-    const int h = blockIdx.x;
-    const int tx = threadIdx.x;
+// half=0 owns rows [0..31] & [64..95], half=1 owns rows [32..63] & [96..127],
+// matching gdp_recurrence_128x64_smem_prefill_k bit-for-bit across all n >= 1.
+__global__ void __launch_bounds__(128) gdp_recurrence_128x64_k(
+        const float * __restrict__ q_act, const float * __restrict__ k_act,
+        const float * __restrict__ v_act, const float * __restrict__ gate_raw,
+        const float * __restrict__ alpha_raw, const float * __restrict__ beta_raw,
+        const float * __restrict__ ssm_a, const float * __restrict__ dt_bias,
+        const float * __restrict__ ssm_norm, float * __restrict__ state,
+        float * __restrict__ gdp_out,
+        int H, int R, float decay_min, float rms_eps, int n,
+        bool v_hr_order, bool beta_hr_order, int gate_row_stride) {
+    const int h = int(blockIdx.x);
+    const int tx = int(threadIdx.x);
     const int j = tx & 63;
-    const int half = tx >> 6;  // 0 or 1
-    const int row0 = half * 64;
+    const int row0 = (tx >> 6) * 32;  // 0 or 32
 
     float * sh_ptr = state + size_t(h) * 128u * 64u;
-    float s_reg[64];
+    float s_lo[32], s_hi[32];
 #pragma unroll
-    for (int m = 0; m < 64; ++m) {
-        s_reg[m] = sh_ptr[(row0 + m) * 64 + j];
+    for (int m = 0; m < 32; ++m) {
+        s_lo[m] = sh_ptr[(row0 + m) * 64 + j];
+        s_hi[m] = sh_ptr[(64 + row0 + m) * 64 + j];
     }
 
-    __shared__ float s_qk[128];
+    __shared__ __align__(16) float s_qk[128];
     __shared__ float s_v[64];
     __shared__ float s_part[128];
     __shared__ float s_o[64];
-    __shared__ float s_red[4];
 
+    const bool vec_aligned =
+        ((reinterpret_cast<uintptr_t>(k_act) | (gdp_out ? reinterpret_cast<uintptr_t>(q_act) : uintptr_t(0))) & 15u) == 0u;
     const float a_h = ssm_a[h];
     const float dt_b = dt_bias[h];
     const float q_scale = rsqrtf(128.0f);
+    float w0 = 0.0f, w1 = 0.0f;
+    if (gdp_out && tx < 32) {
+        w0 = __ldg(ssm_norm + size_t(h) * 64u + size_t(tx));
+        w1 = __ldg(ssm_norm + size_t(h) * 64u + size_t(tx + 32));
+    }
 
     for (int t = 0; t < n; ++t) {
         // Decay applied once per token before r = 0
-        float g = softplus_dev(alpha_raw[size_t(t) * size_t(H) + h] + dt_b) * a_h;
-        if (decay_min < 0.0f && !isnan(g)) g = fminf(fmaxf(g, decay_min), 0.0f);
-        const float decay = expf(g);
+        const float decay = gdp_decay_dev(__ldg(alpha_raw + size_t(t) * size_t(H) + size_t(h)), dt_b, a_h, decay_min);
 #pragma unroll
-        for (int m = 0; m < 64; ++m) s_reg[m] *= decay;
+        for (int m = 0; m < 32; ++m) {
+            s_lo[m] *= decay;
+            s_hi[m] *= decay;
+        }
 
         // R Householder updates
         for (int r = 0; r < R; ++r) {
@@ -225,22 +308,33 @@ __global__ void gdp_recurrence_128x64_k(const float * __restrict__ q_act, const 
             const size_t hr = (size_t(t) * size_t(H) + size_t(h)) * size_t(R) + size_t(r);
             const size_t v_idx = v_hr_order ? hr : rh;
             const size_t b_idx = beta_hr_order ? hr : rh;
-            const float kv = k_act[rh * 128u + size_t(tx)];
-            const float kss = block_sum(kv * kv, s_red);
-            s_qk[tx] = kv * rsqrtf(kss + kGdpL2Eps);
-            if (tx < 64) s_v[tx] = v_act[v_idx * 64u + size_t(tx)];
+            if (tx < 32) {
+                gdp_l2_norm_128_warp<false>(k_act + rh * 128u, s_qk, 1.0f, vec_aligned, tx);
+            } else if (tx >= 64) {
+                s_v[tx - 64] = __ldg(v_act + v_idx * 64u + size_t(tx - 64));
+            }
             __syncthreads();
 
-            float acc = 0.0f;
-#pragma unroll
-            for (int m = 0; m < 64; ++m) acc += s_reg[m] * s_qk[row0 + m];
-            s_part[half * 64 + j] = acc;
+            s_part[tx] = gdp_half_dot_64(s_lo, s_hi, s_qk, row0);
             __syncthreads();
 
-            const float beta = tqllm_cuda::common::sigm(beta_raw[b_idx]);
-            const float delta = beta * (s_v[j] - (s_part[j] + s_part[64 + j]));
+            const float beta = tqllm_cuda::common::sigm(__ldg(beta_raw + b_idx));
+            const float dot = s_part[j] + s_part[64 + j];
+            const float delta = beta * (s_v[j] - dot);
 #pragma unroll
-            for (int m = 0; m < 64; ++m) s_reg[m] += s_qk[row0 + m] * delta;
+            for (int g = 0; g < 8; ++g) {
+                const int r0 = row0 + g * 4;
+                const float4 k0 = *reinterpret_cast<const float4 *>(s_qk + r0);
+                const float4 k1 = *reinterpret_cast<const float4 *>(s_qk + 64 + r0);
+                s_lo[g * 4 + 0] = fmaf(k0.x, delta, s_lo[g * 4 + 0]);
+                s_lo[g * 4 + 1] = fmaf(k0.y, delta, s_lo[g * 4 + 1]);
+                s_lo[g * 4 + 2] = fmaf(k0.z, delta, s_lo[g * 4 + 2]);
+                s_lo[g * 4 + 3] = fmaf(k0.w, delta, s_lo[g * 4 + 3]);
+                s_hi[g * 4 + 0] = fmaf(k1.x, delta, s_hi[g * 4 + 0]);
+                s_hi[g * 4 + 1] = fmaf(k1.y, delta, s_hi[g * 4 + 1]);
+                s_hi[g * 4 + 2] = fmaf(k1.z, delta, s_hi[g * 4 + 2]);
+                s_hi[g * 4 + 3] = fmaf(k1.w, delta, s_hi[g * 4 + 3]);
+            }
             __syncthreads();
         }
 
@@ -248,46 +342,40 @@ __global__ void gdp_recurrence_128x64_k(const float * __restrict__ q_act, const 
 
         // Readout after r = R - 1 with L2-normalized q scaled by 1/sqrt(128)
         const size_t th = size_t(t) * size_t(H) + size_t(h);
-        const float qv = q_act[th * 128u + size_t(tx)];
-        const float qss = block_sum(qv * qv, s_red);
-        s_qk[tx] = qv * rsqrtf(qss + kGdpL2Eps) * q_scale;
+        if (tx < 32) {
+            gdp_l2_norm_128_warp<true>(q_act + th * 128u, s_qk, q_scale, vec_aligned, tx);
+        }
         __syncthreads();
 
-        float oacc = 0.0f;
-#pragma unroll
-        for (int m = 0; m < 64; ++m) oacc += s_reg[m] * s_qk[row0 + m];
-        s_part[half * 64 + j] = oacc;
+        s_part[tx] = gdp_half_dot_64(s_lo, s_hi, s_qk, row0);
         __syncthreads();
 
-        float osq = 0.0f;
         if (tx < 64) {
             const size_t g_off = gate_row_stride > 0
                 ? (size_t(t) * size_t(gate_row_stride) + size_t(h) * 64u + size_t(tx))
                 : (th * 64u + size_t(tx));
-            const float gv = gate_raw[g_off];
-            const float val = (s_part[tx] + s_part[64 + tx]) * silu_dev(gv);
-            s_o[tx] = val;
-            osq = val * val;
-        }
-        const float oss = block_sum(osq, s_red);
-        if (tx < 64) {
-            const float inv_o = rsqrtf(oss / 64.0f + rms_eps);
-            gdp_out[th * 64u + size_t(tx)] = s_o[tx] * inv_o * ssm_norm[size_t(h) * 64u + size_t(tx)];
+            const float gv = __ldg(gate_raw + g_off);
+            s_o[tx] = (s_part[tx] + s_part[64 + tx]) * silu_dev(gv);
         }
         __syncthreads();
+        if (tx < 32) {
+            gdp_rmsnorm_64_warp(s_o, gdp_out + th * 64u, w0, w1, rms_eps, tx);
+        }
+        if (t + 1 < n) __syncthreads();
     }
 
 #pragma unroll
-    for (int m = 0; m < 64; ++m) {
-        sh_ptr[(row0 + m) * 64 + j] = s_reg[m];
+    for (int m = 0; m < 32; ++m) {
+        sh_ptr[(row0 + m) * 64 + j] = s_lo[m];
+        sh_ptr[(64 + row0 + m) * 64 + j] = s_hi[m];
     }
 }
 
-// 16-token bank-conflict-free half-warp SMEM prefill kernel (D_k == 128, D_v == 64, R == 3, n >= 16):
+// 16-token bank-conflict-free half-warp SMEM kernel (D_k == 128, D_v == 64, R == 3, n >= 4):
 // Grid (2, H) = 80 CTAs for Flash H=40 (32 columns/CTA, 512 threads = 16 warps, 16 threads/column = 2 columns/warp).
 // Half-warp lane `hlane` in [0..15] owns rows [hlane*4 .. +3] and [64 + hlane*4 .. +3] in 8 registers (s0..s7):
 //   - Only 2x K/Q HBM reads & L2-norms per head (1 warp per token in the B=16 staging loop)
-//   - 4-stage half-warp shuffle reduction + split 4+4 FMA dot chains
+//   - 4-stage ascending half-warp shuffle reduction (1, 2, 4, 8) + split 4+4 FMA dot chains (bit-exact with 128x64_k)
 //   - Both half-warps broadcast the same 16 float4 SMEM addresses across 2 conflict-free 32-bank wavefronts
 //   - Deferred parallel SiLU + coalesced 512-thread gdp_out writeback (48 regs/thread on sm_86, 0 spills, 40.25 KiB SMEM).
 __global__ void __launch_bounds__(512, 2) gdp_recurrence_128x64_smem_prefill_k(
@@ -336,44 +424,19 @@ __global__ void __launch_bounds__(512, 2) gdp_recurrence_128x64_smem_prefill_k(
     const float dt_b = dt_bias[h];
     const float q_scale = rsqrtf(128.0f);
     const size_t h_stride128 = size_t(H) * 128u;
-    const int lr0 = lane * 4;
 
     for (int t0 = 0; t0 < n; t0 += B) {
         const int cur_b = min(B, n - t0);
         if (warp < cur_b) {
             const int t = t0 + warp;
-            const float * kp = k_act + (size_t(t) * size_t(R) * size_t(H) + size_t(h)) * 128u + size_t(lr0);
-            if (vec_aligned) {
+            const float * kp = k_act + (size_t(t) * size_t(R) * size_t(H) + size_t(h)) * 128u;
 #pragma unroll
-                for (int r = 0; r < R; ++r) {
-                    const float4 v4 = __ldg(reinterpret_cast<const float4 *>(kp + size_t(r) * h_stride128));
-                    const float inv = rsqrtf(warp_sum(v4.x * v4.x + v4.y * v4.y + v4.z * v4.z + v4.w * v4.w) + kGdpL2Eps);
-                    *reinterpret_cast<float4 *>(s_k[warp][r] + lr0) =
-                        make_float4(v4.x * inv, v4.y * inv, v4.z * inv, v4.w * inv);
-                }
-                if (gdp_out) {
-                    const float * qp = q_act + (size_t(t) * size_t(H) + size_t(h)) * 128u + size_t(lr0);
-                    const float4 v4 = __ldg(reinterpret_cast<const float4 *>(qp));
-                    const float inv = rsqrtf(warp_sum(v4.x * v4.x + v4.y * v4.y + v4.z * v4.z + v4.w * v4.w) + kGdpL2Eps) * q_scale;
-                    *reinterpret_cast<float4 *>(s_q[warp] + lr0) =
-                        make_float4(v4.x * inv, v4.y * inv, v4.z * inv, v4.w * inv);
-                }
-            } else {
-#pragma unroll
-                for (int r = 0; r < R; ++r) {
-                    const float * src = kp + size_t(r) * h_stride128;
-                    const float x0 = __ldg(src + 0), x1 = __ldg(src + 1), x2 = __ldg(src + 2), x3 = __ldg(src + 3);
-                    const float inv = rsqrtf(warp_sum(x0 * x0 + x1 * x1 + x2 * x2 + x3 * x3) + kGdpL2Eps);
-                    *reinterpret_cast<float4 *>(s_k[warp][r] + lr0) =
-                        make_float4(x0 * inv, x1 * inv, x2 * inv, x3 * inv);
-                }
-                if (gdp_out) {
-                    const float * src = q_act + (size_t(t) * size_t(H) + size_t(h)) * 128u + size_t(lr0);
-                    const float x0 = __ldg(src + 0), x1 = __ldg(src + 1), x2 = __ldg(src + 2), x3 = __ldg(src + 3);
-                    const float inv = rsqrtf(warp_sum(x0 * x0 + x1 * x1 + x2 * x2 + x3 * x3) + kGdpL2Eps) * q_scale;
-                    *reinterpret_cast<float4 *>(s_q[warp] + lr0) =
-                        make_float4(x0 * inv, x1 * inv, x2 * inv, x3 * inv);
-                }
+            for (int r = 0; r < R; ++r) {
+                gdp_l2_norm_128_warp<false>(kp + size_t(r) * h_stride128, s_k[warp][r], 1.0f, vec_aligned, lane);
+            }
+            if (gdp_out) {
+                const float * qp = q_act + (size_t(t) * size_t(H) + size_t(h)) * 128u;
+                gdp_l2_norm_128_warp<true>(qp, s_q[warp], q_scale, vec_aligned, lane);
             }
         }
 
@@ -390,9 +453,7 @@ __global__ void __launch_bounds__(512, 2) gdp_recurrence_128x64_smem_prefill_k(
             }
         }
         if (tx < cur_b) {
-            float g = softplus_dev(__ldg(alpha_raw + size_t(t0 + tx) * size_t(H) + size_t(h)) + dt_b) * a_h;
-            if (decay_min < 0.0f && !isnan(g)) g = fminf(fmaxf(g, decay_min), 0.0f);
-            s_decay[tx] = expf(g);
+            s_decay[tx] = gdp_decay_dev(__ldg(alpha_raw + size_t(t0 + tx) * size_t(H) + size_t(h)), dt_b, a_h, decay_min);
         }
         if (tx >= 32 && tx < 32 + cur_b * R) {
             const int bi = tx - 32;
@@ -414,13 +475,7 @@ __global__ void __launch_bounds__(512, 2) gdp_recurrence_128x64_smem_prefill_k(
             for (int r = 0; r < R; ++r) {
                 const float4 k0 = *reinterpret_cast<const float4 *>(s_k[u][r] + r0);
                 const float4 k1 = *reinterpret_cast<const float4 *>(s_k[u][r] + r1);
-                const float d0 = fmaf(s3, k0.w, fmaf(s2, k0.z, fmaf(s1, k0.y, s0 * k0.x)));
-                const float d1 = fmaf(s7, k1.w, fmaf(s6, k1.z, fmaf(s5, k1.y, s4 * k1.x)));
-                float dot = d0 + d1;
-                dot += __shfl_xor_sync(0xffffffffu, dot, 8);
-                dot += __shfl_xor_sync(0xffffffffu, dot, 4);
-                dot += __shfl_xor_sync(0xffffffffu, dot, 2);
-                dot += __shfl_xor_sync(0xffffffffu, dot, 1);
+                const float dot = gdp_dot16_halfwarp(s0, s1, s2, s3, s4, s5, s6, s7, k0, k1);
                 const float delta = s_beta[u][r] * (s_v[u][r][col] - dot);
                 s0 = fmaf(k0.x, delta, s0); s1 = fmaf(k0.y, delta, s1);
                 s2 = fmaf(k0.z, delta, s2); s3 = fmaf(k0.w, delta, s3);
@@ -431,13 +486,7 @@ __global__ void __launch_bounds__(512, 2) gdp_recurrence_128x64_smem_prefill_k(
             if (gdp_out) {
                 const float4 q0 = *reinterpret_cast<const float4 *>(s_q[u] + r0);
                 const float4 q1 = *reinterpret_cast<const float4 *>(s_q[u] + r1);
-                const float d0 = fmaf(s3, q0.w, fmaf(s2, q0.z, fmaf(s1, q0.y, s0 * q0.x)));
-                const float d1 = fmaf(s7, q1.w, fmaf(s6, q1.z, fmaf(s5, q1.y, s4 * q1.x)));
-                float oacc = d0 + d1;
-                oacc += __shfl_xor_sync(0xffffffffu, oacc, 8);
-                oacc += __shfl_xor_sync(0xffffffffu, oacc, 4);
-                oacc += __shfl_xor_sync(0xffffffffu, oacc, 2);
-                oacc += __shfl_xor_sync(0xffffffffu, oacc, 1);
+                const float oacc = gdp_dot16_halfwarp(s0, s1, s2, s3, s4, s5, s6, s7, q0, q1);
                 if (hlane == 0) s_out[u][col] = oacc;
             }
         }
@@ -479,12 +528,7 @@ __global__ void __launch_bounds__(256) gdp_rmsnorm_64_inplace_k(
     const float w1 = __ldg(ssm_norm + size_t(h) * 64u + size_t(lane + 32));
     for (int t = int(blockIdx.y) * 8 + int(threadIdx.y); t < n; t += int(gridDim.y) * 8) {
         float * row = gdp_out + (size_t(t) * size_t(H) + size_t(h)) * 64u;
-        const float v0 = row[lane];
-        const float v1 = row[lane + 32];
-        const float oss = warp_sum(v0 * v0) + warp_sum(v1 * v1);
-        const float inv_o = rsqrtf(oss * (1.0f / 64.0f) + rms_eps);
-        row[lane] = v0 * inv_o * w0;
-        row[lane + 32] = v1 * inv_o * w1;
+        gdp_rmsnorm_64_warp(row, row, w0, w1, rms_eps, lane);
     }
 }
 
@@ -511,9 +555,7 @@ __global__ void gdp_recurrence_generic_k(const float * __restrict__ q_act, const
     const float q_scale = rsqrtf(float(dk));
 
     for (int t = 0; t < n; ++t) {
-        float g = softplus_dev(alpha_raw[size_t(t) * size_t(H) + h] + dt_b) * a_h;
-        if (decay_min < 0.0f && !isnan(g)) g = fminf(fmaxf(g, decay_min), 0.0f);
-        const float decay = expf(g);
+        const float decay = gdp_decay_dev(alpha_raw[size_t(t) * size_t(H) + h], dt_b, a_h, decay_min);
         for (int idx = tx; idx < dk * dv; idx += blockDim.x) sh_ptr[idx] *= decay;
         __syncthreads();
 
@@ -632,7 +674,9 @@ void gdp_recurrence_mamba2(const float * q_act, const float * k_act, const float
                            bool v_hr_order, bool beta_hr_order, int gate_row_stride) {
     if (n <= 0 || H <= 0) return;
     if (dk == 128 && dv == 64) {
-        if (n >= 16 && R == 3) {
+        // Both 128x64 paths share identical L2-norm, dot-tree, and RMSNorm FP32 order (bit-exact for all n >= 1);
+        // n >= 4 is the CUDA/HIP crossover where 2-CTA/head SMEM staging beats single-launch 128x64_k.
+        if (n >= 4 && R == 3) {
             const dim3 grid(2u, unsigned(H));
             gdp_recurrence_128x64_smem_prefill_k<<<grid, 512, 0, s>>>(
                 q_act, k_act, v_act, gate_raw, alpha_raw, beta_raw,
