@@ -578,6 +578,10 @@ public:
         }
         return result;
     }
+    std::shared_ptr<const std::vector<uint8_t>> expert_layouts(int layer, int proj) const {
+        const auto name = "blk." + std::to_string(layer) + "." + expert_suffixes[proj];
+        return file(name).file().tensors.at(name).slice_layouts;
+    }
     uint32_t expert_type(int layer, int proj) const {
         const auto name = "blk." + std::to_string(layer) + "." + expert_suffixes[proj];
         const auto & t = file(name).file().tensors.at(name);
@@ -598,6 +602,12 @@ public:
             const auto name = "blk." + std::to_string(layer) + "." + expert_suffixes[i]; const auto & f = file(name);
             const auto & t = f.file().tensors.at(name);
             validate_expert_shape(name, t, i);
+            if (t.slot_bytes) {  // experts of mixed width (an EXL3 folder): each in its padded slot
+                auto buf = std::make_shared<std::vector<char>>(size_t(t.slot_bytes));
+                t.read_slice_body(uint64_t(id), buf->data(), buf->size(), false);
+                result[i] = {t.type, {buf->data(), buf->size()}, buf};
+                continue;
+            }
             auto [bytes, owner] = f.expert_owned(name, id);
             if (t.rate_groups) {
                 result[i] = rate_group_payload(t, id, bytes);

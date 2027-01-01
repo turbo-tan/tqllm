@@ -5,6 +5,7 @@
 #include "device_caps.hpp"
 #include "host_expert_tier.hpp"
 #include "host_staging.hpp"
+#include "packed_experts.hpp"
 #include "quant_kernels.cuh"
 #include "tq3_expert_cache.hpp"
 #include "x3_record.hpp"
@@ -85,6 +86,13 @@ static void padded_bank(const std::array<uint8_t, 4> & kh) {
         const auto & u = bytes_of(l, 0, e), & d = bytes_of(l, 1, e);
         return {{{0, {nullptr, 0}}, {GGML_X3, {u.data(), u.size()}}, {GGML_X3, {d.data(), d.size()}}}};
     };
+    for (int e = 0; e < experts; ++e) {  // a packed host copy (an engine that keeps every expert in RAM) holds the slots as they are
+        const auto & u = bytes_of(0, 0, e), & d = bytes_of(0, 1, e);
+        const std::array<ExpertPayload, 3> pay{{{GGML_X3, {u.data(), u.size()}}, {GGML_X3, {u.data(), u.size()}}, {GGML_X3, {d.data(), d.size()}}}};
+        const auto parts = repack_expert(pay, hidden, ff, false);
+        require(parts[0] == u && parts[2] == u && parts[4] == d && parts[1].empty() && parts[3].empty() && parts[5].empty(), "packed copy differs from the slot");
+        require(expert_device_formats(pay, hidden, ff)[2] == wf, "packed copy: format of the device slot");
+    }
     auto name_layouts = [&](MixedExpertCache & c) {
         for (int l = 0; l < layers; ++l) for (int p = 0; p < 2; ++p) c.set_expert_layouts(l, 1 + p, lay[size_t(2 * l + p)]);
     };
