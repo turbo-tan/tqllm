@@ -1748,6 +1748,121 @@ void test_plain8_wmma8_edges() {
     std::fprintf(stderr, "fitq2-hip: plain8 wmma8 edges (nb=1/3/5, +4B w+act, poisoned ws/tail/amax, fused/unfused, n=9, graph, mod-4 oracle) OK\n");
 }
 
+void test_expert_dedup_wmma_edges() {
+    // Exercise hybrid sudot4 (cols 1..3) + double-buffered WMMA (cols 4..8) fitq2_expert_dedup_k edges:
+    //   - nb=1 (cols=128, single Block-128: has_next_b==false), nb=3 (cols=384, odd ping-pong),
+    //     nb=12 (cols=1536, splits=2 -> 6 blocks/split, NemoChonk down shape),
+    //   - all 4 (FixedCode>=0 vs -1) x (has_centre false vs true) arms: fq3p5, fq4, fq5, fq6,
+    //   - every dedup width cols = 1..8, poisoned inactive dedup-map lanes (-999999),
+    //     empty/negative sentinel groups (cols=0, slot=-1), 0x3F-poisoned act.sum independence on fq3p5,
+    //     and bitwise flat == dedup parity.
+    const WeightFormat * fmt = weight_format(GGML_FITQ2_EXPS);
+    CHK(fmt != nullptr);
+    OwnedPool pool;
+    constexpr int kS = tqllm_cuda::kDedupStride;
+    constexpr int kC = tqllm_cuda::kDedupCols;
+    constexpr int kGroups = kC + 2;
+    constexpr float kSent = -19.25f;
+    static constexpr uint8_t kCodes[4] = {kFitqCodeFq3p5, kFitqCodeFq4, kFitqCodeFq5, kFitqCodeFq6};
+    constexpr int E = 4, rows = 256, topk = 1, active_a = 36, total = 38;
+
+    // Assign group widths w=1..8 cycling through {fq3p5, fq4, fq5, fq6}, plus sentinel groups.
+    std::vector<int> h_slots(static_cast<size_t>(total), -1);
+    std::vector<int> h_dmap(size_t(kGroups) * size_t(kS), -999999);
+    int a_cur = 0;
+    for (int w = 1; w <= kC; ++w) {
+        const int g = w - 1;
+        const int e = g % E;
+        int * rec = h_dmap.data() + size_t(g) * size_t(kS);
+        rec[0] = e;
+        rec[1] = w;
+        for (int c = 0; c < w; ++c) {
+            h_slots[size_t(a_cur)] = e;
+            rec[2 + c] = a_cur;
+            rec[2 + kC + c] = a_cur;
+            ++a_cur;
+        }
+    }
+    h_dmap[size_t(kC + 0) * size_t(kS) + 0] = -1;
+    h_dmap[size_t(kC + 0) * size_t(kS) + 1] = 4;
+    h_dmap[size_t(kC + 1) * size_t(kS) + 0] = 0;
+    h_dmap[size_t(kC + 1) * size_t(kS) + 1] = 0;
+    CHK(a_cur == active_a);
+
+    DevBuf<int> d_slots{h_slots.size()}, d_dmap{h_dmap.size()};
+    d_slots.put(h_slots);
+    d_dmap.put(h_dmap);
+    const std::vector<float> init_y(size_t(total) * size_t(rows), kSent);
+    DevBuf<float> d_yf{init_y.size()}, d_yd{init_y.size()};
+    A8ExpertRoutes rf{}; rf.slots = d_slots.p; rf.tokens = total; rf.topk = topk;
+    A8ExpertRoutes rd = rf; rd.dedup = d_dmap.p; rd.dedup_groups = kGroups;
+
+    uint32_t seed = 29000u;
+    for (int cols : {128, 384, 1536}) {
+        CHK(v2_decode_splits(rows, cols, total, 1) == (cols == 1536 ? 2 : 1));
+        std::vector<uint8_t> signs(size_t(cols / 8));
+        for (size_t i = 0; i < signs.size(); ++i) signs[i] = uint8_t((seed + i * 37u) & 255u);
+        std::vector<std::vector<char>> raws(static_cast<size_t>(E));
+        size_t sb = 0;
+        for (int e = 0; e < E; ++e) {
+            raws[size_t(e)] = make_v2_payload(kCodes[e], rows, cols, (e & 1) != 0, true, seed++, &signs);
+            sb = std::max(sb, raws[size_t(e)].size());
+        }
+        const auto bank = pack_padded_bank(raws, sb);
+        DevBuf<char> d_bank{bank.size()};
+        d_bank.put(bank);
+        Mat mb{d_bank.p, GGML_FITQ2_EXPS, E * rows, cols, nullptr, fmt, nullptr, uint32_t(sb)};
+        const Mat m_in = fmt->load_a8_input(raws[0], cols, pool.uploader(), nullptr);
+
+        const auto x = make_inputs(cols, total, seed++);
+        DevBuf<float> d_x{x.size()};
+        d_x.put(x);
+        DevBuf<char> d_act{fmt->a8_act_bytes(cols, total)};
+        A8Act shared = fmt->a8_act_view(d_act.p, cols, total);
+        fmt->act_a8(m_in, d_x.p, total, cols, shared, nullptr);
+
+        d_yf.put(init_y);
+        d_yd.put(init_y);
+        const size_t ex_b = fmt->expert_a8_extra_bytes(rows, cols, rf, false);
+        DevBuf<char> d_ex{ex_b};
+        if (ex_b) ck(cudaMemset(d_ex.p, 0xFF, ex_b));
+        fmt->expert_gateup_a8(mb, {}, rows, nullptr, rf, {d_yf.p}, {}, false, nullptr, nullptr, shared, ex_b ? d_ex.p : nullptr);
+        if (ex_b) ck(cudaMemset(d_ex.p, 0xFF, ex_b));
+        fmt->expert_gateup_a8(mb, {}, rows, nullptr, rd, {d_yd.p}, {}, false, nullptr, nullptr, shared, ex_b ? d_ex.p : nullptr);
+        ck(cudaDeviceSynchronize());
+
+        const auto yf = d_yf.get(init_y.size());
+        const auto yd = d_yd.get(init_y.size());
+        CHK(std::memcmp(yf.data(), yd.data(), yf.size() * sizeof(float)) == 0);
+        CHK(std::memcmp(&yd[size_t(active_a) * size_t(rows)], init_y.data(),
+                        size_t(total - active_a) * size_t(rows) * sizeof(float)) == 0);
+        for (int a : {0, 1, 5, 11, 20, 35}) {
+            std::vector<float> ref(static_cast<size_t>(rows));
+            fitq2_a8_block128_matvec(raws[size_t(h_slots[size_t(a)])], x.data() + size_t(a) * size_t(cols),
+                                     ref.data(), rows, cols);
+            std::vector<float> got(yd.begin() + ptrdiff_t(a * rows), yd.begin() + ptrdiff_t((a + 1) * rows));
+            CHK(max_abs_finite(got, ref) < 5e-3);
+        }
+
+        // Poison act.sum with 0x3F (1,061,109,567) on cols=384 and compare against unpoisoned yf to verify
+        // numerical independence from act.sum on kHasCentre==false (fq3p5 slot 0 at widths 1 and 5).
+        if (cols == 384) {
+            ck(cudaMemset(shared.sum, 0x3F, size_t(total) * size_t(cols >> 7) * sizeof(int)));
+            d_yd.put(init_y);
+            fmt->expert_gateup_a8(mb, {}, rows, nullptr, rd, {d_yd.p}, {}, false, nullptr, nullptr, shared, ex_b ? d_ex.p : nullptr);
+            ck(cudaDeviceSynchronize());
+            const auto yp = d_yd.get(init_y.size());
+            for (int a = 0; a < active_a; ++a) {
+                if (h_slots[size_t(a)] == 0) {
+                    CHK(std::memcmp(&yp[size_t(a) * size_t(rows)], &yf[size_t(a) * size_t(rows)],
+                                    size_t(rows) * sizeof(float)) == 0);
+                }
+            }
+        }
+    }
+    std::fprintf(stderr, "fitq2-hip: expert dedup hybrid/wmma edges (nb=1/3/12, w=1..8, fq3p5/4/5/6, poisoned lanes/sum) OK\n");
+}
+
 }  // namespace
 
 int main() {
@@ -1760,6 +1875,7 @@ int main() {
     test_grouped_slices_a8();
     test_plain8_wmma8_edges();
     test_routed_experts_mixed_codes();
+    test_expert_dedup_wmma_edges();
     test_splits_and_half_interfaces();
     test_fitq2_nemochonk_e2e();
     std::puts("PASS: fitq2-hip");
