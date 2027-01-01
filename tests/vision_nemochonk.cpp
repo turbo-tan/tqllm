@@ -1061,7 +1061,7 @@ int main() {
                         N, heads, hd, bf16 ? "bf16" : "fp16", unaligned ? " unaligned" : "", ma);
             check(std::isfinite(ma) && ma < tol, "FlashAttention-2 matches CPU FP32 oracle");
         };
-        if (has_mma_m16n8()) {
+        if (has_bf16()) {
             test_fa(1, 1, 128, true);
             test_fa(32, 2, 128, true);
             test_fa(64, 2, 128, true);
@@ -1071,12 +1071,12 @@ int main() {
             test_fa(96, 2, 128, true, 3.0f);           // high dynamic range (forces cross-tile alpha << 1 rescaling)
             test_fa(33, 2, 128, true, 0.5f, true);     // unaligned base pointer -> safe generic fallback
         } else {
-            std::printf("vision-flash-attn: sm_80+ BF16 MMA cases skipped; testing generic BF16 fallback\n");
+            std::printf("vision-flash-attn: BF16 fast-path cases skipped; testing generic BF16 fallback\n");
             test_fa(33, 2, 128, true);
         }
         test_fa(77, 2, 128, false);
-        test_fa(45, 2, 64, has_mma_m16n8());
-        test_fa(17, 1, 320, has_mma_m16n8());          // hd > 256 two-pass generic fallback
+        test_fa(45, 2, 64, has_bf16());
+        test_fa(17, 1, 320, has_bf16());          // hd > 256 two-pass generic fallback
     }
 
     cudaStreamDestroy(st);

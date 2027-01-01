@@ -3,6 +3,7 @@
 // cache's row layout (gate data / gate aux / up data / up aux / down data / down aux), so a MixedExpertCache miss is a
 // copy instead of a loader repack. Written from any model's expert payloads (Flash-Next, GLM-5.3-Flash); `TQFNEXPT` is the
 // same file with the code parts permuted into the grouped kernels' lane-contiguous tiles (values unchanged).
+#include "cpu_pool.hpp"
 #include "fnt_slots.hpp"
 #include "gguf.hpp"
 #include "quant_kernels.cuh"
@@ -83,11 +84,102 @@ inline PackedExperts open_packed(const std::string & path) {
     return pe;
 }
 
+// A packed layer must hold the row layout this device's loader makes (`parts`: the piece sizes of one repack_expert). The layout
+// can depend on the card and the version that wrote the file, and a bank would read another one as wrong numbers without an error.
+inline void check_packed_layout(const PackedExperts & pe, int layer, const std::array<size_t, 6> & parts) {
+    const auto & have = pe.sizes.at(size_t(layer));
+    for (size_t k = 0; k < parts.size(); ++k)
+        packed_detail::need(have[k] == parts[k], "layer " + std::to_string(layer) + " was written for another card or version (piece " +
+                                                     std::to_string(k) + ": " + std::to_string(have[k]) + " bytes, this card's bank needs " +
+                                                     std::to_string(parts[k]) + "); write the file again on this machine");
+}
+
+namespace packed_detail {
+
+struct ProjectionParts {
+    std::vector<char> data;
+    std::vector<char> aux;
+    const WeightFormat * fmt = nullptr;
+};
+
+// Bytes of an X3 expert's bank slot (0: another format). Its slot goes into the bank as stored; load() would build a dense
+// matrix with a descriptor, and refuses a padded slot.
+inline size_t x3_bank_slot(const ExpertPayload & ep, int rows, int cols) {
+    size_t slot = 0;
+    return ep.type == GGML_X3 && expert_weight_format(ep.type)->expert_slot_layout(ep.type, rows, cols, ep.bytes.size, slot) ? slot : 0;
+}
+
+// Load one expert projection into host buffers and match the format's data/aux pointers.
+inline ProjectionParts load_projection_parts(const ExpertPayload & ep, int rows, int cols) {
+    const WeightFormat * fmt = expert_weight_format(ep.type);
+    need(fmt != nullptr, "missing expert format");
+    need(ep.bytes.data != nullptr || ep.bytes.size == 0, "null expert payload");
+    if (const size_t slot = x3_bank_slot(ep, rows, cols)) {
+        ProjectionParts out;
+        out.fmt = fmt;
+        out.data.resize(slot);
+        Mat m;
+        need(fmt->load_into(ep.bytes.data, ep.bytes.size, rows, cols, out.data.data(), slot, nullptr, 0, m), "x3: expert does not fit its slot");
+        return out;
+    }
+    std::vector<std::vector<char>> pieces;
+    std::vector<const void *> where;
+    pieces.reserve(4);
+    Upload keep = [&](const void * data, size_t bytes) {
+        if (!bytes) {
+            pieces.emplace_back();
+        } else {
+            need(data != nullptr, "null upload buffer");
+            const auto * src = static_cast<const char *>(data);
+            pieces.emplace_back(src, src + bytes);
+        }
+        where.push_back(pieces.back().data());
+        return pieces.back().data();
+    };
+    const auto m = fmt->load(std::vector<char>(ep.bytes.data, ep.bytes.data + ep.bytes.size), rows, cols, keep, nullptr);
+    ProjectionParts out;
+    out.fmt = m.fmt;
+    for (size_t k = 0; k < pieces.size(); ++k) {
+        if (m.p && where[k] == m.p) out.data = std::move(pieces[k]);
+        else if (m.aux && where[k] == m.aux) out.aux = std::move(pieces[k]);
+    }
+    need(!out.data.empty(), std::string(fmt->name()) + ": loader produced no row data");
+    return out;
+}
+
+}  // namespace packed_detail
+
+// Piece byte sizes (gate/up/down data and aux) expected by MixedExpertCache's bank layout probe on this device.
+inline std::array<size_t, 6> packed_layer_parts(const std::array<ExpertPayload, 3> & payload, int hidden, int ff) {
+    std::array<size_t, 6> parts{};
+    for (int p = 0; p < 3; ++p) {
+        const auto & ep = payload[size_t(p)];
+        if (p == 0 && !ep.bytes.data && ep.bytes.size == 0) continue;  // optional empty gate (2-matrix MoE)
+        const int cols = p == 2 ? ff : hidden, rows = p == 2 ? hidden : ff;
+        Mat pm{};
+        size_t stride = 0, aux_stride = 0;
+        packed_detail::need(probe_expert_bank_projection(ep.type, rows, cols, ep.bytes.size,
+                                                         /*allow_slot_layout=*/true, /*allow_full_load=*/true,
+                                                         pm, stride, aux_stride),
+                            "expert bank layout unavailable for projection " + std::to_string(p));
+        parts[size_t(2 * p)] = stride;
+        parts[size_t(2 * p + 1)] = aux_stride;
+    }
+    return parts;
+}
+
+inline void check_packed_layouts(const PackedExperts & pe, int hidden, int ff, const MixedExpertCache::Source & source) {
+    packed_detail::need(pe.layers >= 0 && pe.sizes.size() >= size_t(pe.layers), "invalid pack metadata");
+    for (int l = std::max(0, pe.lo); l < std::min(pe.hi, pe.layers); ++l)
+        check_packed_layout(pe, l, packed_layer_parts(source(l, 0), hidden, ff));
+}
+
 // Each projection's device format (what the grouped kernels see), from one expert's payload
 inline std::array<const WeightFormat *, 3> expert_device_formats(const std::array<ExpertPayload, 3> & payload, int hidden, int ff) {
     std::array<const WeightFormat *, 3> f{};
     for (int p = 0; p < 3; ++p) {
         const int cols = p == 2 ? ff : hidden, rows = p == 2 ? hidden : ff;
+        if (packed_detail::x3_bank_slot(payload[size_t(p)], rows, cols)) { f[size_t(p)] = expert_weight_format(GGML_X3); continue; }
         std::vector<std::vector<char>> keep_bytes;
         Upload keep = [&](const void * data, size_t bytes) {
             keep_bytes.emplace_back(static_cast<const char *>(data), static_cast<const char *>(data) + bytes);
@@ -115,11 +207,12 @@ inline int expert_tile_bpb(const WeightFormat * f) { return f ? tqllm_cuda::tile
 // stack's widest rate, built from its stored bytes `raw`.
 inline ExpertPayload rate_group_payload(const GgufTensor & t, int id, GgufBytes raw) {
     const uint32_t type = gguf_expert_type(t, uint64_t(id)), widest = t.rate_groups->parts.front().type;
-    packed_detail::need(fnt_slot_type(type) && fnt_slot_type(widest), "rate groups: no slot for experts of GGUF type " + std::to_string(type));
+    const uint32_t bank = fnt_slots_type(type);
+    packed_detail::need(bank && bank == fnt_slots_type(widest), "rate groups: no slot for experts of GGUF type " + std::to_string(type));
     const int rows = int(t.ne[1]), cols = int(t.ne[0]);
     auto slot = std::make_shared<const std::vector<char>>(
-        fnt_slot(raw.data, raw.size, type, rows, cols, fnt_slot_bytes(rows, cols, gguf_fnt_kb(widest))));
-    return {GGML_FNT_SLOTS, {slot->data(), slot->size()}, slot};
+        fnt_slot(raw.data, raw.size, type, rows, cols, fnt_slot_bytes(rows, cols, gguf_fnt_kb(widest), gguf_fnt_group(widest))));
+    return {bank, {slot->data(), slot->size()}, slot};
 }
 
 // Slots of the experts' own size for a layer whose three stacks all have rate groups (`at_once`, `block`: SizedSlots). Before the
@@ -132,7 +225,7 @@ inline void size_rate_group_slots(MixedExpertCache & cache, int layer, const std
         auto k = std::make_shared<std::vector<uint8_t>>(experts);
         for (size_t e = 0; e < experts; ++e) {
             (*k)[e] = uint8_t(gguf_fnt_kb(gguf_expert_type(*t[p], e)));
-            size[e][p] = uint32_t(fnt_slot_bytes(int(t[p]->ne[1]), int(t[p]->ne[0]), (*k)[e]));
+            size[e][p] = uint32_t(fnt_slot_bytes(int(t[p]->ne[1]), int(t[p]->ne[0]), (*k)[e], gguf_fnt_group(gguf_expert_type(*t[p], e))));
         }
         cache.set_expert_layouts(layer, int(p), std::move(k));
     }
@@ -162,29 +255,16 @@ inline std::array<std::vector<char>, 6> repack_expert(const std::array<ExpertPay
     std::array<std::vector<char>, 6> parts;
     for (int p = 0; p < 3; ++p) {
         const int cols = p == 2 ? ff : hidden, rows = p == 2 ? hidden : ff;
-        std::vector<std::vector<char>> pieces;
-        std::vector<const void *> where;
-        pieces.reserve(4);
-        Upload keep = [&](const void * data, size_t bytes) {
-            pieces.emplace_back(static_cast<const char *>(data), static_cast<const char *>(data) + bytes);
-            where.push_back(pieces.back().data());
-            return pieces.back().data();
-        };
-        const auto m = expert_weight_format(payload[p].type)
-                           ->load(std::vector<char>(payload[p].bytes.data, payload[p].bytes.data + payload[p].bytes.size), rows, cols,
-                                  keep, nullptr);
-        for (size_t k = 0; k < pieces.size(); ++k) {
-            if (where[k] == m.p) parts[size_t(2 * p)] = std::move(pieces[k]);
-            else if (where[k] == m.aux) parts[size_t(2 * p + 1)] = std::move(pieces[k]);
-        }
-        packed_detail::need(!parts[size_t(2 * p)].empty(), "loader produced no row data");
+        auto part = packed_detail::load_projection_parts(payload[size_t(p)], rows, cols);
+        parts[size_t(2 * p)] = std::move(part.data);
+        parts[size_t(2 * p + 1)] = std::move(part.aux);
         if (fmt) {
-            (*fmt)[p].u4h_id = m.fmt->u4h_id();
-            (*fmt)[p].max_matvec_cols = m.fmt->max_matvec_cols();
-            (*fmt)[p].max_batch_cols = m.fmt->max_batch_cols();
-            (*fmt)[p].bank_row_layout = m.fmt->has_expert_matvec() && m.fmt->basis() == Basis::Plain && m.fmt->row_bytes(cols);
+            (*fmt)[p].u4h_id = part.fmt->u4h_id();
+            (*fmt)[p].max_matvec_cols = part.fmt->max_matvec_cols();
+            (*fmt)[p].max_batch_cols = part.fmt->max_batch_cols();
+            (*fmt)[p].bank_row_layout = part.fmt->has_expert_matvec() && part.fmt->basis() == Basis::Plain && part.fmt->row_bytes(cols);
         }
-        const int bpb = tile ? expert_tile_bpb(m.fmt) : 0;
+        const int bpb = tile ? expert_tile_bpb(part.fmt) : 0;
         if (bpb && rows % 16 == 0 && (cols / 32) % 4 == 0 && parts[size_t(2 * p)].size() == size_t(rows) * (cols / 32) * bpb) {
             std::vector<char> t(parts[size_t(2 * p)].size());
             tqllm_cuda::tile_expert_rows(parts[size_t(2 * p)].data(), t.data(), rows, cols, bpb);
@@ -192,6 +272,19 @@ inline std::array<std::vector<char>, 6> repack_expert(const std::array<ExpertPay
         }
     }
     return parts;
+}
+
+// Fills a prepack of one layer: `experts` blocks of `block` bytes, the six parts of repack(expert) back to back. An error in
+// a worker (a host out of memory) reaches the caller.
+inline void fill_expert_prepack(char * pack, size_t block, int experts, int threads,
+                                const std::function<std::array<std::vector<char>, 6>(int)> & repack) {
+    CpuPool(threads).run(experts, [&](int e) {
+        const auto parts = repack(e); size_t off = 0;
+        for (const auto & p : parts) {
+            packed_detail::need(off + p.size() <= block, "expert prepack: an expert is larger than its block");
+            std::memcpy(pack + size_t(e) * block + off, p.data(), p.size()); off += p.size();
+        }
+    });
 }
 
 // Writes the file: `repack(layer, expert)` returns that expert's six parts (the bytes the cache banks hold). Every expert

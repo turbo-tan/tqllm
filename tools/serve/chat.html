@@ -592,7 +592,7 @@ const num = (v, d = 0) => Number.isFinite(v) ? v.toLocaleString(undefined, {maxi
 const uid = () => Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4);
 
 let apiKey = '';
-let snapshotData = null;
+let snapshotData = null, snapshotAt = 0;
 let healthData = null;
 let endpointMode = 'unknown';
 let streamLock = Promise.resolve();
@@ -1122,7 +1122,8 @@ async function runToolCall(thread, tc, stepUi, signal) {
     try {
       const hdrs = apiKey ? {Authorization: 'Bearer ' + apiKey} : {};
       const snapRes = await fetch('/api/monitor/v1/snapshot', {headers: hdrs, cache: 'no-store', signal});
-      const snap = snapRes.ok ? await snapRes.json() : snapshotData;
+      if (!snapRes.ok) return {ok: false, content: JSON.stringify({error: 'snapshot HTTP ' + snapRes.status})};
+      const snap = await snapRes.json();
       let hlth = healthData;
       if (endpointMode !== 'monitor') {
         try {
@@ -1131,14 +1132,31 @@ async function runToolCall(thread, tc, stepUi, signal) {
         } catch (_) {}
       }
       const h = snap?.hardware || {};
+      const fresh = typeof h.sample_age_ms === 'number' && h.sample_age_ms < 10000;
+      const toGiB = b => typeof b === 'number' ? Number((b / (1024 ** 3)).toFixed(2)) : null;
+      const devices = Array.isArray(snap?.cluster?.devices) ? snap.cluster.devices.map(d => ({
+        rank: d.rank,
+        host: d.host || null,
+        bus: d.bus || null,
+        name: d.name || null,
+        layer_start: d.layer_start ?? null,
+        layer_end: d.layer_end ?? null,
+        gpu_used_gib: fresh ? toGiB(d.used_bytes) : null,
+        gpu_total_gib: toGiB(d.total_bytes),
+        gpu_percent: fresh ? (d.gpu_percent ?? null) : null,
+        gpu_celsius: fresh ? (d.gpu_celsius ?? null) : null,
+        gpu_watts: fresh ? (d.gpu_watts ?? null) : null
+      })) : [];
       return {ok: true, content: JSON.stringify({
         model: snap?.engine?.model,
         slots: snap?.engine?.slots,
         context_per_slot: snap?.engine?.context_per_slot,
         device: h.device_name || snap?.engine?.device_id,
-        gpu_used_gib: typeof h.gpu_used_bytes === 'number' ? Number((h.gpu_used_bytes / (1024 ** 3)).toFixed(2)) : null,
-        gpu_total_gib: typeof h.gpu_total_bytes === 'number' ? Number((h.gpu_total_bytes / (1024 ** 3)).toFixed(2)) : null,
-        gpu_celsius: h.gpu_celsius ?? null,
+        hardware_fresh: fresh,
+        gpu_used_gib: fresh ? toGiB(h.gpu_used_bytes) : null,
+        gpu_total_gib: toGiB(h.gpu_total_bytes),
+        gpu_celsius: fresh ? (h.gpu_celsius ?? null) : null,
+        devices,
         health: hlth || null
       })};
     } catch (err) {
@@ -1964,9 +1982,8 @@ function updateDetailsSnapshot() {
     const accepted = (d.requests || []).reduce((n, r) => n + (r.accepted || 0), 0);
     $('detailDraft').textContent = drafted ? num(accepted / drafted * 100, 1) + '%' : '--';
   }
-  const h = d.hardware || {};
-  $('detailVram').textContent = (typeof h.gpu_used_bytes === 'number' && typeof h.gpu_total_bytes === 'number' && h.gpu_total_bytes > 0)
-    ? num(h.gpu_used_bytes / (1024 ** 3), 1) + ' / ' + num(h.gpu_total_bytes / (1024 ** 3), 1) + ' GiB' : '--';
+  const hw = summarizeHardware(d, snapshotAt ? performance.now() - snapshotAt : Infinity);
+  $('detailVram').textContent = hw.vramText || '--';
 }
 
 function renderAll() {
@@ -2033,32 +2050,74 @@ function buildGenerationParams() {
   return out;
 }
 
+function summarizeHardware(data, ageOffsetMs = 0) {
+  const eng = data?.engine || {};
+  const h = data?.hardware || {};
+  const devs = Array.isArray(data?.cluster?.devices) ? data.cluster.devices : [];
+  const age = typeof h.sample_age_ms === 'number' ? h.sample_age_ms + Math.max(0, ageOffsetMs) : Infinity;
+  const fresh = age < 10000;
+  const phys = [], seen = new Set();
+  for (const d of devs) {
+    const bus = String(d.bus || '').trim().toLowerCase();
+    if (!bus) { phys.push(d); continue; }
+    const k = (d.host || '') + '|' + bus;
+    if (!seen.has(k)) { seen.add(k); phys.push(d); }
+  }
+  const multi = phys.length > 1;
+  let dev = phys[0]?.name || h.device_name || eng.device_id || 'host';
+  let devTitle = dev;
+  if (multi) {
+    const counts = new Map();
+    for (const d of phys) if (d.name) counts.set(d.name, (counts.get(d.name) || 0) + 1);
+    devTitle = counts.size ? [...counts.entries()].map(([n, c]) => (c > 1 ? c + 'x ' : '') + n).join(' · ') : phys.length + ' GPUs';
+    dev = (counts.size === 1 && counts.values().next().value === phys.length) ? devTitle : phys.length + ' GPUs';
+  }
+  const memDevs = multi && fresh ? phys.filter(d => typeof d.used_bytes === 'number' && typeof d.total_bytes === 'number' && d.total_bytes > 0) : [];
+  const vramUsed = memDevs.length ? memDevs.reduce((s, d) => s + d.used_bytes, 0) : (fresh ? h.gpu_used_bytes : null);
+  const vramTotal = memDevs.length ? memDevs.reduce((s, d) => s + d.total_bytes, 0) : h.gpu_total_bytes;
+  const vramScope = memDevs.length > 0 && memDevs.length < phys.length ? ' (' + memDevs.length + '/' + phys.length + ')' : '';
+  const vramText = (fresh && typeof vramUsed === 'number' && typeof vramTotal === 'number' && vramTotal > 0)
+    ? num(vramUsed / (1024 ** 3), 1) + ' / ' + num(vramTotal / (1024 ** 3), 1) + ' GiB' + vramScope : null;
+  let tempText = fresh && typeof h.gpu_celsius === 'number' ? Math.round(h.gpu_celsius) + ' C' : '-- C';
+  if (multi && fresh && phys.some(d => typeof d.gpu_celsius === 'number')) {
+    const temps = phys.map(d => d.gpu_celsius).filter(v => typeof v === 'number');
+    tempText = phys.length <= 4
+      ? phys.map(d => typeof d.gpu_celsius === 'number' ? Math.round(d.gpu_celsius) : '--').join(' / ') + ' C'
+      : Math.round(Math.max(...temps)) + ' C max';
+  }
+  const pwrDevs = multi && fresh ? phys.filter(d => typeof d.gpu_watts === 'number') : [];
+  const watts = pwrDevs.length ? pwrDevs.reduce((s, d) => s + d.gpu_watts, 0) : (fresh ? h.gpu_watts : null);
+  const pwrScope = pwrDevs.length > 0 && pwrDevs.length < phys.length ? ' (' + pwrDevs.length + '/' + phys.length + ')' : '';
+  const powerText = typeof watts === 'number' ? Math.round(watts) + ' W' + pwrScope : '-- W';
+  return {dev, devTitle, fresh, vramUsed, vramTotal, vramText, tempText, powerText};
+}
+
 function renderSnapshot(data) {
   snapshotData = data;
+  snapshotAt = performance.now();
   document.body.dataset.conn = 'live';
   setNotice('');
   const eng = data.engine || {};
-  const h = data.hardware || {};
-  const dev = h.device_name || eng.device_id || 'host';
+  const hw = summarizeHardware(data);
   const model = eng.model || 'tqLLM';
   const slots = eng.slots || 1;
   const ctx = eng.context_per_slot || 0;
   $('readyModel').textContent = model;
-  $('readyMeta').textContent = model + ' on ' + dev + ' . ' + (ctx ? num(ctx) + ' ctx' : slots + ' slots');
-  $('hwDevice').textContent = dev;
+  $('readyMeta').textContent = model + ' on ' + hw.dev + ' . ' + (ctx ? num(ctx) + ' ctx' : slots + ' slots');
+  $('hwDevice').textContent = hw.dev;
+  $('hwDevice').title = hw.devTitle;
   const active = (data.requests || []).filter(r => r.phase !== 'complete' && r.phase !== 'failed' && r.phase !== 'cancelled').length;
   $('hwSlots').textContent = active + ' / ' + slots + ' slots';
-  const fresh = typeof h.sample_age_ms === 'number' && h.sample_age_ms < 15000;
-  if (fresh && typeof h.gpu_used_bytes === 'number' && typeof h.gpu_total_bytes === 'number' && h.gpu_total_bytes > 0) {
-    const pct = Math.min(100, h.gpu_used_bytes / h.gpu_total_bytes * 100);
+  if (hw.vramText) {
+    const pct = Math.min(100, hw.vramUsed / hw.vramTotal * 100);
     $('hwVramBar').style.width = pct.toFixed(1) + '%';
     $('hwVramBar').className = 'vram-fill' + (pct > 92 ? ' hot' : pct > 75 ? ' warn' : '');
-    $('hwVramText').textContent = num(h.gpu_used_bytes / (1024 ** 3), 1) + ' / ' + num(h.gpu_total_bytes / (1024 ** 3), 1) + ' GiB';
+    $('hwVramText').textContent = hw.vramText;
   } else {
     $('hwVramBar').style.width = '0%';
     $('hwVramText').textContent = 'VRAM --';
   }
-  $('hwTemp').textContent = fresh && typeof h.gpu_celsius === 'number' ? Math.round(h.gpu_celsius) + ' C' : '-- C';
+  $('hwTemp').textContent = hw.tempText;
   const decoders = (data.requests || []).filter(r => r.phase === 'decode' && Number.isFinite(r.decode_tokens_per_second));
   const liveTok = decoders.reduce((s, r) => s + r.decode_tokens_per_second, 0);
   $('liveRateText').textContent = liveTok > 0
@@ -2079,6 +2138,7 @@ async function pollSnapshot() {
     });
     if (res.status === 401 || res.status === 403) {
       apiKey = '';
+      snapshotAt = 0;
       document.body.dataset.conn = 'auth';
       $('liveRateText').textContent = 'Access required';
       if ($('authForm').hidden) showAuth(true);
@@ -2089,6 +2149,7 @@ async function pollSnapshot() {
     renderSnapshot(await res.json());
     pollTimer = setTimeout(pollSnapshot, 2000);
   } catch (_) {
+    snapshotAt = 0;
     document.body.dataset.conn = 'offline';
     $('liveRateText').textContent = 'Disconnected';
     pollTimer = setTimeout(pollSnapshot, 3000);
@@ -2558,18 +2619,15 @@ function handleFiles(fileList) {
 function updateEngineDiag() {
   const d = snapshotData || {};
   const eng = d.engine || {};
-  const h = d.hardware || {};
+  const hw = summarizeHardware(d, snapshotAt ? performance.now() - snapshotAt : Infinity);
   $('engModel').textContent = eng.model || '--';
   $('engBuild').textContent = eng.build || healthData?.engine || '--';
   const ctx = healthData?.context || eng.context_per_slot;
   $('engContext').textContent = ctx ? num(ctx) : '--';
   $('engFit').textContent = healthData?.fit || '--';
   $('engKernels').textContent = healthData?.kernels || '--';
-  $('engVram').textContent = (typeof h.gpu_used_bytes === 'number' && typeof h.gpu_total_bytes === 'number' && h.gpu_total_bytes > 0)
-    ? (h.device_name ? h.device_name + ' . ' : '') + num(h.gpu_used_bytes / (1024 ** 3), 1) + ' / ' + num(h.gpu_total_bytes / (1024 ** 3), 1) + ' GiB'
-    : (h.device_name || '--');
-  $('engTempPower').textContent = (typeof h.gpu_celsius === 'number' ? Math.round(h.gpu_celsius) + ' C' : '-- C') + ' / ' +
-    (typeof h.gpu_watts === 'number' ? Math.round(h.gpu_watts) + ' W' : '-- W');
+  $('engVram').textContent = hw.vramText ? (hw.devTitle ? hw.devTitle + ' . ' : '') + hw.vramText : (hw.devTitle || '--');
+  $('engTempPower').textContent = hw.tempText + ' / ' + hw.powerText;
 }
 
 async function refreshEngineEndpoints() {

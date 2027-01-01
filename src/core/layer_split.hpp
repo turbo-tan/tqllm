@@ -75,8 +75,8 @@ inline std::vector<uint32_t> parse_split_at(const std::string & s) {
 }
 // Bounds that fill every rank to about the same fraction of its budget: rank r ends where the layers' running cost
 // reaches its share of the total (budget[0..r] / sum of budgets), at least one layer per rank. `cost[l]`: layer l's
-// device bytes (weights + its K/V or state), `budget[r]`: rank r's free device bytes left after what every rank holds
-// whatever its layers (embedding, head, buffers). `cap[r]` (optional, 0: none): the most layer cost rank r may take
+// device bytes (weights + its K/V or state), `budget[r]`: rank r's free device bytes left after what that rank holds
+// besides its layers (margin, scratch, head/drafter). `cap[r]` (optional, 0: none): the most layer cost rank r may take
 // (Flash-Next: the experts its box can pin in RAM); a capped rank's excess goes to the others by their budgets, and when
 // the caps cannot hold the model the shares follow the caps. Every rank computes the same bounds from the same inputs.
 inline std::vector<uint32_t> bounds_by_budget(const std::vector<uint64_t> & cost, const std::vector<uint64_t> & budget,

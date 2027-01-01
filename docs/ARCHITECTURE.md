@@ -26,7 +26,8 @@ when it is asked for one. In CUDA builds on Linux all tests share one copy of th
 ## Kernels
 
 The [kernel map](reference/kernels.html) (open it in a browser) shows where the CUDA kernels live: one overview, and a
-chart with the source files for each part. `tests/test_kernel_map.py` fails when the map names a file that is gone or
+chart with the source files for each part. Its Platforms part shows what CUDA, Metal, Vulkan and the CPU share, and where
+an AMD backend would fit. `tests/test_kernel_map.py` fails when the map names a file that is gone or
 misses a folder with kernels.
 
 ```
@@ -64,9 +65,13 @@ is [AGENTS.md](../AGENTS.md#rules) rule 19 and the section after it.
 | `src/experts/tq3_expert_cache.hpp` (`MixedExpertCache`), `host_expert_tier.hpp` | not every expert fits on the GPU: banks of expert slots per layer, misses, prefetch; the tier keeps the rest in RAM | cache: ds41, glm5next, m3, nemochonk, qwen4exp; tier: ds41, nemochonk, qwen4exp | `mixed_expert_cache`, `expert_cache*`, `host_expert_tier`, `host_tier_cache` |
 | `src/experts/bank_owner.hpp` over `bank_loans.hpp` | bank memory is lent (an image, a growing conversation, a long prompt) and comes back; graphs that hold bank pointers are invalidated as part of it | ds41, nemochonk, qwen4exp | `bank_loans` |
 | `src/experts/routed_work.hpp` | a prompt window's tokens are sorted by expert and cut into grouped GEMM calls | ds41, nemochonk, qwen4exp | `routed-work` |
-| `src/experts/stacked_experts.hpp` | the file stores each projection as one stack of all experts | ds41, glm5next, m3, nemochonk | `glm_expert_bank` |
+| `src/experts/stacked_experts.hpp` | the file stores each projection as one stack of all experts | ds41, glm5next, m3, nemochonk | `glm_expert_bank`, `expert_load_into` |
+| `src/experts/moe_dump.hpp` | an expert quantiser needs the routed experts' inputs and routes (`TQLLM_DEBUG=moe_dump:A-B:DIR`) | nemochonk, qwen4exp | `moe_dump` |
 | `src/experts/moe_common.cuh`, `src/core/common_kernels.cuh` | routing functions, expert output sums; FP32 matvec, RMS norm, conversions, BF16 elementwise/gather/cache-write. Pick the function with your model's math; add one when none has it | moe_common: ds41, glm5next, m3, nemochonk, nemotron_h; common_kernels: every CUDA engine | `common-kernels-contract`, through the engines |
+| `src/core/radix_topk.cuh` | exact top-K for a sparse-attention indexer: threshold passes, then the kept indices in ascending order. The model keeps its scores and its NaN rule | ds41, nemochonk; qwen35 (prefix scan only); qwen4exp and muse (histogram updates via `qsa_select.cu`) | `common-kernels-contract`, `qsa_topk_rank`, `qwen4exp_qsa`, `muse-gpu` |
 | `src/formats/kv/qsa_select.cuh`, `kv_qsa.cuh` | attention with a trained indexer: block scores, top-k, gather, selected attention. The model gives a shape and indexer weights | qwen4exp; muse (selection and row gather) | `qsa_rules`, `qsa_*`, `qwen4exp_qsa`, `muse-gpu` |
+| `src/core/kv_names.hpp` | pure C++ KV side and pair canonicalization (`canonical_kv_side`, `canonical_kv_pair`, `canonical_kv_is_bf16`); each engine keeps its own format-mapping rules | core options, qwen4exp, muse, Metal qwen4 | `kv-names`, `engine_options`, `decode-rules` |
+| `src/formats/kv/kv_codecs.hpp`, `src/formats/kv/kv_info.hpp` | pure C++ KV codec/basis identity (`KvCodecs`) and minimal format descriptor (`KvFormatInfo`) for table-driven auto-KV | formats/kv, qwen4exp | `kv-policy`, `kv_registry`, `fn_kv_codecs` |
 | `src/kv/kv_store.hpp` | K/V of a new engine: device and host tiers, paged pool | ds41, glm5next, nemochonk, qwen35; qwen4exp uses its `KvMemory` | `kv_store`, `kv_host`, `kv_compact` |
 | `src/spec/token_sampling.hpp`, `gumbel_gpu.hpp` | sampling from the head's top 16; `gumbel_gpu` draws from the whole vocabulary on the GPU | most engines; `gumbel_gpu`: ds41, nemochonk | `sampling`, `gumbel_gpu` |
 | `src/spec/spec_runner.hpp` | a decode step drafts and verifies: stop rules, draft budget, the walk along the accepted drafts, output, position, statistics. The engine gives a `SpecRule` and hooks (draft, verify, commit); a batched step uses the parts per slot | ds41, inkling2, minimax, muse, nemochonk, qwen4exp (accept walk) | `spec-runner` |
@@ -112,7 +117,7 @@ Kernels that belong to one architecture are not waiting to be shared:
 
 ### Not shared yet
 
-- ds41, nemochonk and qwen35 each have a radix top-K for their indexer (#385).
+- qwen35 keeps its own radix top-K selector (`qwen35_qsa.cu`); from `radix_topk.cuh` it takes only the prefix scan.
 - The DFlash2 drafter and qwen4exp's per-layer / multi-slot graphs (`fn_graphs.hpp`, `fn_step_multi.cpp`) capture graphs without `graph_runner.hpp`; qwen35 and Inkling-2 use `graph_capture.hpp` directly.
 - K/V: muse, m3, gemma4, nanbeige4, nemotron_h and Inkling-2 allocate their own buffers; qwen4exp has its own buffers over
   `KvMemory`, and its own dense projection dispatch (`fn_checkpoint.hpp`).
@@ -219,8 +224,9 @@ Qwen4-35B-A3B carries QSA indexers: past 2,048 keys (CUDA; `--qsa-from N` raises
 blocks plus the recent keys (`src/formats/kv/`: block scores and radix top-k in `qsa_select.cu`, a component without
 model code: a model gives it a shape and its indexer weights; selected attention in `kv_qsa.cu`, the grouped prefill path
 in `kv_qsa_grp.cu`). The K/V format is BF16 or the quantized `qsa-q8` / `qsa-q8q4`, which the loader picks
-by itself for long contexts (`pick_auto_kv`); the MTP block keeps BF16 K/V. Old K/V pages move to host memory after a
-long prompt (`kv_host_keep`: 16384 positions kept on small cards, 32768 otherwise). On Metal the QSA kernels are
+by itself for long contexts (`fn_select_auto_kv`, backed by `kv_formats()` descriptors); the MTP block keeps BF16 K/V. Old K/V pages move to host memory after a
+long prompt (`kv_host_keep`: sized from post-bank free memory when every expert fits, else 16384 positions on small
+cards, 32768 / 65536 otherwise). On Metal the QSA kernels are
 `src/backends/metal/attention_qsa.hpp` (decode / verify) and `attention_qsa_pf.hpp` (prefill).
 
 ### Speculation: MTP and DFlash2

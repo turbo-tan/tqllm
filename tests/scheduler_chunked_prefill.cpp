@@ -99,13 +99,16 @@ struct MockConfig {
 
     int abort_count[4] = {};
     int first_hook_calls = 0;
+    std::atomic<bool> hold_decode{false};
+    std::atomic<int> export_calls{0};
+    std::atomic<bool> export_saw_busy_slot{false};
     std::vector<std::string> events;
     std::vector<int> continuations;
 };
 
 static MockConfig * g_cfg = nullptr;
 
-class MockChunkEngine final : public tqllm::Engine, public tqllm::Readouts, public tqllm::ChunkedPrefill {
+class MockChunkEngine final : public tqllm::Engine, public tqllm::Readouts, public tqllm::ChunkedPrefill, public tqllm::MongrelKvInjector {
 public:
     explicit MockChunkEngine(MockConfig & cfg) : cfg_(cfg), slot_(size_t(cfg.slots)) {}
 
@@ -113,6 +116,22 @@ public:
     uint32_t prefix_reuse(int, const std::vector<uint32_t> &) const override { return cfg_.forecast_calls-- > 0 ? cfg_.forecast : cfg_.forecast_later; }
     int64_t prompt_reused() const override { return begun_ ? cfg_.really_reused : -1; }
     tqllm::ChunkedPrefill * chunked_prefill() override { return cfg_.chunked_enabled ? this : nullptr; }
+    tqllm::MongrelKvInjector * mongrel_kv_injector() override { return this; }
+    std::string inject_mongrel_kv(int, const tqllm::MongrelKvVerifiedPage &) override { return {}; }
+    void clear_mongrel_kv(int) noexcept override {}
+    std::string export_mongrel_kv(int slot, const std::vector<uint32_t> & tokens,
+                                  const tqllm::MongrelKvExportOptions &, std::vector<uint8_t> & out_bytes) override {
+        if (slot < 0 || slot >= int(slot_.size())) return "invalid slot";
+        for (const auto & st : slot_) {
+            if (st.pf_active || !st.done) {
+                cfg_.export_saw_busy_slot.store(true, std::memory_order_relaxed);
+                return "export ran while a slot was active";
+            }
+        }
+        cfg_.export_calls.fetch_add(1, std::memory_order_relaxed);
+        out_bytes.assign(tokens.size(), 0x42u);
+        return {};
+    }
     int slots() const override { return cfg_.slots; }
     void select_slot(int s) override { cur_ = s; if (cfg_.on_select) cfg_.on_select(s); }
     void set_continuation(int phase) override {
@@ -225,6 +244,10 @@ public:
             cfg_.events.push_back("D" + std::to_string(cur_));
         }
         if (cfg_.on_decode_step) cfg_.on_decode_step(cur_);
+        if (cfg_.hold_decode.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+            return true;
+        }
         st.tok = (st.tok + 1u) % 26u;
         st.out.push_back(st.tok);
         if (st.out.size() >= st.count) {
@@ -1498,6 +1521,74 @@ int main() {
         std::lock_guard<std::mutex> lk(mu);
         check(std::count(order.begin(), order.end(), 'B') == 3, "test 20: one try beside two, one beside one, one alone");
         check(order.back() == 'L', "test 20: the later prompt does not overtake it between two chunks");
+    }
+
+    // Test 21: MongrelKV export via Scheduler::try_on_engine_idle must reject (busy/409) when slot 0 is
+    // actively decoding or held for a thinking-budget continuation, leaving slot 0 intact, and succeed once idle.
+    {
+        MockConfig cfg;
+        cfg.slots = 2;
+        cfg.hold_decode.store(true, std::memory_order_release);
+        g_cfg = &cfg;
+        std::promise<void> in_decode;
+        std::atomic<bool> signalled{false};
+        cfg.on_decode_step = [&](int slot) {
+            if (slot == 0 && !signalled.exchange(true, std::memory_order_acq_rel)) {
+                in_decode.set_value();
+            }
+        };
+        tqllm::Model model("scheduler-chunked.fixture", "", 1024, 2);
+        tqserve::Scheduler sched(tok, model, 1024);
+
+        auto req0 = start(sched, request(4, 1, 4));
+        in_decode.get_future().wait();
+
+        // While slot 0 is actively decoding, try_on_engine_idle must refuse without touching slot 0.
+        bool cb_ran = false;
+        std::vector<uint8_t> wire;
+        std::string eerr;
+        const bool busy_ran = sched.try_on_engine_idle([&](tqllm::Model & m) {
+            cb_ran = true;
+            eerr = m.export_mongrel_kv(0, {1, 2, 3}, tqllm::MongrelKvExportOptions{}, wire);
+        });
+        check(!busy_ran, "test 21: try_on_engine_idle must return false while slot 0 is busy");
+        check(!cb_ran, "test 21: busy export callback must not run");
+        check(cfg.export_calls.load() == 0, "test 21: export_mongrel_kv must not run while slot 0 is busy");
+        check(!cfg.export_saw_busy_slot.load(), "test 21: export must never observe a live slot");
+
+        // Release slot 0 and verify it completes cleanly without corruption.
+        cfg.hold_decode.store(false, std::memory_order_release);
+        const auto res0 = req0.get();
+        check(res0.error.empty() && res0.completion_tokens == 4,
+              "test 21: live slot 0 request must complete intact after rejected export");
+
+        // While a slot is held for a thinking-budget continuation, export must also be rejected.
+        {
+            auto chat = request(4, 2, 2);
+            tqserve::Scheduler::BudgetScope scope(&sched, chat);
+            auto think = chat;
+            think.continuation = 1;
+            check(sched.submit(think).error.empty(), "test 21: thinking phase completes and holds slot");
+            bool held_cb = false;
+            const bool held_ran = sched.try_on_engine_idle([&](tqllm::Model &) { held_cb = true; });
+            check(!held_ran && !held_cb, "test 21: try_on_engine_idle must return false while a slot is held");
+        }
+
+        // Once all slots are idle, try_on_engine_idle succeeds and runs export_mongrel_kv cleanly.
+        bool idle_cb = false;
+        const bool idle_ran = sched.try_on_engine_idle([&](tqllm::Model & m) {
+            idle_cb = true;
+            eerr = m.export_mongrel_kv(0, {1, 2, 3}, tqllm::MongrelKvExportOptions{}, wire);
+        });
+        check(idle_ran && idle_cb, "test 21: try_on_engine_idle must succeed once all slots are idle");
+        check(!cfg.export_saw_busy_slot.load(), "test 21: idle export must never observe a busy slot");
+#if TQLLM_ENABLE_MONGRELKV
+        check(eerr.empty() && cfg.export_calls.load() == 1 && wire.size() == 3u,
+              "test 21: idle export_mongrel_kv succeeded with expected payload");
+#else
+        check(eerr.find("mongrel_kv_disabled") != std::string::npos && cfg.export_calls.load() == 0,
+              "test 21: TQLLM_MONGRELKV=OFF reports disabled cleanly");
+#endif
     }
 
     std::filesystem::remove_all(dir);

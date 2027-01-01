@@ -772,12 +772,21 @@ void Ds41Cuda::attention_output_at(const Ds41Layer &w, const float *freq, int po
         }
     } else {
         bool fused_slices = false;
-        if (!any_a8_oa && !att_is_half_fp8 && n > 1 && all_quant_oa && n <= oa_max_mv &&
-            size_t(n) * size_t(heads) * size_t(D) <= input_half_elems &&
-            w.oa.groups[0].fmt->grouped_slices_matvec_f32_supported(w.oa.groups.data(), groups)) {
-            if (reference_quant) ds41_fp8_round_to_half(att, input_half, n * groups, width, s());
-            else common::f32_to_half(att, input_half, n * heads * D, s());
-            fused_slices = w.oa.groups[0].fmt->grouped_slices_matvec_f32(w.oa.groups.data(), groups, input_half, mid, n, s());
+        if (all_quant_oa && n > 0 && n <= oa_max_mv) {
+            if (const WeightFormat *fmt = oa_grouped_a8_fmt(w, n)) {
+                if (reference_quant) ds41_fp8_round(att, n * groups, width, s());
+                const size_t need = fmt->grouped_slices_a8_workspace_bytes(w.oa.groups.data(), groups, n);
+                void *ws = a8_ws_or_null(a8_dense_ws, a8_dense_ws_bytes, need, s());
+                fused_slices = fmt->grouped_slices_project_a8(w.oa.groups.data(), groups, att, mid,
+                                                              A8OutMode::F32, n, s(), ws);
+                if (!fused_slices)
+                    throw std::logic_error("deepseek41: grouped A8 attention output projection unexpectedly unsupported");
+            } else if (!any_a8_oa && n > 1 && size_t(n) * size_t(heads) * size_t(D) <= input_half_elems &&
+                       w.oa.groups[0].fmt->grouped_slices_matvec_f32_supported(w.oa.groups.data(), groups)) {
+                if (reference_quant) ds41_fp8_round_to_half(att, input_half, n * groups, width, s());
+                else common::f32_to_half(att, input_half, n * heads * D, s());
+                fused_slices = w.oa.groups[0].fmt->grouped_slices_matvec_f32(w.oa.groups.data(), groups, input_half, mid, n, s());
+            }
         }
         if (!fused_slices) {
             if (reference_quant) ds41_fp8_round(att, n * groups, width, s());
@@ -988,6 +997,58 @@ void Ds41Cuda::project_experts_a8(int local_layer, const Mat &g, const Mat &u, c
     d.fmt->expert_down_a8(d, H, expert_act, gu_routes, {out_b}, /*bf16=*/true, s(),
                           a8_ws_or_null(a8_exp_act_ws, a8_exp_act_ws_bytes, dn_act_b, s()),
                           a8_ws_or_null(a8_exp_extra_ws, a8_exp_extra_ws_bytes, dn_ex_b, s()));
+}
+
+Ds41VerifyDedupCounts Ds41Cuda::upload_a8_verify_dedup(const int *slots, const uint8_t *missed, int n) {
+    static_assert(2u + size_t(kDs41VerifyDedupStride) <= 2u * size_t(kDs41VerifyDedupStride));
+    const int K = cfg.n_experts_used;
+    if (!pinned_dmap || !verify_dmap || n <= 0 || K <= 0 || n > chunk)
+        throw std::logic_error("deepseek41: A8 verify dedup batch exceeds verify_dmap capacity");
+    const Ds41VerifyDedupCounts dp = ds41_fill_a8_verify_dedup_maps(slots, missed, n, K, pinned_dmap);
+    if (dp.gu_ints > 0) {
+        const size_t total_asg = size_t(n) * size_t(K);
+        ds41_check(cudaMemcpyAsync(verify_dmap, pinned_dmap, (2u * total_asg + dp.gu_ints) * sizeof(int),
+                                  cudaMemcpyHostToDevice, s()), "uploading A8 verify dedup maps");
+    }
+    return dp;
+}
+
+void Ds41Cuda::project_a8_verify_phase(int local_layer, const Mat &g, const Mat &u, const Mat &d, int n,
+                                       float limit, const A8Act *pre_shared, const Ds41VerifyDedupCounts &dp,
+                                       bool miss_phase) {
+    const int groups = miss_phase ? dp.miss_groups : dp.hit_groups;
+    if (groups <= 0) return;
+    const int K = cfg.n_experts_used;
+    const int total_asg = n * K;
+    const int *d_slots = verify_dmap + (miss_phase ? size_t(total_asg) : size_t(0));
+    const int *d_dedup = verify_dmap + 2u * size_t(total_asg) +
+                         (miss_phase ? size_t(dp.hit_groups) * size_t(kDs41VerifyDedupStride) : size_t(0));
+    const A8ExpertRoutes routes{d_slots, nullptr, nullptr, n, K, 0, 0, d_dedup, groups};
+    project_experts_a8(local_layer, g, u, d, x, routes, total_asg, limit, down_b, pre_shared);
+}
+
+void Ds41Cuda::run_verify_a8_dedup(int local_layer, const Mat &g, const Mat &u, const Mat &d,
+                                   const std::vector<int> &slots, int n, float limit) {
+    const int total_asg = n * cfg.n_experts_used;
+    if (int(slots.size()) != total_asg)
+        throw std::logic_error("deepseek41: verify A8 dedup slots size mismatch");
+    const auto &missed = bank->last_missed();
+    const bool have_missed = (missed.size() == slots.size());
+    const Ds41VerifyDedupCounts dp = upload_a8_verify_dedup(slots.data(), have_missed ? missed.data() : nullptr, n);
+    if (dp.hit_asgs + dp.miss_asgs != total_asg)
+        throw std::logic_error("deepseek41: verify A8 dedup plan does not cover every assignment");
+    const A8Act ver_sa = cfg.n_expert_shared ? pre_shared_moe_a8(local_layer, n) : A8Act{};
+    const A8Act *ver_psa = ver_sa.q ? &ver_sa : nullptr;
+    if (dp.hit_groups > 0 && dp.miss_groups > 0) {
+        project_a8_verify_phase(local_layer, g, u, d, n, limit, ver_psa, dp, /*miss_phase=*/false);
+        bank->wait_misses();
+        lap(Ds41Prof::load);
+        project_a8_verify_phase(local_layer, g, u, d, n, limit, ver_psa, dp, /*miss_phase=*/true);
+    } else {
+        if (!have_missed || dp.miss_groups > 0) bank->wait_misses();
+        lap(Ds41Prof::load);
+        project_a8_verify_phase(local_layer, g, u, d, n, limit, ver_psa, dp, /*miss_phase=*/dp.hit_groups == 0);
+    }
 }
 
 void Ds41Cuda::project_experts(int local_layer, const Mat &g, const Mat &u, const Mat &d,
@@ -1399,7 +1460,7 @@ uint32_t Ds41Cuda::forward(const uint32_t *ids, int pos, int n, bool sample, flo
     };
     auto sublayer = [&](const Ds41Mhc &mhc, auto compute) {
         // Only a raw FP32 matvec needs neither the main stream's format scratch nor its BLAS handle.
-        const bool overlap = decode && mhc.raw_f32();
+        const bool overlap = decode && mhc_stream && mhc.raw_f32();
         prepare_into(mhc, h, pre, x, mix, post, comb, n, overlap, n == 1 ? expert_input : nullptr);
         compute();
         if (overlap) ds41_check(cudaStreamWaitEvent(s(), mhc_done.get(), 0), "waiting for mHC mixes");
@@ -1411,7 +1472,8 @@ uint32_t Ds41Cuda::forward(const uint32_t *ids, int pos, int n, bool sample, flo
                              build_window_image_mask(pf_session.images, pos, n, img_mask);
         if (pos == 0) history.clear();
         if (lo == 0) {
-            pending_async_promotes.clear();
+            if (decode) drop_unresolved_async_promotes();
+            else pending_async_promotes.clear();
             gate.check();
             if (has_img) {
                 std::vector<int64_t> rows(static_cast<size_t>(n));
@@ -1626,9 +1688,33 @@ void Ds41Cuda::verify_shared_expert(const Ds41Layer &w, int layer, int n, const 
     }
 }
 
+bool Ds41Cuda::can_graph_oa(const Ds41Layer &w, int n, const int *group_map) const {
+    auto mv_ok = [this, n](const Mat &m) {
+        if (!m.fmt) return true;
+        if (m.fmt->has_a8()) return a8_dense_ws_fits(m, n, a8_dense_ws, a8_dense_ws_bytes);
+        return n <= m.fmt->max_matvec_cols();
+    };
+    if (cfg.o_groups == 1) return mv_ok(w.oa.mat);
+    if (const WeightFormat *fmt = oa_grouped_a8_fmt(w, n)) {
+        return a8_ws_fits(a8_dense_ws, a8_dense_ws_bytes,
+                          fmt->grouped_slices_a8_workspace_bytes(w.oa.groups.data(), cfg.o_groups, n));
+    }
+    const bool grouped_ok = group_map && w.oa.mat.fmt &&
+                            w.oa.mat.cols == cfg.n_heads * cfg.head_dim / cfg.o_groups &&
+                            (n == 1 || n <= w.oa.mat.fmt->max_matvec_cols()) &&
+                            size_t(n) * size_t(cfg.n_heads) * size_t(cfg.head_dim) <= input_half_elems &&
+                            w.oa.mat.fmt->grouped_matvec_f32_supported(w.oa.mat, cfg.o_groups, cfg.o_lora_rank,
+                                                                       input_half, o_mid, group_map);
+    if (!grouped_ok) {
+        for (int g = 0; g < cfg.o_groups; ++g)
+            if (!mv_ok(w.oa.groups[size_t(g)])) return false;
+    }
+    return true;
+}
+
 bool Ds41Cuda::can_graph_decode_layer(const Ds41Layer &w, int layer, int pos) const {
     if (decode_graphs_disabled() || !compact_ckv || !reference_quant || w.float_experts[0].p ||
-        prof.on || route_trace.on || !has_mma_m16n8() || !bank || !d_pos || !pinned_pos)
+        prof.on || route_trace.on || !has_bf16() || !bank || !d_pos || !pinned_pos)
         return false;
     if (!attn_split_buf || attn_splits < 2 || attn_splits > 32 || cfg.head_dim != 512 || cfg.n_heads < 16 ||
         cfg.sliding_window <= 0 || ring_rows < cfg.sliding_window || ring_rows > INT_MAX / 2)
@@ -1657,18 +1743,7 @@ bool Ds41Cuda::can_graph_decode_layer(const Ds41Layer &w, int layer, int pos) co
         return false;
     if (!mv_ok(w.qa.mat) || !mv_ok(w.qb.mat) || !mv_ok(w.kv.mat) || !mv_ok(w.ob.mat) || !mv_ok(w.router.mat))
         return false;
-    if (cfg.o_groups == 1 && !mv_ok(w.oa.mat)) return false;
-    if (cfg.o_groups > 1) {
-        const bool grouped_ok = o_group_ids && w.oa.mat.fmt &&
-                                w.oa.mat.cols == cfg.n_heads * cfg.head_dim / cfg.o_groups &&
-                                size_t(cfg.n_heads) * size_t(cfg.head_dim) <= input_half_elems &&
-                                w.oa.mat.fmt->grouped_matvec_f32_supported(w.oa.mat, cfg.o_groups, cfg.o_lora_rank,
-                                                                           input_half, o_mid, o_group_ids);
-        if (!grouped_ok) {
-            for (int g = 0; g < cfg.o_groups; ++g)
-                if (!mv_ok(w.oa.groups[size_t(g)])) return false;
-        }
-    }
+    if (!can_graph_oa(w, 1, o_group_ids)) return false;
     if (cfg.is_kv_source(layer)) {
         if (!mv_ok(w.compressor.mat) || !mv_ok(w.ik.mat)) return false;
         if (cfg.compress_ratios[layer] == 2 && !mv_ok(w.compressor_gate.mat)) return false;
@@ -1683,7 +1758,7 @@ bool Ds41Cuda::can_graph_decode_layer(const Ds41Layer &w, int layer, int pos) co
 bool Ds41Cuda::can_graph_verify_layer(const Ds41Layer &w, int layer, int pos, int n) const {
     if (n < 2 || n > kDs41VerifyMax || n > chunk || n > index_group) return false;
     if (decode_graphs_disabled() || !compact_ckv || !reference_quant || w.float_experts[0].p ||
-        prof.on || route_trace.on || !has_mma_m16n8() || !bank || !d_pos || !pinned_pos)
+        prof.on || route_trace.on || !has_bf16() || !bank || !d_pos || !pinned_pos)
         return false;
     const int v_splits = (attn_splits > 0 && size_t(n) * size_t(attn_splits) <= size_t(attn_split_cap))
                              ? attn_splits
@@ -1715,19 +1790,7 @@ bool Ds41Cuda::can_graph_verify_layer(const Ds41Layer &w, int layer, int pos, in
         return false;
     if (!mv_ok(w.qa.mat) || !mv_ok(w.qb.mat) || !mv_ok(w.kv.mat) || !mv_ok(w.ob.mat) || !mv_ok(w.router.mat))
         return false;
-    if (cfg.o_groups == 1 && !mv_ok(w.oa.mat)) return false;
-    if (cfg.o_groups > 1) {
-        const bool grouped_ok = o_group_dmaps[size_t(n)] && w.oa.mat.fmt &&
-                                w.oa.mat.cols == cfg.n_heads * cfg.head_dim / cfg.o_groups &&
-                                n <= w.oa.mat.fmt->max_matvec_cols() &&
-                                size_t(n) * size_t(cfg.n_heads) * size_t(cfg.head_dim) <= input_half_elems &&
-                                w.oa.mat.fmt->grouped_matvec_f32_supported(w.oa.mat, cfg.o_groups, cfg.o_lora_rank,
-                                                                           input_half, o_mid, o_group_dmaps[size_t(n)]);
-        if (!grouped_ok) {
-            for (int g = 0; g < cfg.o_groups; ++g)
-                if (!mv_ok(w.oa.groups[size_t(g)])) return false;
-        }
-    }
+    if (!can_graph_oa(w, n, o_group_dmaps[size_t(n)])) return false;
     if (cfg.is_kv_source(layer)) {
         const int ratio = cfg.compress_ratios[layer];
         if (ratio != 1 && ratio != 2) return false;

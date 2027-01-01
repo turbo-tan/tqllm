@@ -219,6 +219,7 @@ bool WeightFormat::expert_gemm_gateup(const Mat & g, const Mat & u, const __half
     const int id = u4h_id();
     if (id != 1 && id != 4 && id != 5 && id != 6 && id != 7 && id != 10 && id != 13 && id != 14 && id != 15 && id != 18) return false;
     if (g.fmt != u.fmt || g.cols != u.cols || g.rows != u.rows) return false;
+    if (id == 14 && g.cols % 128) return false;  // IQ4_NL banks of 64-column multiples: gate and up run separately
     if (!tqllm::has_mma_m16n8()) return false;  // Volta: gate and up through k_expert_gemm (volta_expert.cu)
     tqllm_cuda::k_expert_gemm_gateup(id, static_cast<const uint8_t *>(g.p), g.aux, static_cast<const uint8_t *>(u.p), u.aux, x, y, rows, g.cols,
                                      counts, groups, capacity, experts, topk, s);

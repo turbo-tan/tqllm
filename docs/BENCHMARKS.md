@@ -52,6 +52,23 @@ External comparisons list exact cache and KV settings and report both winning an
 
 - `2x 3090 --split layer` (12-prompt AuteDev): `UD-Q4_K_XL` DFlash2 Q8 **`17.013s`** / MTP d6 **`17.473s`** vs `alesha` `18.658s` / `Strata 0.1.77` `20.071s`; `UD-Q8_K_XL` DFlash2 Q8 **`24.668s`** (`12/12` pass) / MTP d6 **`24.878s`** vs `Strata 0.1.77` `38.900s` (**1.58x**).
 
+### Writing speed in long chats (3.9.0)
+
+One RTX 3090, `UD-IQ4_XS`, `--context 262144 --qsa-from 4096 --exact on`, one user, greedy, thinking off. The three code and three
+prose prompts of the `short` suite, up to 512 tokens per answer, asked after 0 to 128K tokens of made-up notes. Decode tok/s, median
+of 3 prompts x 2 server starts; reading the notes is not included.
+
+| Tokens in the chat | Code, default drafter (DFlash2) | Code, `MTP1207` | Prose, default drafter | Prose, `MTP1207` |
+|---|---|---|---|---|
+| short | 503.4 | 426.4 | 295.2 | 287.0 |
+| 8K | 459.8 | 345.1 | 253.6 | 247.7 |
+| 32K | 437.9 | 342.3 | 244.2 | 250.4 |
+| 64K | 438.4 | 348.4 | 245.6 | 241.0 |
+| 128K | 397.1 | 340.1 | 221.6 | 239.2 |
+
+The server chooses the K/V format by free memory: `bf16` with DFlash2, `qsa-q8` with `MTP1207` here. So the columns compare two
+complete setups, not only two drafters. Other text in the chat gives other speeds.
+
 ### 1x Tesla V100 16 GB (`sm_70`) & 1x RTX 5060 Ti 16 GB (`sm_120`)
 
 - **Tesla V100 (`sm_70`):** `tqLLM 3.0.0` (`UD-IQ4_XS + MTP1207 d5 --exact on`, `1/1` unique SHA) vs coherent `2.0.0` `TQ_XS` (`2.0.0` `UD-IQ4_XS` garbled + OOMed): `mt_bench` `0.19s | 144.4 | 2.95s` (`2.07x+` dec), `translation` `0.27s | 162.2 | 2.73s`, `code` `0.22s | 200.7 | 2.21s`, `math_reasoning` `0.31s | 237.1 | 1.99s` (**2.97x** dec / **2.59x** wall), `ctx131072` `31.97s | 127.8 | 33.96s` (**2.10x** dec / **1.89x** wall). Beats `Strata ead3842d1` (`--kv int8 --mtp-q4 all --spec 4`) on all 4 short tasks, `five_q:longdoc`, and `ctx131072`; trails by 4-17% on `ctx2k` / `ctx8k_pp` / `ctx8k_gen`. `100%` `d0 == d5` SHA parity across `UD-IQ4_XS`, `TQ_XS`, `UD-Q8_K_XL`, and `TQT-v2` (including `ctx8k_gen`).

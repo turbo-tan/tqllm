@@ -41,11 +41,11 @@ static bool run(int rows, int cols) {
             for (int grp = 0; grp < 8; ++grp) {
                 const uint8_t sc = uint8_t(0x28 + rng() % 0x30);  // E4M3 0.125 .. 16
                 blk[4 + grp] = char(sc);
-                const float d = e4m3_to_float(sc) * g;
+                const float d = e4m3_to_float(sc);
                 for (int i = 0; i < 8; ++i) {
                     const uint8_t q = uint8_t(rng()); blk[12 + grp * 8 + i] = char(q);
                     float * o = &w[size_t(r) * cols + size_t(b) * 128 + grp * 16 + 2 * i];
-                    o[0] = kE2M1[q & 15] * d; o[1] = kE2M1[q >> 4] * d;
+                    o[0] = (kE2M1[q & 15] * d) * g; o[1] = (kE2M1[q >> 4] * d) * g;
                 }
             }
         }

@@ -49,7 +49,7 @@ tqserve --model models/gemma-4-E2B-it-Q8_0.gguf --context 8192 --port 8086
 | Several users | no, `--np 1` only |
 | Drafting (`-md`, `--mtp`) | no |
 | Images and audio | no, also not with an `mmproj` file |
-| Reasoning | the server does not split Gemma's thinking channel from the answer; leave `--reasoning` off |
+| Reasoning | off by default, as in Gemma's own template. On for the server with `--reasoning on` or `--reasoning-effort high`, for one request with `"chat_template_kwargs": {"enable_thinking": true}`. The thoughts arrive in `reasoning_content`, the answer in `content`, whole and streamed |
 | Tool calls | the template passes tools to the model, but the server does not turn Gemma's call format into `tool_calls` |
 | Two GPUs | no |
 

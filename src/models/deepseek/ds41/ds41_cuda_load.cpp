@@ -141,7 +141,10 @@ Ds41Cuda::Ds41Cuda(const GgufFile &g, Ds41Config config, uint32_t ctx, LayerRang
       incoming(ds41_cut(cfg, lo)), outgoing(ds41_cut(cfg, hi)),
       index_group(std::min(chunk, kDs41IndexGroup)),
       sm_count(std::max(1, device_caps().sm_count)),
-      attn_splits(ds41_attn_splits(cfg.n_heads, sm_count, compact_ckv && has_mma_m16n8())) {
+      attn_splits(ds41_attn_splits(
+          cfg.n_heads, sm_count,
+          ds41_tc_attn_eligible(compact_ckv, cfg.head_dim, cfg.n_heads, cfg.sliding_window, ring_rows,
+                                has_mma_m16n8() || has_bf16()))) {
     eos_id = uint32_t(g.num("tokenizer.ggml.eos_token_id", 1));
     if (eos_id >= vocab()) throw std::invalid_argument("deepseek41: invalid EOS token");
     default_suffix_draft = ds41_parse_suffix_draft_env(std::getenv("TQLLM_DS41_SUFFIX_DRAFT"));
@@ -219,7 +222,8 @@ Ds41Cuda::Ds41Cuda(const GgufFile &g, Ds41Config config, uint32_t ctx, LayerRang
     if (cublasSetStream(blas.get(), s()) != CUBLAS_STATUS_SUCCESS)
         throw std::runtime_error("deepseek41: binding cuBLAS stream failed");
     load_weights(g);
-    if (std::any_of(local.begin(), local.end(), [](const Ds41Layer &w) { return w.attn.raw_f32() || w.ffn.raw_f32(); })) {
+    if (tqllm::has_graph_side_branches() &&
+        std::any_of(local.begin(), local.end(), [](const Ds41Layer &w) { return w.attn.raw_f32() || w.ffn.raw_f32(); })) {
         make_stream(mhc_stream, "creating mHC CUDA stream");
         make_event(mhc_ready, "creating mHC ready event");
         make_event(mhc_done, "creating mHC done event");
@@ -263,7 +267,7 @@ Ds41Cuda::Ds41Cuda(const GgufFile &g, Ds41Config config, uint32_t ctx, LayerRang
                 uint64_t(initial_host_avail), uint64_t(host_ram_bytes()),
                 target_vram.routed_expert_bytes, target_vram.routed_expert_bytes,
                 /*local_ranks=*/1, /*world_ranks=*/1, min_bytes,
-                ds41_parse_host_tier_env(std::getenv("TQLLM_HOST_TIER")), is_wsl(),
+                read_host_tier_env("deepseek41"), is_wsl(),
                 HostTierCpuExec::default_threads() > 0, uint64_t(engram.cache_bytes()),
                 ds41_os_direct_io_supported());
             const bool model_exceeds_ram =
@@ -826,7 +830,7 @@ void Ds41Cuda::setup_experts(const GgufFile &g, size_t budget, size_t keep_free)
     }
     if (tier_cand) {
         const size_t min_bytes = host_tier_min_blocks * max_slot_b;
-        const auto env = ds41_parse_host_tier_env(std::getenv("TQLLM_HOST_TIER"));
+        const auto env = read_host_tier_env("deepseek41");
         const bool model_exceeds_ram =
             host_ram_bytes() > 0 && std::max(model_all_experts_b, host_tier_model_total_b) > host_ram_bytes();
         double rank_tier_weight = 0.0, total_tier_weight = 0.0;
@@ -1239,6 +1243,26 @@ int Ds41Cuda::host_tier_layer_max_miss(int local_layer) const {
     return int(std::max<size_t>(size_t(cfg.n_experts_used), cls_blocks / (host_tier_copy_back ? 2u : 1u)));
 }
 
+bool Ds41Cuda::host_tier_can_attach_now() const noexcept {
+    if (unusable.load(std::memory_order_acquire) || !host_tier || !bank || !host_tier_fitted_once) return false;
+    const int before = host_tier->attached_chunks();
+    const int cap = host_tier_target_chunks;
+    if (cap <= 0 || before >= cap || host_tier_min_viable_chunks > cap) return false;
+    const uint64_t chunk_b = uint64_t(host_tier->chunk_bytes());
+    const uint64_t local_ranks = uint64_t(std::max(1, tp ? tp->local_ranks() : 1));
+    const uint64_t fit_need = uint64_t(host_tier_plan.reserve_bytes) +
+                              ds41_host_tier_fit_margin(chunk_b, local_ranks, /*lazy_host_b=*/0u, /*first_fit=*/false);
+    uint64_t avail_b = 0;
+    try {
+        avail_b = uint64_t(host_available_ram_bytes());
+    } catch (...) {
+        return false;
+    }
+    return ds41_host_tier_attach_chunks(before, cap, host_tier_min_viable_chunks,
+                                        avail_b, fit_need, chunk_b,
+                                        /*first_fit=*/false, int(local_ranks)) > 0;
+}
+
 void Ds41Cuda::fit_host_tier_for_request(size_t extra_host_need) {
     // Allow initial attach on first request; afterwards only detach under pressure on request paths
     // (re-attaching happens from drain_idle() to avoid synchronous cudaMallocHost spikes per request).
@@ -1271,7 +1295,11 @@ void Ds41Cuda::fit_host_tier(size_t extra_host_need, bool allow_reattach, int ma
         : 0;
     const bool want_attach = target_add > 0;
     host_tier_fitted_once = true;
-    if (!want_detach && !want_attach) return;
+    if (!want_detach && !want_attach) {
+        if ((first_fit || allow_reattach) && before < cap_chunks)
+            host_tier_reattach_block = Ds41HostTierBlock::Ram;
+        return;
+    }
     // Calibrate CPU/DDR/PCIe once BEFORE cudaMallocHost pins tens of GiB of host RAM so kernel page
     // compaction / reclaim never skews the measurement or gets pushed into swap by temporary probe buffers.
     if (want_attach && !cpu_lane_calibrated) calibrate_cpu_lane_once();
@@ -1332,6 +1360,8 @@ void Ds41Cuda::fit_host_tier(size_t extra_host_need, bool allow_reattach, int ma
         host_tier_detach_all(*host_tier, host_tier_chunks);
         host_tier_enabled_in_bank = false;
         host_tier_copy_back = false;
+        host_tier_reattach_block = (vram_stopped || alloc_failed) ? Ds41HostTierBlock::Resource
+                                                                  : Ds41HostTierBlock::Ram;
         host_tier_discard_pages->store(false, std::memory_order_relaxed);
         if (before > 0) {
             std::fprintf(stderr, "deepseek41: layers %d..%d, pinned host expert tier detached under RAM pressure (%.1f GiB reserve)\n",
@@ -1357,9 +1387,12 @@ void Ds41Cuda::fit_host_tier(size_t extra_host_need, bool allow_reattach, int ma
     }
     if (first_fit && local_ranks > 1) {
         // On multi-GPU, anchor steady-state re-attach ceiling to the coordinated startup attachment count so
-        // uncoordinated drain_idle() calls never race across peer ranks or push host RAM into swap.
+        // serialized drain_idle() recovery stays within each rank's fair startup RAM share.
         host_tier_target_chunks = now;
     }
+    host_tier_reattach_block = ds41_host_tier_reattach_block(
+        now, host_tier_target_chunks, now - before, target_add,
+        first_fit, ram_stopped, vram_stopped || alloc_failed);
     const size_t attached_bytes = size_t(now) * host_tier->chunk_bytes();
     const auto cov = host_tier->effective_coverage(host_tier_total_experts_b, host_tier_vram_bank_b);
     const Ds41HostTierMode mode = ds41_host_tier_mode(attached_bytes, cov.total_bytes, cov.vram_bytes);
@@ -1408,6 +1441,7 @@ void Ds41Cuda::shrink_host_rows() {
     if (host_rows.capacity() > keep * 2) {
         host_rows.resize(keep);
         host_rows.shrink_to_fit();
+        notify_memory_released(/*freed_resource=*/true);
     }
 }
 
@@ -1507,7 +1541,7 @@ void Ds41Cuda::allocate_state() {
     const int H = cfg.hidden, hc = cfg.hc_mult, D = cfg.head_dim, heads = cfg.n_heads;
     const int index_d = cfg.indexer_head_dim, index_h = cfg.indexer_heads;
     const int F = cfg.ff_exp, Fsh = F * cfg.n_expert_shared, assign = chunk * cfg.n_experts_used;
-    kv_memory = make_cuda_kv_memory(s());
+    kv_memory = make_kv_memory(s());
     swa.init(*kv_memory, hi - lo, ring_rows, swa_row_bytes);
     // Allocated here, not on first use: every rank of a split must agree on which rewinds are possible.
     // Also allocate when YOCO prefill can prune SWA rows even if the ring itself never wraps (`ring_rows == capacity`).
@@ -1549,8 +1583,10 @@ void Ds41Cuda::allocate_state() {
     h = alloc(size_t(chunk) * hc * H);
     pre = alloc(chunk * hc); post = alloc(chunk * hc); comb = alloc(chunk * hc * hc); mix = alloc(chunk * hc * (2 + hc));
     const int mhc_rows = hc * (2 + hc);
-    mhc_split_cap = size_t(mhc_rows) * 16u * size_t(kDs41VerifyMax);
-    mhc_split_buf = alloc(mhc_split_cap);
+    if (mhc_stream) {
+        mhc_split_cap = size_t(mhc_rows) * 16u * size_t(kDs41VerifyMax);
+        mhc_split_buf = alloc(mhc_split_cap);
+    }
     main_split_cap = size_t(std::max({cfg.n_experts, mhc_rows, cfg.indexer_heads, 64})) * 16u * size_t(kDs41VerifyMax);
     main_split_buf = alloc(main_split_cap);
     x = alloc(size_t(chunk) * H); y = alloc(size_t(chunk) * H);
@@ -1632,6 +1668,9 @@ void Ds41Cuda::allocate_state() {
                             &w.shared_gate.mat, &w.shared_up.mat, &w.shared_down.mat})
             consider_dense(*m);
         for (const Mat &gm : w.oa.groups) consider_dense(gm);
+        if (const WeightFormat *fmt = oa_grouped_a8_fmt(w))
+            a8_dense_ws_bytes = std::max(
+                a8_dense_ws_bytes, fmt->grouped_slices_a8_workspace_bytes(w.oa.groups.data(), cfg.o_groups, dense_a8_n));
     }
     if (cfg.n_experts > 0 && cfg.hidden >= 1024 && cfg.ff_exp >= 1024)
         dequant = std::max(dequant, size_t(cfg.hidden) * size_t(cfg.ff_exp));
@@ -1848,7 +1887,7 @@ std::unique_ptr<Engine> make_ds41_engine(const GgufFile &g, Ds41Config cfg, uint
                                         size_t keep_free, size_t *planned_experts, bool prompt_reuse,
                                         size_t host_avail, const std::string &draft_model, bool dspark_cpu_experts,
                                         int prefill_int8) {
-    require_mma("DeepSeek-V4.1 (CUDA engine)");
+    require_bf16("DeepSeek-V4.1");
     ds41_validate_schema(g, cfg);
     const double limit = g.num("deepseek41.context_length", 1048576);
     if (!context || context > limit || context > 1048576 || range.lo >= range.hi || range.hi > uint32_t(cfg.n_layer))

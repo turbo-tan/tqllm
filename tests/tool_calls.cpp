@@ -3,6 +3,7 @@
 #include "session.hpp"
 
 #include <cstdio>
+#include <set>
 #include <string>
 
 int main() {
@@ -26,6 +27,22 @@ int main() {
         const auto req = history(R"({"mode":"read","id":e})");
         expect(req.ok && req.prompt_text.find("<function=lookup>\n</function>\n</tool_call>") != std::string::npos,
                "malformed historical arguments render an empty function block");
+    }
+    {   // clients pair calls and results by id over the whole chat: two answers with the same call must not share an id
+        tqserve::DecodeResult r;
+        r.tool_calls = {{"ls", "{}"}, {"ls", "{}"}};
+        std::set<std::string> ids;
+        const auto collect = [&](const tqllm::Json & message) {
+            const auto * calls = message.get("tool_calls");
+            if (calls) for (const auto & c : calls->arr) ids.insert(c.get("id")->str);
+        };
+        for (int answer = 0; answer < 2; ++answer) {
+            collect(*tqllm::parse_json(tqserve::completion_json("m", {r}, true)).get("choices")->arr.at(0).get("message"));
+            std::string chunk;
+            tqserve::tool_calls_json(chunk, r.tool_calls, true);  // what StreamWriter::close() puts into its last delta
+            collect(tqllm::parse_json("{" + chunk + "}"));
+        }
+        expect(ids.size() == 8, "every tool call has its own id: two answers, two calls each, whole and streamed");
     }
     {
         tqserve::DecodeResult r;

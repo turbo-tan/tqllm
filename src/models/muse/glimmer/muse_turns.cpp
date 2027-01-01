@@ -29,10 +29,12 @@ bool HostWindow::reserve(size_t bytes) {
 
 void MuseEngine::set_prompt_cache(bool on) { prompt_cache_ = on; }
 
-MuseRingState MuseEngine::model_ring(const SlotState & st) const { return {swa_ring_, int(hp.n_swa), st.model_window.saved_at}; }
+MuseRingState MuseEngine::model_ring(const SlotState & st) const {
+    return {swa_ring_, int(hp.n_swa), st.model_window.saved_at, st.model_window.floor, st.model_window.saved_floor};
+}
 MuseRingState MuseEngine::drafter_ring(const SlotState & st) const {
     if (!drafter_) return {};
-    return {drafter_->ring(), drafter_->window(), st.drafter_window.saved_at};
+    return {drafter_->ring(), drafter_->window(), st.drafter_window.saved_at, st.drafter_window.floor, st.drafter_window.saved_floor};
 }
 
 MuseTurnReuse MuseEngine::turn_reuse(const SlotState & st, const std::vector<uint32_t> & prompt) const {
@@ -43,6 +45,14 @@ MuseTurnReuse MuseEngine::turn_reuse(const SlotState & st, const std::vector<uin
 void MuseEngine::begin_turn(SlotState & st, uint32_t prompt_len) {
     st.turn_end = prompt_len;
     st.model_window.saved_at = st.drafter_window.saved_at = 0;
+}
+
+void MuseEngine::shorten_kept(SlotState & st, uint32_t keep, const MuseTurnReuse & plan) {
+    const uint32_t kept = uint32_t(st.cached.size()), spill = uint32_t(kMaxVerifyN);
+    if (keep > 0 && keep >= kept && !plan.restore_model && !plan.restore_drafter) return;
+    st.model_window.floor = muse_floor_after(model_ring(st), plan.restore_model, keep, kept, spill);
+    st.drafter_window.floor = muse_floor_after(drafter_ring(st), plan.restore_drafter, keep, kept, spill);
+    st.cached.resize(keep);
 }
 
 // Each plane is copied on the stream that writes it, so the copy sees the state before the next step without a wait.
@@ -89,6 +99,7 @@ void MuseEngine::keep_turn_end(int slot, uint32_t written, uint32_t next) {
         if (!st.model_window.reserve(bytes)) return no_memory(bytes);
         copy_model_window(st, true);
         st.model_window.saved_at = written;
+        st.model_window.saved_floor = st.model_window.floor;
     }
     if (drafter_ && muse_ring_copy_due(st.turn_end, next, drafter_ring(st), uint32_t(kMaxVerifyN))) {
         ScopedRank sr(*this, drafter_rank());
@@ -97,6 +108,7 @@ void MuseEngine::keep_turn_end(int slot, uint32_t written, uint32_t next) {
         if (!st.drafter_window.reserve(bytes)) return no_memory(bytes);
         drafter_->copy_window(st.drafter_window.p, true);
         st.drafter_window.saved_at = written;
+        st.drafter_window.saved_floor = st.drafter_window.floor;
         drafter_->select_sequence(cur_slot_);
     }
 }

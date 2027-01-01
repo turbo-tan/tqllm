@@ -65,6 +65,34 @@ inline bool should_load_dflash(int nslots, bool dflash_available, bool mtp_avail
                               small_volta, has_mmproj) == nullptr;
 }
 
+// Whether --drafter auto should drop the MTP expert bank after final KV allocation and bank sizing so coupled
+// DFlash2 handles both greedy and sampled requests on full-resident Ampere+ single-slot text servers.
+// Explicit manifest mtp= keeps MTP loaded; partial-resident cards (final_slots < experts), Volta small cards,
+// --mmproj, --self-spec, multi-slot servers, and TQFN_KEEP_MTP_WITH_DFLASH=1 all keep MTP.
+inline bool should_drop_mtp_for_dflash(bool has_mtp_cache, bool has_dflash, bool explicit_mtp,
+                                       int nslots, int final_slots, int experts,
+                                       bool volta_small, bool has_mmproj, bool has_mma,
+                                       bool keep_mtp_flag, bool self_spec = false) {
+    return has_mtp_cache && has_dflash && !explicit_mtp && nslots == 1 &&
+           experts > 0 && final_slots >= experts && !volta_small &&
+           !has_mmproj && has_mma && !keep_mtp_flag && !self_spec;
+}
+
+// Cap the DFlash2 tree budget to the per-request --draft-max cap when set, preserving the default budget otherwise.
+inline int dflash_tree_budget(int tree_budget_cfg, int req_drafts, int max_drafts) noexcept {
+    const int cap = std::max(1, max_drafts);
+    const int base = std::clamp(tree_budget_cfg, 1, cap);
+    return req_drafts > 0 ? std::min(base, req_drafts) : base;
+}
+
+// Whether a decode step uses DFlash2 tree drafting (explicit --self-spec takes precedence over DFlash2 trees).
+inline bool should_use_dflash_tree(bool dfl_on, bool dfl, bool head, bool has_split, bool tree_enabled,
+                                   bool dfl_tree_cfg, bool use_dcut, int dflash_want,
+                                   bool self_spec_active) noexcept {
+    return dfl_on && dfl && head && !has_split && tree_enabled && dfl_tree_cfg &&
+           !use_dcut && dflash_want > 1 && !self_spec_active;
+}
+
 // Minimum post-bank free VRAM required to keep batched DFlash2 active (saturating on overflow).
 // On small cards (16 GB), `keep_need` already includes `kSmallCardDflashKeepBytes` and both drafter and arena
 // are allocated before bank sizing.

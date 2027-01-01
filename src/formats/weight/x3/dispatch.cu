@@ -35,6 +35,7 @@ const X3Codec kTable[] = {
     mul1_row<2>("mul1-K1.0"),  mul1_row<3>("mul1-K1.5"), mul1_row<4>("mul1-K2.0"),
     mul1_row<5>("mul1-K2.5"),  mul1_row<6>("mul1-K3.0"), mul1_row<7>("mul1-K3.5"),
     mul1_row<8>("mul1-K4.0"),  mul1_row<10>("mul1-K5.0"), mul1_row<12>("mul1-K6.0"),
+    mul1_row<16>("mul1-K8.0"),
     {2, 128, "testscalar-K8.0", false, true,
      &x3_testscalar_gemv, &x3_testscalar_dequant, &x3_testscalar_dequant_rows,
      &x3_testscalar_dequant_rows_range, &x3_testscalar_dequant_rows_i8, &x3_testscalar_ws_bytes,

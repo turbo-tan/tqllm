@@ -40,9 +40,15 @@ peers that failed a status query.
 Recent routing shows the selected node, reusable prefix tokens or a planned
 state transfer, and whether a peer response was relayed or the request fell
 back locally. State-transfer throughput appears after the first measurement.
-Placement shows explicit layer boundaries when configured. GPU memory appears
-where the front door can identify and sample the device. Keep using the CLI to
-configure peers and splits.
+Placement shows the agreed layer boundaries of each rank (manual `--split-at`
+or automatic budget split). For ranks running on the same host as the front
+door, live GPU memory, utilization, temperature and power are sampled per GPU by
+PCI bus ID (via NVML for NVIDIA cards and Linux PCI/DRM sysfs + hwmon for AMD
+ROCm cards, including hybrid multi-vendor splits on the same host) and shown
+both in **Engine and hardware** and in **Cluster**. Remote-host ranks show their
+reported host, PCI bus ID, device name, layer range and total VRAM without
+inventing live utilization or copying another host's readings. Keep using the
+CLI to configure peers and splits.
 
 ## Start
 
@@ -109,6 +115,7 @@ error strings. Engine calls never occur in the monitoring thread.
 | `drafted`, `accepted` | Engine-reported draft counters, populated after a generation pass |
 | `elapsed_ms` | Request lifetime, including queue time; frozen at termination |
 | `hardware.sample_age_ms` | Age of the last host/device sample; unavailable readings are null |
+| `cluster.devices[]` | Per-rank GPU placement (`rank`, `host`, `bus`, `name`, `layer_start`, `layer_end`) and live same-host NVML / Linux sysfs metrics (`used_bytes`, `total_bytes`, `gpu_percent`, `gpu_celsius`, `gpu_watts`) |
 
 The chart uses deltas of observed IDs between snapshots, not SSE chunk counts.
 Its history is local to this browser page, up to 60 seconds. Engine restarts and
@@ -118,13 +125,17 @@ the dashboard shows the newest 14. Output/draft totals describe this retained
 window, not all-time totals.
 
 Linux CPU activity and host memory come from `/proc`. Device utilization,
-used/total memory, temperature and power use optional, dynamically loaded NVML.
-The collector matches the engine's CUDA PCI bus ID, including when
-`CUDA_VISIBLE_DEVICES` remaps device indices. Device memory is whole-device
-usage, not this model's allocation. No NVIDIA collector is needed for the
-pure CPU monitor tests. Unsupported hardware is unavailable, never an invented
-zero or another host's readings. This listener currently follows tqserve's
-Linux/POSIX support; it does not add a Metal server.
+used/total memory, temperature and power try optional, dynamically loaded NVML
+first and fall back independently per PCI bus ID to Linux PCI/DRM sysfs and
+hwmon (covering AMD ROCm GPUs and hybrid NVIDIA+AMD same-host splits). The
+collector matches each local rank's normalized PCI bus ID (including when
+`CUDA_VISIBLE_DEVICES` or `HIP_VISIBLE_DEVICES` remaps device indices across
+multi-GPU processes) and keeps top-level `hardware.gpu_*` populated for the
+serving rank's device while populating per-GPU readings in `cluster.devices[]`. Device memory is
+whole-device usage, not this model's allocation. No NVIDIA or ROCm collector is
+needed for the pure CPU monitor tests. Unsupported hardware is unavailable,
+never an invented zero or another host's readings. This listener currently
+follows tqserve's Linux/POSIX support; it does not add a Metal server.
 
 ## Limits
 

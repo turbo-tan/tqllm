@@ -177,6 +177,19 @@ struct WeightFormat {
                                              float /*clamp_scale*/, cudaStream_t, void * /*workspace*/ = nullptr) const {
         return false;
     }
+    // Grouped A8 dense projection over `groups` separate same-shape slice matrices (`slices[0..groups-1]`):
+    // input x[tokens][groups * cols], output y[tokens][groups * rows], bitwise identical to per-slice project_a8().
+    // Monotonic workspace upper bound over 1..tokens; passing workspace != nullptr of at least that size performs zero
+    // allocations (required inside CUDA graph capture). Returns false without launching when unsupported.
+    virtual bool grouped_slices_a8_supported(const Mat * /*slices*/, int /*groups*/) const { return false; }
+    virtual size_t grouped_slices_a8_workspace_bytes(const Mat * /*slices*/, int /*groups*/, int /*tokens*/) const {
+        return 0;
+    }
+    virtual bool grouped_slices_project_a8(const Mat * /*slices*/, int /*groups*/, const float * /*x*/,
+                                           void * /*y*/, A8OutMode, int /*tokens*/, cudaStream_t,
+                                           void * /*workspace*/ = nullptr) const {
+        return false;
+    }
     // Extract a subset of rows (in caller order) from a host payload before load() (e.g. a draft-vocabulary sub-head).
     virtual std::vector<char> slice_host_rows(const char * /*raw*/, size_t /*bytes*/, const uint32_t * /*ids*/, size_t /*count*/) const;
     // Output rows ldy apart (y [n][ldy], first m.rows written); false: not supported (callers copy instead).
@@ -282,6 +295,8 @@ struct WeightFormat {
     // kernel format the grouped expert kernels (k_expert_matvec / k_expert_gemm) run this format's banks with: u4h_id, or
     // the UD types' fmt 8..12 (no u4h_id); a TQFN_TILED bank is tiled by this id (packed_experts.hpp expert_tile_bpb)
     virtual int expert_kernel_id() const { return u4h_id(); }
+    // expert_gemm() runs whole prefill groups of this format's banks
+    virtual bool has_expert_gemm() const { return expert_kernel_id() >= 0; }
     virtual bool has_expert_dedup() const { return u4h_id() >= 0; }
     virtual void expert_matvec_dedup(const Mat &, const __half *, __nv_bfloat16 *, int rows, const int * dmap, int groups, cudaStream_t) const;
     // two matrices of this format (gate, up) over the same dedup map in one launch

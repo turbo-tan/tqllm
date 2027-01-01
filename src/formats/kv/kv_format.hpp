@@ -5,6 +5,9 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
+#include "kv_codecs.hpp"
+#include "kv_info.hpp"
+
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -49,6 +52,8 @@ struct KvSelected {
     float * inv = nullptr;        // [tokens][heads]
     cudaStream_t stream = nullptr;
     bool any_host = false;        // true when K or V maps VMM host pages (disables cp.async kernels on sm_80+)
+    int block = 0;                // a slice: queries of the whole block, which pick the kernel (0: tokens is the block)
+    int kernel_tokens() const { return block > tokens ? block : tokens; }
 };
 
 // Who made the format and what was borrowed; printed by `tqserve --list-kv` and logged when a format loads (TQLLM_DEBUG=memlog).
@@ -91,10 +96,15 @@ struct KvFormat {
     // that attend sparsely.
     virtual bool selected_ok() const { return false; }
     virtual void attend_selected(const KvSelected &) const;
+    // K and V codec ids with their transform basis. Unknown (default) is refused by engines that inspect row layouts.
+    virtual KvCodecs codecs() const { return {}; }
+    // Minimal pure descriptor used by table-driven automatic KV selection.
+    virtual KvFormatInfo info() const;
 };
 
 const KvFormat * kv_format(const std::string & name);  // throws on unknown names
 void register_kv_format(const std::string & name, std::unique_ptr<KvFormat>);
+std::vector<const KvFormat *> kv_formats();  // registered formats, sorted by name
 std::vector<std::string> kv_format_names();  // registered formats, sorted
 // One block per format: name, bytes per token over `layers` attention layers (K + V), scratch need, provenance.
 std::string kv_format_listing(int layers, int kvheads, int head_dim);

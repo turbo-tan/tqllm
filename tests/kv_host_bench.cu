@@ -31,7 +31,7 @@ int main(int argc, char ** argv) {
     cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0);
     const KvFormat * f = kv_format("tq3");
     const size_t krow = f->key_bytes(1, kvh, hd), vrow = f->value_bytes(1, kvh, hd);
-    auto mem = make_cuda_kv_memory(st);
+    auto mem = make_kv_memory(st);
     KvGeometry gs{1, krow, vrow, ctx, ctx - host}, gd{1, krow, vrow, ctx, -1};
     KvPool split(*mem, gs, 1, 0), dev(*mem, gd, 1, 0);
     auto ss = kv_store_policy("flat")->make(split, ctx), sd = kv_store_policy("flat")->make(dev, ctx);

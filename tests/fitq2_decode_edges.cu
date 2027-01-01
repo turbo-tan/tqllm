@@ -514,6 +514,318 @@ void test_flat_vs_dedup_bitwise_cancellation() {
     }
 }
 
+void test_grouped_slices_a8() {
+    std::printf("-- test_grouped_slices_a8 (all 16 codes, centre_shift, splits 1/2/8, 4-warp epilogue, graph, contracts) --\n");
+    uint32_t seed = 9100u;
+
+    auto run_grouped_case = [&](uint8_t code, int groups, int rows, int cols, bool rot_out, bool mixed_rot_in,
+                                const std::vector<int> & ns, bool test_all_modes, bool test_graph) {
+        const WeightFormat * fmt = weight_format(fitq2_dense_gguf_type(code));
+        check(fmt != nullptr, "grouped_slices format registered");
+        OwnedPool pool;
+        auto up = pool.uploader();
+        std::vector<Mat> slices;
+        slices.reserve(size_t(groups));
+        for (int g = 0; g < groups; ++g) {
+            const bool rot_in = mixed_rot_in ? ((g & 1) == 0) : true;
+            auto raw = make_v2_payload(code, rows, cols, rot_out, false, seed++, nullptr, rot_in);
+            slices.push_back(fmt->load(raw, rows, cols, up, nullptr));
+        }
+        check(fmt->grouped_slices_a8_supported(slices.data(), groups), "grouped_slices_a8_supported true");
+        size_t prev_ws = 0;
+        for (int n = 1; n <= 10; ++n) {
+            const size_t ws = fmt->grouped_slices_a8_workspace_bytes(slices.data(), groups, n);
+            check(ws > 0 && ws >= prev_ws, "grouped_slices_a8_workspace_bytes monotonic");
+            prev_ws = ws;
+        }
+
+        for (int n : ns) {
+            const auto x = make_inputs(groups * cols, n, seed++);
+            DevBuf<float> dx(x.size());
+            dx.put(x);
+            const size_t exact_ws = fmt->grouped_slices_a8_workspace_bytes(slices.data(), groups, n);
+            // Exact advertised ws at +1B offset with trailing canary proves alignment padding is self-contained.
+            DevBuf<char> dws(exact_ws + 2u);
+            ck(cudaMemset(dws.p, 0xA5, exact_ws + 2u));
+
+            const std::vector<A8OutMode> modes = test_all_modes
+                ? std::vector<A8OutMode>{A8OutMode::F32, A8OutMode::BF16, A8OutMode::BF16AsF32, A8OutMode::F16FromBf16}
+                : std::vector<A8OutMode>{A8OutMode::F32};
+            for (A8OutMode mode : modes) {
+                const size_t elem_b = a8_out_elem_bytes(mode);
+                const size_t out_b = size_t(n) * size_t(groups) * size_t(rows) * elem_b;
+                const size_t guard_b = 16u;
+                // Natural element alignment (+4B for F32/BF16AsF32, +2B for BF16/F16FromBf16) exercises scalar store fallback.
+                const size_t off = test_all_modes ? (guard_b + elem_b) : guard_b;
+                DevBuf<char> dy_grp(off + out_b + guard_b);
+                ck(cudaMemset(dy_grp.p, 0x5A, off + out_b + guard_b));
+                check(fmt->grouped_slices_project_a8(slices.data(), groups, dx.p, dy_grp.p + off, mode, n, nullptr,
+                                                     dws.p + 1),
+                      "grouped_slices_project_a8 succeeds");
+                ck(cudaDeviceSynchronize());
+                const auto ws_tail = dws.get(exact_ws + 2u);
+                check(uint8_t(ws_tail[0]) == 0xA5u && uint8_t(ws_tail[exact_ws + 1u]) == 0xA5u,
+                      "grouped_slices exact +1B workspace keeps leading/trailing canaries intact");
+
+                std::vector<char> ref_host(out_b);
+                DevBuf<float> dxg(size_t(n) * size_t(cols));
+                DevBuf<char> dyg(size_t(n) * size_t(rows) * elem_b);
+                for (int g = 0; g < groups; ++g) {
+                    std::vector<float> hxg(size_t(n) * size_t(cols));
+                    for (int t = 0; t < n; ++t) {
+                        std::memcpy(hxg.data() + size_t(t) * size_t(cols),
+                                    x.data() + (size_t(t) * size_t(groups) + size_t(g)) * size_t(cols),
+                                    size_t(cols) * sizeof(float));
+                    }
+                    dxg.put(hxg);
+                    fmt->project_a8(slices[size_t(g)], dxg.p, dyg.p, mode, n, nullptr, nullptr, nullptr);
+                    ck(cudaDeviceSynchronize());
+                    std::vector<char> hyg(size_t(n) * size_t(rows) * elem_b);
+                    ck(cudaMemcpy(hyg.data(), dyg.p, hyg.size(), cudaMemcpyDeviceToHost));
+                    for (int t = 0; t < n; ++t) {
+                        std::memcpy(ref_host.data() + (size_t(t) * size_t(groups) + size_t(g)) * size_t(rows) * elem_b,
+                                    hyg.data() + size_t(t) * size_t(rows) * elem_b,
+                                    size_t(rows) * elem_b);
+                    }
+                }
+                std::vector<char> got_all(off + out_b + guard_b);
+                ck(cudaMemcpy(got_all.data(), dy_grp.p, got_all.size(), cudaMemcpyDeviceToHost));
+                check(std::memcmp(got_all.data() + off, ref_host.data(), out_b) == 0,
+                      "grouped_slices_project_a8 matches per-slice project_a8 bitwise");
+                for (size_t i = 0; i < off; ++i)
+                    check(uint8_t(got_all[i]) == 0x5Au, "grouped_slices leading guard untouched");
+                for (size_t i = off + out_b; i < got_all.size(); ++i)
+                    check(uint8_t(got_all[i]) == 0x5Au, "grouped_slices trailing guard untouched");
+            }
+        }
+
+        if (test_graph) {
+            const int gn = 6;
+            const size_t gn_elems = size_t(gn) * size_t(groups) * size_t(rows);
+            const size_t gn_ws = fmt->grouped_slices_a8_workspace_bytes(slices.data(), groups, gn);
+            DevBuf<char> dws_g(gn_ws + 2u);
+            const auto x1 = make_inputs(groups * cols, gn, seed++);
+            const auto x2 = make_inputs(groups * cols, gn, seed++);
+            DevBuf<float> dxg(x1.size()), dyg_gr(gn_elems), dyg_eg(gn_elems);
+            dxg.put(x1);
+            ck(cudaStreamSynchronize(nullptr));
+
+            // Eager null-workspace path works via stream scratch.
+            check(fmt->grouped_slices_project_a8(slices.data(), groups, dxg.p, dyg_eg.p, A8OutMode::F32, gn, nullptr,
+                                                 nullptr),
+                  "grouped_slices_project_a8 eager null-workspace succeeds");
+            ck(cudaDeviceSynchronize());
+
+            cudaStream_t gs = nullptr;
+            ck(cudaStreamCreateWithFlags(&gs, cudaStreamNonBlocking));
+            cudaGraph_t gr = nullptr;
+            cudaGraphExec_t gx = nullptr;
+            ck(cudaStreamBeginCapture(gs, cudaStreamCaptureModeGlobal));
+            check(fmt->grouped_slices_project_a8(slices.data(), groups, dxg.p, dyg_gr.p, A8OutMode::F32, gn, gs,
+                                                 dws_g.p + 1),
+                  "grouped_slices_project_a8 capture succeeds");
+            ck(cudaStreamEndCapture(gs, &gr));
+            ck(cudaGraphInstantiate(&gx, gr, nullptr, nullptr, 0));
+            ck(cudaGraphLaunch(gx, gs));
+            ck(cudaStreamSynchronize(gs));
+            check_bitwise_eq<float>(dyg_gr.get(gn_elems), dyg_eg.get(gn_elems),
+                                    "grouped_slices graph replay1 bitwise parity");
+            ck(cudaMemcpyAsync(dxg.p, x2.data(), x2.size() * sizeof(float), cudaMemcpyHostToDevice, gs));
+            ck(cudaGraphLaunch(gx, gs));
+            ck(cudaStreamSynchronize(gs));
+            check(fmt->grouped_slices_project_a8(slices.data(), groups, dxg.p, dyg_eg.p, A8OutMode::F32, gn, gs,
+                                                 dws_g.p),
+                  "grouped_slices_project_a8 eager2 succeeds");
+            ck(cudaStreamSynchronize(gs));
+            check_bitwise_eq<float>(dyg_gr.get(gn_elems), dyg_eg.get(gn_elems),
+                                    "grouped_slices graph replay2 bitwise parity");
+
+            // Missing workspace during capture must fail loudly (zero allocations in capture).
+            bool threw_cap = false;
+            ck(cudaStreamBeginCapture(gs, cudaStreamCaptureModeGlobal));
+            try {
+                (void) fmt->grouped_slices_project_a8(slices.data(), groups, dxg.p, dyg_gr.p, A8OutMode::F32, gn, gs,
+                                                      nullptr);
+            } catch (const std::runtime_error &) {
+                threw_cap = true;
+            }
+            cudaGraph_t tmp_g = nullptr;
+            (void) cudaStreamEndCapture(gs, &tmp_g);
+            if (tmp_g) (void) cudaGraphDestroy(tmp_g);
+            check(threw_cap, "grouped_slices_project_a8 throws on null workspace during CUDA graph capture");
+
+            ck(cudaGraphExecDestroy(gx));
+            ck(cudaGraphDestroy(gr));
+            ck(cudaStreamDestroy(gs));
+        }
+    };
+
+    // All 16 FITQ 2.0 dense formats on a compact grouped case.
+    for (uint8_t code : {kFitqCodePlain8, kFitqCodeFq0p5, kFitqCodeFq0p75, kFitqCodeFq1, kFitqCodeFq1p25,
+                         kFitqCodeFq1p5, kFitqCodeFq1p75, kFitqCodeFq2, kFitqCodeFq2p5, kFitqCodeFq3,
+                         kFitqCodeFq3p5, kFitqCodeFq4, kFitqCodeFq4p5, kFitqCodeFq5, kFitqCodeFq5p5, kFitqCodeFq6}) {
+        run_grouped_case(code, 2, 128, 128, true, false, {3}, false, false);
+    }
+    // Targeted production & edge geometries:
+    // - plain8 rot_out=128 (all modes + graph), multi-stage cols=2048 (nb=16), and fused rot_out=1 + nb=17 + graph
+    run_grouped_case(kFitqCodePlain8, 8, 256,  512,  true,  false, {1, 4, 6, 8}, true,  true);
+    run_grouped_case(kFitqCodePlain8, 8, 128, 2048,  true,  false, {1, 6, 8},    false, false);
+    run_grouped_case(kFitqCodePlain8, 8, 128, 2176,  false, true,  {1, 5, 8},    false, true);
+    run_grouped_case(kFitqCodePlain8, 4, 128,  256,  false, true,  {1, 6},       true,  false);
+    // - fq6 splits=8 rot_out=128 (DS4.1 OA cols=4096) + fused rot_out=1 splits=1
+    run_grouped_case(kFitqCodeFq6,    8, 256,  4096, true,  false, {1, 6},       false, true);
+    run_grouped_case(kFitqCodeFq6,    4, 128,  512,  false, false, {1, 4},       true,  false);
+    // - fq5 non-zero negative centre shift + splits=2 + rot_out=1 + 4-warp epilogue (6*8*8=384>=328)
+    run_grouped_case(kFitqCodeFq5,    8, 1024, 2688, false, false, {6},          false, false);
+    // - fq4 non-zero positive centre shift + splits=1 + rot_out=128
+    run_grouped_case(kFitqCodeFq4,    2, 256,  1536, true,  false, {2, 7},       false, false);
+    // - max 16 groups + rows=384 (%512 != 0) at n=8 -> 4-warp epilogue (8*16*3=384>=328) + row0>=rows tail guard
+    run_grouped_case(kFitqCodePlain8, kV2MaxGroupedSlices, 384, 128, true, false, {8}, false, false);
+
+    // Negative / rejection contracts: unsupported configs return false without mutating output.
+    {
+        const WeightFormat * fp8 = weight_format(GGML_FITQ2_PLAIN8);
+        const WeightFormat * fq6 = weight_format(GGML_FITQ2_FQ6);
+        OwnedPool pool;
+        auto up = pool.uploader();
+        auto r0 = make_v2_payload(kFitqCodePlain8, 128, 128, true,  false, seed++);
+        auto r1 = make_v2_payload(kFitqCodePlain8, 128, 128, false, false, seed++);
+        auto r2 = make_v2_payload(kFitqCodePlain8, 256, 128, true,  false, seed++);
+        auto r3 = make_v2_payload(kFitqCodePlain8, 128, 256, true,  false, seed++);
+        auto r4 = make_v2_payload(kFitqCodeFq6,    128, 128, true,  false, seed++);
+        Mat m0 = fp8->load(r0, 128, 128, up, nullptr);
+        Mat m1 = fp8->load(r1, 128, 128, up, nullptr);
+        Mat m2 = fp8->load(r2, 256, 128, up, nullptr);
+        Mat m3 = fp8->load(r3, 128, 256, up, nullptr);
+        Mat m4 = fq6->load(r4, 128, 128, up, nullptr);
+        Mat m_bad_layout = m0; m_bad_layout.layout = (32u << 8) | 7u;
+        Mat m_bad_aux = m0; m_bad_aux.aux = static_cast<const char *>(m0.aux) + 4;
+        std::vector<Mat> ok2 = {m0, m0}, bad_rot = {m0, m1}, bad_r = {m0, m2}, bad_c = {m0, m3}, bad_t = {m0, m4};
+        std::vector<Mat> bad_lay = {m_bad_layout, m_bad_layout}, bad_aux = {m_bad_aux, m_bad_aux};
+        std::vector<Mat> too_many(kV2MaxGroupedSlices + 1, m0);
+        check(!fp8->grouped_slices_a8_supported(nullptr, 2), "rejects null slices");
+        check(!fp8->grouped_slices_a8_supported(ok2.data(), 1), "rejects groups=1");
+        check(!fp8->grouped_slices_a8_supported(too_many.data(), kV2MaxGroupedSlices + 1), "rejects groups>16");
+        check(!fp8->grouped_slices_a8_supported(bad_rot.data(), 2), "rejects mismatched rot_out");
+        check(!fp8->grouped_slices_a8_supported(bad_r.data(), 2), "rejects mismatched rows");
+        check(!fp8->grouped_slices_a8_supported(bad_c.data(), 2), "rejects mismatched cols");
+        check(!fp8->grouped_slices_a8_supported(bad_t.data(), 2), "rejects mismatched types");
+        check(!fp8->grouped_slices_a8_supported(bad_lay.data(), 2), "rejects invalid rot_out encoding");
+        check(!fp8->grouped_slices_a8_supported(bad_aux.data(), 2), "rejects misaligned scale ptr");
+        check(fp8->grouped_slices_a8_workspace_bytes(bad_lay.data(), 2, 1) == 0u &&
+              fp8->grouped_slices_a8_workspace_bytes(ok2.data(), 2, 0) == 0u,
+              "grouped_slices_a8_workspace_bytes returns 0 on invalid configs");
+
+        DevBuf<char> dx(256 * sizeof(float) + 8u), dy(256 * sizeof(float) + 8u);
+        ck(cudaMemset(dy.p, 0x3C, 256 * sizeof(float) + 8u));
+        const auto * xf = reinterpret_cast<const float *>(dx.p);
+        check(!fp8->grouped_slices_project_a8(ok2.data(), 2, xf, dy.p, A8OutMode::F32, 0, nullptr), "rejects n=0");
+        check(!fp8->grouped_slices_project_a8(ok2.data(), 2, xf, dy.p, A8OutMode::F32, 9, nullptr), "rejects n=9");
+        check(!fp8->grouped_slices_project_a8(ok2.data(), 2, nullptr, dy.p, A8OutMode::F32, 1, nullptr), "rejects null x");
+        check(!fp8->grouped_slices_project_a8(ok2.data(), 2, xf, nullptr, A8OutMode::F32, 1, nullptr), "rejects null y");
+        check(!fp8->grouped_slices_project_a8(bad_rot.data(), 2, xf, dy.p, A8OutMode::F32, 1, nullptr), "rejects bad_rot");
+        check(!fp8->grouped_slices_project_a8(ok2.data(), 2, xf, dy.p, static_cast<A8OutMode>(99), 1, nullptr),
+              "rejects unknown A8OutMode");
+        check(!fp8->grouped_slices_project_a8(ok2.data(), 2, reinterpret_cast<const float *>(dx.p + 1), dy.p,
+                                              A8OutMode::F32, 1, nullptr), "rejects byte-misaligned x");
+        check(!fp8->grouped_slices_project_a8(ok2.data(), 2, xf, dy.p + 2, A8OutMode::F32, 1, nullptr),
+              "rejects 2B-misaligned F32 y");
+        check(!fp8->grouped_slices_project_a8(ok2.data(), 2, xf, dy.p + 1, A8OutMode::BF16, 1, nullptr),
+              "rejects 1B-misaligned BF16 y");
+        std::vector<uint8_t> hb(256 * sizeof(float) + 8u);
+        ck(cudaMemcpy(hb.data(), dy.p, hb.size(), cudaMemcpyDeviceToHost));
+        for (uint8_t b : hb) check(b == 0x3Cu, "rejected grouped_slices_project_a8 leaves output untouched");
+    }
+}
+
+void test_plain8_mma8_edges() {
+    std::printf("-- test_plain8_mma8_edges (4B-aligned m.p & act, nb=1/8/9/17/18, n=1..8 width invariance) --\n");
+    const WeightFormat * fmt = weight_format(GGML_FITQ2_PLAIN8);
+    check(fmt != nullptr, "PLAIN8 format registered");
+    OwnedPool pool;
+    auto up = pool.uploader();
+    uint32_t seed = 9600u;
+
+    // Exercise 8-warp 2-stage pipeline boundaries: nb=1 (<8), nb=8 (exact 1 pass), nb=9 (warp 0 2nd stage),
+    // nb=17 (warp 0 3rd stage), nb=18 (warps 0..1 reuse stage 0 before reduction overlay), both rot_out=128
+    // (!FusedNoRotOut) and rot_out=1 (FusedNoRotOut), 16B vs +4B weight/act alignment, and fused vs unfused parity.
+    for (int cols : {128, 1024, 1152, 2176, 2304}) {
+        for (bool rot_out : {false, true}) {
+            const int rows = 128;
+            const int nb = cols >> 7;
+            const auto raw = make_v2_payload(kFitqCodePlain8, rows, cols, rot_out, false, seed++, nullptr, true);
+            const Mat m16 = fmt->load(raw, rows, cols, up, nullptr);
+
+            // Copy weight bytes at a 4B-aligned (non-16B) device offset to cover the !w_vec16 staging fallback.
+            const size_t stream_b = size_t(rows) * size_t(cols);
+            DevBuf<char> w_off(stream_b + 8u);
+            ck(cudaMemcpy(w_off.p + 4, m16.p, stream_b, cudaMemcpyDeviceToDevice));
+            Mat m4 = m16;
+            m4.p = w_off.p + 4;
+
+            const auto x = make_inputs(cols, 8, seed++);
+            DevBuf<float> dx(x.size()), dy8_16(size_t(8) * rows), dy8_4(size_t(8) * rows), dy_n(size_t(8) * rows);
+            dx.put(x);
+
+            // 16B-aligned & +4B-aligned shared A8Act buffers (sh4 covers 4B-aligned act_a8 & pre-SM80 GEMV).
+            const size_t act_b = fmt->a8_act_bytes(cols, 8);
+            DevBuf<char> dact16(act_b), dact4(act_b + 8u);
+            const A8Act sh16 = fmt->a8_act_view(dact16.p, cols, 8);
+            const A8Act sh4 = fmt->a8_act_view(dact4.p + 4, cols, 8);
+            fmt->act_a8(m16, dx.p, 8, cols, sh16, nullptr);
+            fmt->act_a8(m16, dx.p, 8, cols, sh4, nullptr);
+
+            fmt->project_a8(m16, nullptr, dy8_16.p, A8OutMode::F32, 8, nullptr, nullptr, &sh16);
+            fmt->project_a8(m4, nullptr, dy8_4.p, A8OutMode::F32, 8, nullptr, nullptr, &sh4);
+            ck(cudaDeviceSynchronize());
+            const auto y8_16 = dy8_16.get();
+            check_bitwise_eq<float>(dy8_4.get(), y8_16, "plain8 4B-aligned m.p/act vs 16B-aligned n=8");
+
+            // Check fused rot_out=1 vs unfused v2_mma_plain8 + v2_epilogue bitwise parity across all nb boundaries.
+            if (!rot_out) {
+                DevBuf<float> dacc(size_t(8) * rows), dy_unf(size_t(8) * rows);
+                v2_mma_plain8(m16, sh16, 8, 8, 1, dacc.p, nullptr, A8OutMode::F32, nullptr);
+                v2_epilogue(m16, dacc.p, dy_unf.p, A8OutMode::F32, 8, 1, nullptr);
+                ck(cudaDeviceSynchronize());
+                check_bitwise_eq<float>(dy_unf.get(), y8_16, "plain8 fused rot_out=1 vs unfused+epilogue");
+            }
+
+            std::vector<float> ref(rows);
+            for (int t = 0; t < 8; ++t) {
+                fitq2_a8_block128_matvec(raw, x.data() + size_t(t) * cols, ref.data(), rows, cols);
+                check_row_parity(y8_16.data() + size_t(t) * rows, ref.data(), rows, 5e-4f,
+                                 "plain8 mma8 CPU reference parity");
+            }
+
+            // Exhaustive n=7..1 width invariance against n=8 with poisoned trailing act.amax (-NaN) and poisoned
+            // output buffer (0xA5): catches missed stores, OOB output writes, and unguarded trailing amax reads.
+            uint32_t sentinel_bits = 0xA5A5A5A5u;
+            float sentinel_f = 0.f;
+            std::memcpy(&sentinel_f, &sentinel_bits, sizeof(float));
+            for (int n = 7; n >= 1; --n) {
+                ck(cudaMemset(sh16.amax + size_t(n) * size_t(nb), 0xFF, size_t(nb) * sizeof(float)));
+                auto check_narrow = [&](const Mat & mat, const A8Act & sh, const char * tag) {
+                    ck(cudaMemset(dy_n.p, 0xA5, size_t(8) * rows * sizeof(float)));
+                    fmt->project_a8(mat, nullptr, dy_n.p, A8OutMode::F32, n, nullptr, nullptr, &sh);
+                    ck(cudaDeviceSynchronize());
+                    const auto yn = dy_n.get();
+                    const std::vector<float> got_pfx(yn.begin(), yn.begin() + ptrdiff_t(size_t(n) * rows));
+                    const std::vector<float> want_pfx(y8_16.begin(), y8_16.begin() + ptrdiff_t(size_t(n) * rows));
+                    check_bitwise_eq<float>(got_pfx, want_pfx, tag);
+                    for (size_t i = size_t(n) * rows; i < yn.size(); ++i)
+                        check(std::memcmp(&yn[i], &sentinel_f, sizeof(float)) == 0,
+                              "plain8 narrow launch overwrote trailing output sentinel");
+                };
+                check_narrow(m16, sh16, "plain8 mma8 n=1..7 vs n=8 bitwise width invariance");
+                if (n == 5) {
+                    ck(cudaMemset(sh4.amax + size_t(n) * size_t(nb), 0xFF, size_t(3) * size_t(nb) * sizeof(float)));
+                    check_narrow(m4, sh4, "plain8 4B-aligned n=5 vs n=8 bitwise width invariance");
+                }
+            }
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -525,6 +837,8 @@ int main() {
     test_zero_centre_poisoned_qsum_and_all_codes();
     test_uneven_splitk4_128row_dedup_mixed_bank();
     test_flat_vs_dedup_bitwise_cancellation();
+    test_grouped_slices_a8();
+    test_plain8_mma8_edges();
     std::printf("\nPASS: FITQ 2.0 decode pipeline edges and mixed banks\n");
     return 0;
 }

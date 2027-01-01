@@ -166,9 +166,8 @@ public:
             calibrate_prefill();
             smooth_prebuild();
             memlog("calibrate");
-            // several slots: each keeps its own conversation; on by default there (owner 11-18: race in the competitor's
-            // setup, cache on; GB10 32K x 8 shared prefix read nothing again without --prompt-cache on)
-            pc_on = opt.prompt_cache_set ? opt.prompt_cache : (slots > 1 || cmp_fits);
+            // each slot keeps its conversation, one slot too: an agent sends the whole talk again on every turn
+            pc_on = opt.prompt_cache_or(true);
             if (slots > 1 && !fmt_target) throw std::runtime_error("multiple slots need a quantized GGUF model (verify path)");
             parked.resize(size_t(slots));
             for (int s = 1; s < slots; ++s) {  // allocate slot s in the members, then park it; slot 0 stays active
@@ -203,6 +202,9 @@ public:
 
     const float * logits() const override { return logits_buf.as<float>(); }
     void synchronize() override { sync_ck(); }
+    std::vector<Model::RankDevice> rank_devices() const override {
+        return tp_ ? tp_->ranks() : std::vector<Model::RankDevice>{};
+    }
     uint32_t layers() const override { return cfg.layers; }
     uint32_t hidden() const override { return cfg.hidden; }
     uint32_t vocab() const override { return cfg.vocab; }
@@ -259,6 +261,7 @@ public:
     void set_lora(const std::vector<float> & scales) override;
     uint32_t prefix_reuse(int s, const std::vector<uint32_t> & prompt) const override { return prefix_reuse(s, prompt, {}); }
     int64_t prompt_reused() const override { return reused_; }
+    bool prompt_cache_enabled() const override { return pc_on; }
     uint32_t prefix_reuse(int s, const std::vector<uint32_t> & prompt, const std::vector<PromptImage> & images) const override;
     size_t kv_pool_layers() const { return size_t(std::count(cfg.full.begin(), cfg.full.end(), true)); }
 
@@ -338,7 +341,6 @@ private:
     static constexpr int kRing = 256, kCmpBlock = 8192, kCmpWindow = 16384;  // window: newest positions kept exact (device mode)
     uint32_t kv_end = 0;  // end of the positions written so far (device-resident compaction)
     bool kv_cmp = false;
-    bool cmp_fits = false;  // compaction could run on this K/V, wanted or not (the prompt cache default follows it)
     int cmp_layer = -1, ring_used = 0, ring_end = 0;  // the ring is written at position % kRing; newest row before ring_end
     std::vector<int> cmp_r;  // per attention layer; the middle ones lose most to compaction and keep twice the rows
     tqllm::CompactedPrefix cmp;
@@ -1479,13 +1481,21 @@ public:
         ck(cudaMemcpyAsync(score.data(), d_score.p, score.size() * 4, cudaMemcpyDeviceToHost, stream));
         sync_ck();
         out.assign(size_t(ns), {});
+        auto pick_chain = [](const float * row, const uint32_t * ids, int & pred) -> uint32_t {
+            int b = -1;
+            for (int k = 0; k < 16; ++k) {
+                if (ids[k] == 0xffffffffu) continue;
+                if (b < 0 || row[b] < row[k]) b = k;
+            }
+            pred = (b >= 0) ? b : 0;
+            return (b >= 0) ? ids[b] : 0u;
+        };
         for (int s2 = 0; s2 < ns; ++s2) {
             int pred = 0;
             const size_t o = size_t(s2) * B;
             for (int i = 1; i < B && int(out[size_t(s2)].size()) < rq[size_t(s2)].want; ++i) {
                 const float * row = score.data() + ((o + i) * 16 + pred) * 16;
-                pred = int(std::max_element(row, row + 16) - row);
-                out[size_t(s2)].push_back(idx[(o + i) * 16 + pred]);
+                out[size_t(s2)].push_back(pick_chain(row, idx.data() + (o + i) * 16, pred));
             }
         }
         return true;
@@ -1634,7 +1644,7 @@ public:
         ck(cudaMemcpyAsync(idx.data(), d_idx.p, idx.size() * 4, cudaMemcpyDeviceToHost, stream));
         if (subset) {  // draft-vocabulary subset: map rows to ids on the host, then score
             sync_ck();
-            for (auto & v : idx) v = mtp.draft_ids[v];
+            for (auto & v : idx) v = (v != 0xffffffffu) ? mtp.draft_ids[v] : 0xffffffffu;
             ck(cudaMemcpyAsync(d_cand.p, idx.data(), idx.size() * 4, cudaMemcpyHostToDevice, stream));
             tqllm_cuda::dflash_lattice(d_cand.as<uint32_t>(), d_vals.as<float>(), d_gate.as<bf16>(), dfl.rank,
                                        dfl.sel_next, dfl.sel_prev, anchor, B, dfl.rank, d_score.as<float>(), stream);
@@ -1646,8 +1656,13 @@ public:
         int pred = 0;
         for (int i = 1; i < B && int(out.size()) < want; ++i) {
             const float * row = score.data() + (size_t(i) * 16 + pred) * 16;
-            pred = int(std::max_element(row, row + 16) - row);
-            out.push_back(idx[size_t(i) * 16 + pred]);
+            int b = -1;
+            for (int k = 0; k < 16; ++k) {
+                if (idx[size_t(i) * 16 + k] == 0xffffffffu) continue;
+                if (b < 0 || row[b] < row[k]) b = k;
+            }
+            pred = (b >= 0) ? b : 0;
+            out.push_back((b >= 0) ? idx[size_t(i) * 16 + b] : 0u);
         }
         if (idx_out) *idx_out = std::move(idx);
         if (score_out) *score_out = std::move(score);
@@ -1705,10 +1720,11 @@ public:
         else ck(cudaGraphLaunch(cached_verify_graph(kGraphBatch, key, [&] { verify_body(col, int(context_)); }), stream));
         const size_t ncol = static_cast<size_t>(col);
         std::vector<uint32_t> res(ncol, 0u), in(ncol, 0u);
-        std::vector<int> tpar(ncol, 0);
+        std::vector<int> tpar(ncol, 0), tdep(ncol, 0);
         ck(cudaMemcpyAsync(res.data(), v_tok.p, size_t(col) * 4, cudaMemcpyDeviceToHost, stream));
         ck(cudaMemcpyAsync(in.data(), v_tokens.p, size_t(col) * 4, cudaMemcpyDeviceToHost, stream));
         ck(cudaMemcpyAsync(tpar.data(), d_tpar.p, size_t(col) * 4, cudaMemcpyDeviceToHost, stream));
+        ck(cudaMemcpyAsync(tdep.data(), d_tdep.p, size_t(col) * 4, cudaMemcpyDeviceToHost, stream));
         sync_ck();
         const auto p2 = std::chrono::steady_clock::now();
         const auto batch = segs;
@@ -1721,7 +1737,8 @@ public:
             for (int node = 0;;) {
                 int next = -1;
                 for (int c = node + 1; c < n; ++c)
-                    if (tpar[size_t(c0 + c)] == node && in[size_t(c0 + c)] == res[size_t(c0 + node)]) {
+                    if (tdep[size_t(c0 + c)] >= 0 && tpar[size_t(c0 + c)] == node &&
+                        in[size_t(c0 + c)] == res[size_t(c0 + node)]) {
                         next = c;
                         break;
                     }

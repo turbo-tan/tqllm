@@ -2,6 +2,7 @@
 #include "muse_qsa.hpp"
 #include "muse_cpu.hpp"
 #include "hf_folder.hpp"
+#include "x3_decode.hpp"
 #include "platform/os_file.hpp"
 
 #include <cassert>
@@ -684,6 +685,25 @@ int main() {
             assert(std::isfinite(v) && std::fabs(v) < 20.0f);
         }
 
+        // A head stored as an EXL3 trellis is the head, not the token table, and its rows are the vocabulary's: 16 of the 128 of its
+        // tile (the 1.5 checkpoints: 202,048 of 202,112). A row count that is not that rounding stays as stored and is refused.
+        for (const uint64_t rows : {128u, 256u}) {
+            auto kfc = ts;
+            kfc.erase("lm_head.weight");
+            kfc["lm_head.trellis"] = {"I16", {H / 16, rows / 16, 96}, std::vector<char>(H / 16 * (rows / 16) * 96 * 2, 1)};
+            kfc["lm_head.suh"] = {"F16", {H}, std::vector<char>(H * 2, 0)};
+            kfc["lm_head.svh"] = {"F16", {rows}, std::vector<char>(rows * 2, 0)};
+            kfc["lm_head.mul1"] = {"I32", {1}, std::vector<char>(4, 0)};
+            write_safetensors_file(dir / "model.safetensors", kfc);
+            const GgufFile k = gguf_open(dir.string());
+            const auto & o = k.tensors.at("output.weight");
+            if (o.type != GGML_X3) throw std::runtime_error("the stored EXL3 head was not used");  // also in a Release build
+            bool taken = true;
+            try { muse_validate_gguf(k); } catch (const std::runtime_error &) { taken = false; }
+            if (taken != (rows == 128)) throw std::runtime_error("EXL3 head of " + std::to_string(rows) + " rows");
+        }
+        write_safetensors_file(dir / "model.safetensors", ts);
+
         // "sliding_window": -1 means no window: fine when every layer has full attention.
         std::string text;
         { std::ifstream in(dir / "config.json"); text.assign(std::istreambuf_iterator<char>(in), {}); }
@@ -1172,6 +1192,216 @@ int main() {
             threw_asym = true;
         }
         req(threw_asym, "exact strict refuses asymmetric split where worst rank exceeds 4 GiB");
+    }
+
+    // 11. Ora exllamav3/ Muse-Glimmer layout: K=4 rotated embed_tokens.trellis + .signs,
+    //     0-D .mul1 markers, padded EXL3 lm_head trimmed to vocab, and mixed K=1.5..3.0 layers.
+    {
+        namespace fs = std::filesystem;
+        auto req = [](bool ok, const char * msg) {
+            if (!ok) throw std::runtime_error(msg);
+        };
+        auto make_f16_vec = [](uint64_t n, uint32_t seed, bool signs_only) {
+            std::vector<char> out(size_t(n) * 2u);
+            for (uint64_t i = 0; i < n; ++i) {
+                const uint32_t h = uint32_t(i * 2654435761u + seed * 40503u);
+                uint16_t bits = 0x3c00u;  // 1.0 in F16
+                if (signs_only) {
+                    bits = (h & 1u) ? 0xbc00u : 0x3c00u;  // -1.0 or +1.0
+                } else if (h & 1u) {
+                    bits = 0xbc00u;
+                }
+                std::memcpy(out.data() + size_t(i) * 2u, &bits, 2);
+            }
+            return out;
+        };
+        auto make_bytes = [](uint64_t n, uint32_t seed) {
+            std::vector<char> out(static_cast<size_t>(n));
+            uint32_t x = seed * 747796405u + 2891336453u;
+            for (uint64_t i = 0; i < n; ++i) {
+                x = x * 1664525u + 1013904223u;
+                out[static_cast<size_t>(i)] = char((x >> 16) & 0xffu);
+            }
+            return out;
+        };
+        auto make_rot_trellis = [&](uint64_t rows, uint64_t groups, uint32_t seed) {
+            constexpr uint64_t kWords = 65u;  // K=4: 1 F16 scale word + 64 payload words
+            std::vector<char> out = make_bytes(rows * groups * kWords * 2u, seed);
+            const uint16_t scale_half = 0x3800u;  // 0.5 in F16
+            for (uint64_t r = 0; r < rows; ++r) {
+                for (uint64_t g = 0; g < groups; ++g) {
+                    std::memcpy(out.data() + ((r * groups + g) * kWords) * 2u, &scale_half, 2);
+                }
+            }
+            return out;
+        };
+        auto add_exl3_mod = [&](std::map<std::string, StTensor> & ts, const std::string & mod,
+                                uint64_t rows, uint64_t cols, uint64_t words, uint32_t seed) {
+            ts[mod + ".trellis"] = {"I16", {cols / 16u, rows / 16u, words},
+                                    make_bytes((cols / 16u) * (rows / 16u) * words * 2u, seed)};
+            ts[mod + ".suh"] = {"F16", {cols}, make_f16_vec(cols, seed + 1u, false)};
+            ts[mod + ".svh"] = {"F16", {rows}, make_f16_vec(rows, seed + 2u, false)};
+            ts[mod + ".mul1"] = {"I32", {}, std::vector<char>(4, 0)};
+        };
+
+        // 11a. Full model.language_model.* prefix with ONLY embed_tokens.trellis + .signs (no .weight).
+        const fs::path dir_a = fs::temp_directory_path() / ("tqllm_muse_ora_exl3_a_" + std::to_string(tqllm::os::process_id()));
+        fs::remove_all(dir_a);
+        fs::create_directories(dir_a);
+        struct Cleanup {
+            fs::path p;
+            ~Cleanup() { std::error_code ec; fs::remove_all(p, ec); }
+        } cleanup_a{dir_a};
+
+        const uint64_t H = 384, NH = 3, NKV = 1, HD = 128, QD = NH * HD, KD = NKV * HD, FF = 384, V = 200, V_PAD = 256;
+        const uint64_t G = (H + 255u) / 256u;  // 2 groups of 256 trimmed to 384
+        const uint64_t ROW_W = G * (1u + 16u * 4u);  // K=4 -> 130 int16 per row
+        {
+            std::ofstream cfg(dir_a / "config.json");
+            cfg << R"({"architectures":["MuseGlimmerForConditionalGeneration"],"text_config":{)"
+                << R"("num_hidden_layers":1,"vocab_size":200,"max_position_embeddings":4096,)"
+                << R"("hidden_size":384,"intermediate_size":384,"num_attention_heads":3,)"
+                << R"("num_key_value_heads":1,"head_dim":128,"rms_norm_eps":1e-5,"post_norm_eps":1e-8,)"
+                << R"("sliding_window":2048,"layer_types":["sliding_attention"],)"
+                << R"("layer_rope_theta":[500000.0],"qk_scale_factor":3.87,)"
+                << R"("output_multiplier":0.19611613513818404,"final_logit_softcapping":20.0}})";
+        }
+        std::map<std::string, StTensor> ts_a;
+        const std::string P = "model.language_model.";
+        const std::vector<char> emb_tr = make_rot_trellis(V, G, 101u);
+        const std::vector<char> emb_sg = make_f16_vec(G * 256u, 102u, true);
+        ts_a[P + "embed_tokens.trellis"] = {"I16", {V, ROW_W}, emb_tr};
+        ts_a[P + "embed_tokens.signs"] = {"F16", {G, 256u}, emb_sg};
+        ts_a[P + "norm.weight"] = st_bf16({H}, std::vector<float>(H, 1.0f));
+        add_exl3_mod(ts_a, "lm_head", V_PAD, H, 32u, 200u);
+        const std::string s0 = P + "layers.0.";
+        ts_a[s0 + "input_layernorm.weight"] = st_bf16({H}, std::vector<float>(H, 0.0f));
+        ts_a[s0 + "post_attention_layernorm.weight"] = st_bf16({H}, std::vector<float>(H, 0.0f));
+        ts_a[s0 + "pre_feedforward_layernorm.weight"] = st_bf16({H}, std::vector<float>(H, 0.0f));
+        ts_a[s0 + "post_feedforward_layernorm.weight"] = st_bf16({H}, std::vector<float>(H, 0.0f));
+        add_exl3_mod(ts_a, s0 + "self_attn.q_proj", QD, H, 24u, 210u);
+        add_exl3_mod(ts_a, s0 + "self_attn.k_proj", KD, H, 24u, 220u);
+        add_exl3_mod(ts_a, s0 + "self_attn.v_proj", KD, H, 48u, 230u);
+        add_exl3_mod(ts_a, s0 + "self_attn.gate_proj", QD, H, 24u, 240u);
+        add_exl3_mod(ts_a, s0 + "self_attn.o_proj", H, QD, 32u, 250u);
+        add_exl3_mod(ts_a, s0 + "mlp.gate_proj", FF, H, 24u, 260u);
+        add_exl3_mod(ts_a, s0 + "mlp.up_proj", FF, H, 40u, 270u);
+        add_exl3_mod(ts_a, s0 + "mlp.down_proj", H, FF, 32u, 280u);
+        write_safetensors_file(dir_a / "model.safetensors", ts_a);
+
+        const GgufFile fa = gguf_open(dir_a.string());
+        muse_validate_gguf(fa);
+        const auto & emb_t = fa.tensors.at("token_embd.weight");
+        req(emb_t.type == GGML_F32 && emb_t.ne == std::vector<uint64_t>({H, V}) && bool(emb_t.gather),
+            "Ora exllamav3 token_embd.weight is F32 [384,200] with gather");
+        const std::vector<uint64_t> want = {0u, 3u, 199u};
+        std::vector<float> got(want.size() * size_t(H), 0.0f);
+        emb_t.gather(want, got.data());
+        std::vector<float> exp_row(size_t(H), 0.0f);
+        for (size_t i = 0; i < want.size(); ++i) {
+            const uint16_t * row_tr = reinterpret_cast<const uint16_t *>(emb_tr.data()) + want[i] * ROW_W;
+            const uint16_t * sg = reinterpret_cast<const uint16_t *>(emb_sg.data());
+            for (uint64_t g = 0; g < G; ++g) {
+                float grp[256];
+                x3dec::rotated_row(row_tr + g * 65u, sg + g * 256u, grp, 4);
+                const uint64_t keep = std::min<uint64_t>(256u, H - g * 256u);
+                std::memcpy(exp_row.data() + g * 256u, grp, size_t(keep) * sizeof(float));
+            }
+            for (uint64_t c = 0; c < H; ++c) {
+                req(std::memcmp(&got[i * size_t(H) + size_t(c)], &exp_row[size_t(c)], sizeof(float)) == 0,
+                    "Ora exllamav3 gathered embed row matches rotated_row bit-for-bit");
+            }
+        }
+        const auto & out_t = fa.tensors.at("output.weight");
+        req(out_t.type == GGML_X3 && out_t.ne == std::vector<uint64_t>({H, V}),
+            "Ora exllamav3 lm_head is GGML_X3 trimmed from 256 to 200");
+        for (const char * name : {
+                 "blk.0.attn_q.weight", "blk.0.attn_k.weight", "blk.0.attn_v.weight", "blk.0.attn_gate.weight",
+                 "blk.0.attn_output.weight", "blk.0.ffn_gate.weight", "blk.0.ffn_up.weight", "blk.0.ffn_down.weight"}) {
+            req(fa.tensors.at(name).type == GGML_X3, "Ora exllamav3 layer projection is GGML_X3");
+        }
+
+        // 11b. Short model.* prefix with embed_tokens.trellis + plain BF16 layers/head.
+        const fs::path dir_b = fs::temp_directory_path() / ("tqllm_muse_ora_exl3_b_" + std::to_string(tqllm::os::process_id()));
+        fs::remove_all(dir_b);
+        fs::create_directories(dir_b);
+        Cleanup cleanup_b{dir_b};
+
+        const uint64_t Hb = 16, NHb = 2, NKVb = 1, HDb = 8, QDb = NHb * HDb, KDb = NKVb * HDb, FFb = 24, Vb = 16;
+        {
+            std::ofstream cfg(dir_b / "config.json");
+            cfg << R"({"architectures":["MuseGlimmerForConditionalGeneration"],"text_config":{)"
+                << R"("num_hidden_layers":1,"vocab_size":16,"max_position_embeddings":256,)"
+                << R"("hidden_size":16,"intermediate_size":24,"num_attention_heads":2,)"
+                << R"("num_key_value_heads":1,"head_dim":8,"rms_norm_eps":1e-5,"post_norm_eps":1e-8,)"
+                << R"("sliding_window":2048,"layer_types":["sliding_attention"],)"
+                << R"("layer_rope_theta":[500000.0],"qk_scale_factor":3.87,)"
+                << R"("output_multiplier":0.19611613513818404,"final_logit_softcapping":20.0}})";
+        }
+        std::map<std::string, StTensor> ts_b;
+        const std::string Pb = "model.";
+        ts_b[Pb + "embed_tokens.trellis"] = {"I16", {Vb, 65u}, make_rot_trellis(Vb, 1u, 301u)};
+        ts_b[Pb + "embed_tokens.signs"] = {"F16", {1u, 256u}, make_f16_vec(256u, 302u, true)};
+        ts_b[Pb + "norm.weight"] = st_bf16({Hb}, std::vector<float>(Hb, 0.25f));
+        ts_b["lm_head.weight"] = st_bf16({Vb, Hb}, det_values(Vb * Hb, 303u, 0.25f));
+        const std::string sb0 = Pb + "layers.0.";
+        ts_b[sb0 + "input_layernorm.weight"] = st_bf16({Hb}, std::vector<float>(Hb, 0.1f));
+        ts_b[sb0 + "post_attention_layernorm.weight"] = st_bf16({Hb}, std::vector<float>(Hb, -0.05f));
+        ts_b[sb0 + "pre_feedforward_layernorm.weight"] = st_bf16({Hb}, std::vector<float>(Hb, 0.0f));
+        ts_b[sb0 + "post_feedforward_layernorm.weight"] = st_bf16({Hb}, std::vector<float>(Hb, -0.1f));
+        ts_b[sb0 + "self_attn.q_proj.weight"] = st_bf16({QDb, Hb}, det_values(QDb * Hb, 311u, 0.15f));
+        ts_b[sb0 + "self_attn.k_proj.weight"] = st_bf16({KDb, Hb}, det_values(KDb * Hb, 312u, 0.15f));
+        ts_b[sb0 + "self_attn.v_proj.weight"] = st_bf16({KDb, Hb}, det_values(KDb * Hb, 313u, 0.15f));
+        ts_b[sb0 + "self_attn.gate_proj.weight"] = st_bf16({QDb, Hb}, det_values(QDb * Hb, 314u, 0.15f));
+        ts_b[sb0 + "self_attn.o_proj.weight"] = st_bf16({Hb, QDb}, det_values(Hb * QDb, 315u, 0.15f));
+        ts_b[sb0 + "mlp.gate_proj.weight"] = st_bf16({FFb, Hb}, det_values(FFb * Hb, 316u, 0.15f));
+        ts_b[sb0 + "mlp.up_proj.weight"] = st_bf16({FFb, Hb}, det_values(FFb * Hb, 317u, 0.15f));
+        ts_b[sb0 + "mlp.down_proj.weight"] = st_bf16({Hb, FFb}, det_values(Hb * FFb, 318u, 0.15f));
+        write_safetensors_file(dir_b / "model.safetensors", ts_b);
+
+        const GgufFile fb = gguf_open(dir_b.string());
+        muse_validate_gguf(fb);
+        MuseCpu cpub(fb);
+        const auto lgb = cpub.step(3);
+        req(lgb.size() == Vb, "short model. prefix rotated embed_tokens produces 16 logits");
+        for (float v : lgb) {
+            req(std::isfinite(v) && std::fabs(v) < 20.0f, "short model. prefix rotated embed_tokens logit within softcap");
+        }
+
+        // 11c. Tied rotated embed_tokens (no lm_head.*): output.weight built as BF16 from token_embd.weight.
+        const fs::path dir_c = fs::temp_directory_path() / ("tqllm_muse_ora_exl3_c_" + std::to_string(tqllm::os::process_id()));
+        fs::remove_all(dir_c);
+        fs::create_directories(dir_c);
+        Cleanup cleanup_c{dir_c};
+        std::filesystem::copy_file(dir_b / "config.json", dir_c / "config.json");
+        std::map<std::string, StTensor> ts_c = ts_b;
+        ts_c.erase("lm_head.weight");
+        write_safetensors_file(dir_c / "model.safetensors", ts_c);
+
+        const GgufFile fc = gguf_open(dir_c.string());
+        muse_validate_gguf(fc);
+        const auto & emb_c = fc.tensors.at("token_embd.weight");
+        const auto & out_c = fc.tensors.at("output.weight");
+        req(out_c.type == GGML_BF16 && out_c.ne == std::vector<uint64_t>({Hb, Vb}),
+            "tied rotated embed_tokens builds BF16 output.weight with matching shape");
+        const std::vector<char> out_raw = fc.read(out_c);
+        req(out_raw.size() == size_t(Vb * Hb * 2u), "tied BF16 output.weight byte size matches");
+        std::vector<uint64_t> all_ids(static_cast<size_t>(Vb));
+        for (uint64_t r = 0; r < Vb; ++r) all_ids[static_cast<size_t>(r)] = r;
+        std::vector<float> emb_f32(static_cast<size_t>(Vb * Hb));
+        emb_c.gather(all_ids, emb_f32.data());
+        for (size_t i = 0; i < emb_f32.size(); ++i) {
+            const uint16_t want = hf_to_bf16(emb_f32[i]);
+            uint16_t got = 0;
+            std::memcpy(&got, out_raw.data() + i * 2u, 2);
+            req(got == want, "tied BF16 output.weight matches hf_to_bf16 of gathered token_embd.weight");
+        }
+        MuseCpu cpuc(fc);
+        const auto lgc = cpuc.step(3);
+        req(lgc.size() == Vb, "tied rotated embed_tokens produces 16 logits");
+        for (float v : lgc) {
+            req(std::isfinite(v) && std::fabs(v) < 20.0f, "tied rotated embed_tokens logit within softcap");
+        }
     }
 
     std::printf("test-muse-arch: ALL PASS\n");

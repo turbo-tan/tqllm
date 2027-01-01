@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Release performance matrix: one tqserve per (model, mode), wiki-summary prompts at fixed lengths, N repeats, median.
-Every JSON line carries the engine commit read from /health, the GPU name, model file and size, so a row cannot be
+Every JSON line carries the engine commit read from /health, the GPU label, model file and size, so a row cannot be
 published without its build. Greedy, reasoning on, 400 output tokens (decode clock = server timings).
 Usage: relbench.py --bin TQSERVE --gpu LABEL --out RESULTS.jsonl --wiki wiki.test.raw
          --model LABEL=PATH [--model ...] [--drafter PATH --vocab PATH] [--lengths 2000,8000,32000] [--repeats 3]
@@ -8,6 +8,7 @@ Usage: relbench.py --bin TQSERVE --gpu LABEL --out RESULTS.jsonl --wiki wiki.tes
    or, against a server that is already running (for example the Docker image):
        relbench.py --url http://localhost:8086 --gpu LABEL --out RESULTS.jsonl --wiki wiki.test.raw --model LABEL=PATH
          --mode dflash2 (or nospec: name what the server was started with)
+With --url, gpu_name is "unknown" even on localhost (which may be a tunnel). Use --gpu to label the server hardware.
 """
 import argparse, atexit, json, os, re, shlex, signal, statistics, subprocess, sys, tempfile, time, urllib.request
 from pathlib import Path
@@ -81,7 +82,7 @@ for spec in a.model:
                 time.sleep(2)
         logtxt = Path(log).read_text(errors="ignore")
         ctx = re.findall(r"context=(\d+)", logtxt)
-        base = {"gpu": a.gpu, "gpu_name": gpu_name(), "model": label, "file": os.path.basename(path),
+        base = {"gpu": a.gpu, "gpu_name": "unknown" if a.url else gpu_name(), "model": label, "file": os.path.basename(path),
                 "file_bytes": os.path.getsize(path) if os.path.exists(path) else None, "mode": mode,
                 "drafter": (os.path.basename(a.drafter) if a.drafter else "server's") if margs else None,
                 "engine": engine, "requested_context": a.context, "served_context": int(ctx[-1]) if ctx else None,

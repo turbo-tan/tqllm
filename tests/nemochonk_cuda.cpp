@@ -1692,7 +1692,7 @@ void test_lazy_vmm_kv_grow_rollback_and_shrink() {
     CHECK(mock.reserved.empty());
 
     // Real CUDA VMM smoke check (grow, write/read sentinel past init_rows, shrink, reset)
-    auto cu_mem = make_cuda_kv_memory(nullptr);
+    auto cu_mem = make_kv_memory(nullptr);
     if (cu_mem && cu_mem->granule() > 0) {
         const size_t gran = cu_mem->granule();
         const size_t row_b = 512u;

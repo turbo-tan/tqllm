@@ -1,4 +1,5 @@
 #include "nemotron_h_arch.hpp"
+#include "mongrelkv.hpp"
 #include "nemotron_h_engine.hpp"
 
 #include <algorithm>
@@ -711,6 +712,36 @@ NemotronHLayerTable nemotron_h_build_layer_table(const NemotronHHparams & hp, bo
         }
     }
     return tbl;
+}
+
+ChspTargetContract nemotron_h_build_chsp_contract(const NemotronHHparams & hp, uint32_t context_len) {
+    ChspTargetContract contract;
+    contract.supports_chsp = true;
+    contract.context_length = context_len;
+    contract.n_mamba = hp.n_mamba_layers;
+    contract.n_attn = hp.n_attn_layers;
+    contract.ssm_conv_channels = hp.ssm_conv_channels();
+    contract.ssm_conv_kernel = hp.ssm_d_conv;
+    contract.ssm_n_heads = hp.ssm_n_head;
+    contract.ssm_head_dim = hp.ssm_head_dim;
+    contract.ssm_d_state = hp.ssm_d_state;
+    contract.rope_dim = 0;  // pure NoPE
+    const uint32_t trunk = std::min<uint32_t>(hp.n_layer_trunk, static_cast<uint32_t>(hp.layer_types.size()));
+    contract.expected_layer_pattern.reserve(trunk);
+    for (uint32_t i = 0; i < trunk; ++i) {
+        switch (hp.layer_types[i]) {
+            case NemotronHLayerType::Mamba2:    contract.expected_layer_pattern.push_back('M'); break;
+            case NemotronHLayerType::Attention: contract.expected_layer_pattern.push_back('*'); break;
+            case NemotronHLayerType::DenseMlp:  contract.expected_layer_pattern.push_back('-'); break;
+            case NemotronHLayerType::MoE:       contract.expected_layer_pattern.push_back('E'); break;
+            case NemotronHLayerType::MtpFolded: break;  // folded MTP heads are outside the CHSP trunk
+        }
+        if (hp.layer_types[i] == NemotronHLayerType::Attention && contract.attn_kv_heads == 0 && i < hp.n_head_kv.size()) {
+            contract.attn_kv_heads = hp.n_head_kv[i];
+            contract.attn_head_dim = hp.n_embd_head_k;
+        }
+    }
+    return contract;
 }
 
 }  // namespace tqllm

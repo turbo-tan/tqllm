@@ -5,6 +5,7 @@ Requires: pip install playwright; playwright install chromium firefox webkit
 No application API is mocked. No model or GPU job is started.
 """
 import argparse
+import faulthandler
 import json
 import os
 from pathlib import Path
@@ -85,6 +86,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--binary', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
+    faulthandler.dump_traceback_later(480, exit=True)  # a hang (page.evaluate has no timeout) names its line
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
     results = []
@@ -119,6 +121,12 @@ def main():
                 expect(cluster).to_have_attribute('aria-pressed', 'true')
                 expect(page.locator('#clusterNodes article')).to_have_count(3)
                 expect(page.locator('#clusterDevices article')).to_have_count(2)
+                expect(page.locator('#clusterDevices article').nth(0)).to_contain_text('82%')
+                expect(page.locator('#clusterDevices article').nth(0)).to_contain_text('58 C')
+                expect(page.locator('#clusterDevices article').nth(0)).to_contain_text('240 W')
+                expect(page.locator('#clusterDevices article').nth(1)).to_contain_text('76%')
+                expect(page.locator('#clusterDevices article').nth(1)).to_contain_text('64 C')
+                expect(page.locator('#clusterDevices article').nth(1)).to_contain_text('215 W')
                 expect(page.locator('#clusterRoutes')).to_contain_text('local fallback')
                 expect(page.locator('#clusterRoutes')).to_contain_text('State transfer planned from GB10 worker')
                 page.screenshot(path=str(args.output / f'cluster-{browser_name}-desktop.png'), full_page=True)
@@ -136,8 +144,23 @@ def main():
                 expect(page.locator('#queue')).to_have_text('0 / 1')
                 expect(page.locator('#ramMemory')).to_be_visible()
                 expect(page.locator('#gpuMemory')).to_be_visible()
+                expect(page.locator('#gpuMemory')).to_have_text('36.3 / 48.0')
+                expect(page.locator('#gpu')).to_have_text('82% / 76%')
                 expect(page.locator('#cpu')).to_be_visible()
                 expect(page.locator('#temperature')).to_be_visible()
+                expect(page.locator('#temperature')).to_have_text('58 / 64 C')
+                expect(page.locator('#power')).to_have_text('455 W')
+                expect(page.locator('#device')).to_have_text('2x GeForce RTX 3090')
+                expect(page.locator('#gpuDevices')).to_be_visible()
+                expect(page.locator('#gpuDevices article')).to_have_count(2)
+                expect(page.locator('#gpuDevices article').nth(0)).to_contain_text('GPU 0')
+                expect(page.locator('#gpuDevices article').nth(0)).to_contain_text('0000:01:00.0')
+                expect(page.locator('#gpuDevices article').nth(0)).to_contain_text('19.2 / 24.0 GiB')
+                expect(page.locator('#gpuDevices article').nth(0)).to_contain_text('82%')
+                expect(page.locator('#gpuDevices article').nth(1)).to_contain_text('GPU 1')
+                expect(page.locator('#gpuDevices article').nth(1)).to_contain_text('0000:0b:00.0')
+                expect(page.locator('#gpuDevices article').nth(1)).to_contain_text('17.1 / 24.0 GiB')
+                expect(page.locator('#gpuDevices article').nth(1)).to_contain_text('76%')
                 assert page.locator('#themeButton').inner_text() == ''
                 expect(page.locator('#themeButton')).to_have_accessible_name('Switch to light theme')
                 assert page.locator('#apiKey').input_value() == ''
@@ -184,9 +207,28 @@ def main():
                 expect(focused).to_be_focused()
                 page.locator('#pinRequest').click()
                 expect(page.locator('#comparison')).to_contain_text('Token counts match')
-                page.locator('#requests .request-select').nth(2).click()
+                # A press that lasts over several redraws of the table still counts as a click.
+                held = page.locator('#requests .request-select').nth(2)
+                held.hover()
+                page.mouse.down()
+                page.wait_for_function('prev => lastSuccess > prev', arg=page.evaluate('lastSuccess'))
+                page.mouse.up()
                 expect(page.locator('#comparison')).to_contain_text('Different token counts')
                 expect(page.locator('#lensNote')).to_contain_text('not isolated GPU time')
+                # A button held over a redraw may name a request that is gone, or one of an earlier server: its click does nothing.
+                stale = page.evaluate("""async()=>{
+                    const live=await (await fetch('/api/monitor/v1/snapshot',{headers:{Authorization:'Bearer browser-test-key'}})).json();
+                    const held=[...document.querySelectorAll('#requests .request-select')].at(-1), id=Number(held.textContent), before=focusedId, pinned=pinnedRequest;
+                    const known=live.requests.some(r=>r.id===id);
+                    render({...live,requests:live.requests.filter(r=>r.id!==id)});
+                    held.click(); const evicted=focusedId;
+                    render({...live,instance_id:live.instance_id+'-next'});
+                    held.click(); const other=focusedId;
+                    render(live); focusedId=before; pinnedRequest=pinned; requestLens();
+                    return {id,known,before,evicted,other};
+                }""")
+                assert stale['known'] and stale['before'] not in (None, stale['id']), stale
+                assert stale['evicted'] == stale['before'] and stale['other'] is None, stale
                 page.locator('#followLatest').click()
                 expect(page.locator('#lensPhase')).to_contain_text('following latest')
                 expect(page.locator('#pinRequest')).to_be_disabled()
@@ -347,6 +389,7 @@ def main():
                 expect(page.locator('#phase')).to_have_text('Telemetry unavailable')
                 expect(page.locator('#lensPhase')).to_have_text('Snapshot unavailable')
                 expect(page.locator('#pinRequest')).to_be_disabled()
+                expect(page.locator('#gpuDevices article')).to_have_count(0)
                 expect(page.locator('#notice')).to_be_visible()
                 expect(page.locator('#panel-test-count')).to_contain_text('Waiting for fresh telemetry.')
                 assert not errors, errors

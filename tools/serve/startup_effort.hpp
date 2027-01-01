@@ -2,6 +2,7 @@
 // Server-wide effort flags (ServeOptions) and startup/monitor reasoning_effort resolution.
 #include "jinja_template.hpp"
 #include "mistral_tools.hpp"
+#include "mongrelkv.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -35,6 +36,8 @@ struct ServeOptions {
     // think_off opens the answer message, so think_close (one token) ends the reply (Inkling-2: after the answer's
     // <|end_message|> the model can open a thinking message and a second answer; the detokenizer joined all three)
     bool think_off_ends_at_close = false;
+    bool model_opens_thinking = false;  // the template leaves the turn to the model: a reply thinks only when the prompt or the reply opens it
+    std::string think_label;  // what the model writes after think_open before its thoughts (Gemma 4: "thought")
     bool keep_high = false;  // Inkling-2: template-native effort levels + Inkling-2 bare-name tool-call extraction
     bool verbatim_effort = false;  // template has its own reasoning_effort levels (e.g. DeepSeek-V4.1 low/medium/high/max/1..100, no xhigh): pass verbatim without changing tool-call parsing
     bool effort_has_high = false;  // template explicitly supports "high" (e.g. Qwen4): keep "high" instead of mapping high -> xhigh
@@ -42,10 +45,46 @@ struct ServeOptions {
     bool mistral_effort = false;  // Mistral NemoChonk: low/high/max effort mapping + validation
     bool effort_no_off = false;   // Jinja template handles off via enable_thinking=false and rejects reasoning_effort="off"
     bool muse_channels = false;   // Muse-Glimmer-1.5: <|start|>role to=channel<|message|>...<|eom|>/<|eot|>
+    // Fail-closed MongrelKV configuration (disabled by default: zero overhead on standard requests).
+    tqllm::MongrelKvConfig mongrel_kv;
+    // Non-owning pointer to the server-owned MongrelKvHostCache instance (null when unused).
+    tqllm::MongrelKvHostCache * mongrel_kv_cache = nullptr;
 };
 inline ServeOptions & serve_options() {  // set by tqserve's main before the first request
     static ServeOptions o;
     return o;
+}
+
+// Gemma 4: <|channel>thought\n ... <channel|>answer. The model opens the block itself, and only when it thinks.
+template <class TokenizerT> inline void detect_gemma_thinking(const TokenizerT & tokenizer, ServeOptions & so) {
+    if (tokenizer.special_id("<|channel>") == ~0u || tokenizer.special_id("<channel|>") == ~0u) return;
+    so.think_open = "<|channel>"; so.think_close = "<channel|>"; so.think_label = "thought";
+    so.model_opens_thinking = true;
+}
+// The thoughts without the label; a start that can still become the label is held back (streaming).
+inline std::string_view drop_think_label(std::string_view reasoning, const std::string & label) {
+    if (label.empty() || !reasoning.starts_with(label)) return label.starts_with(reasoning) ? std::string_view() : reasoning;
+    const auto rest = reasoning.substr(label.size());
+    const size_t at = rest.find_first_not_of(" \t\r\n");
+    return at == 0 ? reasoning : at == std::string_view::npos ? std::string_view() : rest.substr(at);
+}
+// What a template does without enable_thinking, as Hugging Face, vLLM and llama.cpp render it: one that gives it the
+// default false (Gemma 4) does not think; the others that name it, or <think>, do.
+inline std::string without_blanks(std::string_view src) {
+    std::string s;
+    for (char c : src) if (c != ' ' && c != '\n' && c != '\t' && c != '\r') s += c;
+    return s;
+}
+inline bool template_can_think(std::string_view src, bool has_effort) {
+    return has_effort || src.find("enable_thinking") != std::string_view::npos || src.find("<think>") != std::string_view::npos;
+}
+inline bool template_thinks_by_default(std::string_view src, bool has_effort) {
+    return without_blanks(src).find("enable_thinking|default(false") == std::string::npos && template_can_think(src, has_effort);
+}
+// Started without --reasoning: a named --reasoning-effort other than off / none asks a template that can think to do so.
+inline bool thinks_at_start(std::string_view src, bool has_effort, bool effort_set, const std::string & effort) {
+    return template_thinks_by_default(src, has_effort) ||
+           (effort_set && effort != "off" && effort != "none" && template_can_think(src, has_effort));
 }
 
 // Resolves ServeOptions effort flags, server default effort, and monitor UI effort levels/selection from

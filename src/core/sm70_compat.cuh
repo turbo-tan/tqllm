@@ -31,7 +31,8 @@ __device__ __forceinline__ unsigned reduce_or(unsigned mask, unsigned v) {
 }  // namespace tqllm_dev::sm70
 
 // arch switch used by the wrappers: true when this device compilation must not emit sm_75 / sm_80 instructions
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 800 || defined(TQLLM_SM70_EMULATE))
+#if (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 800 || defined(TQLLM_SM70_EMULATE))) || \
+    (defined(TQLLM_DEVICE_CODE) && !defined(__CUDACC__))
 #define TQLLM_SM70_PATH 1
 #else
 #define TQLLM_SM70_PATH 0

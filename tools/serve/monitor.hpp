@@ -3,6 +3,7 @@
 #include "json_out.hpp"
 #include "prefill_observer.hpp"
 #include "router.hpp"
+#include <cctype>
 #include <chrono>
 #include <cstdint>
 #include <deque>
@@ -13,6 +14,40 @@
 #include <vector>
 
 namespace tqserve {
+inline std::string trim_ascii(const std::string & raw) {
+    size_t a = 0, b = raw.size();
+    while (a < b && std::isspace(static_cast<unsigned char>(raw[a]))) ++a;
+    while (b > a && std::isspace(static_cast<unsigned char>(raw[b - 1]))) --b;
+    return raw.substr(a, b - a);
+}
+inline std::string normalize_pci_bus_id(const std::string & raw) {
+    const std::string s = trim_ascii(raw);
+    if (s.size() < 12 || s.size() > 16) return {};
+    const size_t d = s.size() - 8;
+    if (s[d] != ':' || s[d + 3] != ':' || s[d + 6] != '.') return {};
+    std::string out = s;
+    for (size_t i = 0; i < out.size(); ++i) {
+        if (i == d || i == d + 3 || i == d + 6) continue;
+        if (!std::isxdigit(static_cast<unsigned char>(out[i]))) return {};
+        out[i] = static_cast<char>(std::tolower(static_cast<unsigned char>(out[i])));
+    }
+    size_t lead = 0;
+    while (d - lead > 4 && out[lead] == '0') ++lead;
+    if (lead) out.erase(0, lead);
+    return out;
+}
+inline std::string canonical_pci_bus(const std::string & raw) {
+    const std::string n = normalize_pci_bus_id(raw);
+    return n.empty() ? trim_ascii(raw) : n;
+}
+inline bool same_pci_bus(const std::string & a, const std::string & b) {
+    const std::string ca = canonical_pci_bus(a), cb = canonical_pci_bus(b);
+    return !ca.empty() && !cb.empty() && ca == cb;
+}
+inline bool is_local_host(const std::string & local_host, const std::string & device_host) {
+    return !local_host.empty() ? (!device_host.empty() && device_host == local_host) : device_host.empty();
+}
+
 class Monitor {
     using Clock = std::chrono::steady_clock;
     struct Entry {
@@ -31,21 +66,30 @@ class Monitor {
     struct Shared { std::mutex mutex; std::deque<Entry> entries; uint64_t next = 0; };
 public:
     struct Info { std::string model, build, host, device; uint32_t context = 0, slots = 1; };
+    struct DeviceSample {
+        std::string bus;
+        std::string device_name;
+        std::optional<double> gpu_percent, gpu_used_bytes, gpu_total_bytes, gpu_celsius, gpu_watts;
+    };
     struct Hardware {
         std::optional<double> cpu_percent, ram_used_bytes, ram_total_bytes;
         std::optional<double> gpu_percent, gpu_used_bytes, gpu_total_bytes, gpu_celsius, gpu_watts;
         std::string device_name;
+        std::vector<DeviceSample> gpus;
     };
     struct ClusterDevice {
-        int rank;
+        int rank = 0;
         std::string bus;
         std::optional<uint32_t> layer_start, layer_end;
         std::string name;
         std::optional<double> used_bytes, total_bytes;
+        std::string host;
+        std::optional<double> gpu_percent, gpu_celsius, gpu_watts;
     };
     void cluster(std::vector<std::string> peers, std::vector<ClusterDevice> devices) {
         std::lock_guard<std::mutex> lock(data_->mutex);
         peers_ = std::move(peers);
+        for (auto & d : devices) d.bus = canonical_pci_bus(d.bus);
         devices_ = std::move(devices);
     }
     uint64_t route(const std::vector<BoxStatus> & boxes, const std::vector<bool> & answered,
@@ -121,7 +165,7 @@ public:
         std::shared_ptr<Shared> data_;
         uint64_t id_;
     };
-    explicit Monitor(Info info) : info_(std::move(info)) {}
+    explicit Monitor(Info info) : info_(std::move(info)) { info_.device = canonical_pci_bus(info_.device); }
     // What the chat panel can offer: thinking default on/off, the reasoning_effort values the chat template understands
     // (empty: only on/off), and the server's default effort. Set once the chat template is known.
     void reasoning(bool default_on, std::vector<std::string> efforts, std::string default_effort) {
@@ -140,6 +184,14 @@ public:
     }
     void hardware(Hardware value) {
         std::lock_guard<std::mutex> lock(data_->mutex);
+        for (auto & g : value.gpus) g.bus = canonical_pci_bus(g.bus);
+        const bool has_scalar_gpu = !value.device_name.empty() || value.gpu_percent || value.gpu_used_bytes ||
+                                    value.gpu_total_bytes || value.gpu_celsius || value.gpu_watts;
+        if (value.gpus.empty() && !info_.device.empty() && has_scalar_gpu) {
+            value.gpus.push_back({info_.device, value.device_name, value.gpu_percent,
+                                  value.gpu_used_bytes, value.gpu_total_bytes,
+                                  value.gpu_celsius, value.gpu_watts});
+        }
         hardware_ = std::move(value); hardware_time_ = Clock::now();
     }
     std::string snapshot() const {
@@ -229,16 +281,35 @@ private:
             out += '}';
         }
         out += "],\"devices\":[";
+        const bool fresh = hardware_time_ && now - *hardware_time_ < std::chrono::seconds(10);
         for (size_t i = 0; i < devices_.size(); ++i) {
             if (i) out += ',';
             const auto & d = devices_[i];
-            out += "{\"rank\":" + std::to_string(d.rank) + ",\"bus\":";
-            const bool primary = !d.bus.empty() && d.bus == info_.device;
-            jstr(out, d.bus); out += ",\"name\":"; jstr(out, primary ? hardware_.device_name : d.name);
+            const bool local = is_local_host(info_.host, d.host);
+            const DeviceSample * sampled = nullptr;
+            if (local && !d.bus.empty()) {
+                for (const auto & g : hardware_.gpus) {
+                    if (g.bus == d.bus) { sampled = &g; break; }
+                }
+            }
+            const std::string & name = sampled && !sampled->device_name.empty() ? sampled->device_name : d.name;
+            auto live = [&](const std::optional<double> & s, const std::optional<double> & fb) -> std::optional<double> {
+                return sampled ? (fresh ? s : std::nullopt) : fb;
+            };
+            const auto used = live(sampled ? sampled->gpu_used_bytes : std::nullopt, d.used_bytes);
+            const auto total = (sampled && sampled->gpu_total_bytes) ? sampled->gpu_total_bytes : d.total_bytes;
+            const auto util = live(sampled ? sampled->gpu_percent : std::nullopt, d.gpu_percent);
+            const auto celsius = live(sampled ? sampled->gpu_celsius : std::nullopt, d.gpu_celsius);
+            const auto watts = live(sampled ? sampled->gpu_watts : std::nullopt, d.gpu_watts);
+            out += "{\"rank\":" + std::to_string(d.rank) + ",\"host\":";
+            jstr(out, d.host); out += ",\"bus\":";
+            jstr(out, d.bus); out += ",\"name\":"; jstr(out, name);
             field(out, "layer_start", d.layer_start); field(out, "layer_end", d.layer_end);
-            const bool fresh = hardware_time_ && now - *hardware_time_ < std::chrono::seconds(10);
-            field(out, "used_bytes", primary ? (fresh ? hardware_.gpu_used_bytes : std::nullopt) : d.used_bytes);
-            field(out, "total_bytes", primary ? (fresh ? hardware_.gpu_total_bytes : std::nullopt) : d.total_bytes);
+            field(out, "used_bytes", used);
+            field(out, "total_bytes", total);
+            field(out, "gpu_percent", util);
+            field(out, "gpu_celsius", celsius);
+            field(out, "gpu_watts", watts);
             out += '}';
         }
         out += "],\"routes\":[";

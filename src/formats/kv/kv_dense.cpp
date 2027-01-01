@@ -13,15 +13,19 @@ namespace {
 // BF16 K/V (default; also readable by the single-token step path).
 struct KvBf16 final : KvFormat {
     const char * name() const override { return "bf16"; }
+    KvCodecs codecs() const override { return {{KvCodecId::Bf16, KvBasis::Raw}, {KvCodecId::Bf16, KvBasis::Raw}}; }
+    KvFormatInfo info() const override {
+        return {"bf16", codecs(), KvLossKind::Lossless, {true}, {{KvModelFamily::Qwen4, true, 0}}};
+    }
     bool selected_ok() const override { return true; }
     void attend_selected(const KvSelected & a) const override {
         const auto * k = static_cast<const __nv_bfloat16 *>(a.keys);
         const auto * v = static_cast<const __nv_bfloat16 *>(a.values);
         const tqllm_cuda::QsaDeviceSelection sel{a.positions, a.valid, a.width};
-        if ((a.scores && a.inv) || (a.tokens >= 32 && tqllm_cuda::qsa_tc_ok(a.heads, a.kvheads, a.head_dim)))  // grouped: K/V read once per kv head
+        if ((a.scores && a.inv) || (a.kernel_tokens() >= 32 && tqllm_cuda::qsa_tc_ok(a.heads, a.kvheads, a.head_dim)))  // grouped: K/V read once per kv head
             tqllm_cuda::qsa_attention_grouped(a.query, k, v, sel, a.scores, a.inv, a.output, a.tokens, a.first_cells, a.heads, a.kvheads, a.head_dim, a.stream, a.any_host);
         else
-            tqllm_cuda::qsa_attention_direct(a.query, k, v, sel, a.output, a.tokens, a.first_cells, a.heads, a.kvheads, a.head_dim, a.stream);
+            tqllm_cuda::qsa_attention_direct(a.query, k, v, sel, a.output, a.tokens, a.first_cells, a.heads, a.kvheads, a.head_dim, a.stream, a.kernel_tokens());
     }
     KvProvenance provenance() const override { return {"BF16 K and V (reference format, also read by the single-token path)"}; }
     bool compressed() const override { return false; }
@@ -71,6 +75,26 @@ public:
     KvQsaQuant(std::string n, std::string s, tqllm_cuda::QsaKvKind kk, tqllm_cuda::QsaKvKind vk)
         : name_(std::move(n)), summary_(std::move(s)), k_kind_(kk), v_kind_(vk) {}
     const char * name() const override { return name_.c_str(); }
+    KvCodecs codecs() const override {
+        auto side = [](tqllm_cuda::QsaKvKind k) -> KvSideCodec {
+            switch (k) {
+                case tqllm_cuda::QsaKvKind::Bf16: return {KvCodecId::Bf16, KvBasis::Raw};
+                case tqllm_cuda::QsaKvKind::Q8: return {KvCodecId::RawQ8, KvBasis::Raw};
+                case tqllm_cuda::QsaKvKind::Q4: return {KvCodecId::RawQ4, KvBasis::Raw};
+            }
+            return {};
+        };
+        return {side(k_kind_), side(v_kind_)};
+    }
+    KvFormatInfo info() const override {
+        KvFormatInfo out{name_, codecs(), KvLossKind::Measured, {true}, {}};
+        if (name_ == "qsa-q8") {
+            out.quality = {{KvModelFamily::Qwen4, true, 1}};
+        } else if (name_ == "qsa-q8q4") {
+            out.quality = {{KvModelFamily::Qwen4, true, 2}};
+        }
+        return out;
+    }
     KvProvenance provenance() const override { return {summary_.c_str(), "TQLLM", "tqllm", "Apache-2.0", "own"}; }
     size_t key_bytes(int64_t context, int kvheads, int head_dim) const override {
         const size_t blk = size_t(std::max(1, head_dim)) / 32;
@@ -88,7 +112,7 @@ public:
         tqllm_cuda::QsaDeviceSelection sel{a.positions, a.valid, a.width};
         tqllm_cuda::qsa_attention_selected_fmt(a.query, a.keys, a.values, sel, a.scores, a.inv, a.output,
                                                a.tokens, a.first_cells, a.heads, a.kvheads, a.head_dim,
-                                               k_kind_, v_kind_, a.stream);
+                                               k_kind_, v_kind_, a.stream, a.kernel_tokens());
     }
 };
 

@@ -5,6 +5,8 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <iterator>
@@ -110,15 +112,60 @@ inline size_t device_process_used_bytes() {
     return 0;
 }
 
-// Name and id of the current GPU, "" when unknown: which card a stored measurement belongs to.
+namespace detail {
+// Format "<name>|<uuid>[|pci=<bdf>[x<width>]]" from GPU properties; skips link-width lookup when exact BDF is unknown.
+template <class WidthFn>
+inline std::string format_gpu_identity(const char * name, const char (&uuid)[16],
+                                       const char * pci_bus_id, int pci_domain, int pci_bus, int pci_device,
+                                       bool integrated, WidthFn && link_width_fn) {
+    std::string id = std::string(name ? name : "") + '|';
+    char hex[3];
+    for (char b : uuid) { std::snprintf(hex, sizeof hex, "%02x", unsigned(uint8_t(b))); id += hex; }
+    std::string pci;
+    bool exact_bdf = false;
+    if (pci_bus_id && pci_bus_id[0]) {
+        pci = pci_bus_id;
+        for (char & c : pci) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        exact_bdf = true;
+    } else if (pci_domain || pci_bus || pci_device) {
+        char bdf[32];
+        // Device properties lack the PCI function; omit ".func" and skip sysfs rather than guessing .0.
+        std::snprintf(bdf, sizeof bdf, "%04x:%02x:%02x",
+                      unsigned(pci_domain), unsigned(pci_bus) & 0xFFu, unsigned(pci_device) & 0xFFu);
+        pci = bdf;
+    }
+    if (!pci.empty()) {
+        id += "|pci=" + pci;
+        if (exact_bdf && !integrated) {
+            const int width = link_width_fn(pci);
+            if (width > 0 && width <= 32) id += 'x' + std::to_string(width);
+        }
+    }
+    return id;
+}
+}  // namespace detail
+
+// Name, UUID, and PCIe topology of the current GPU, "" when unknown: which card and link a stored measurement belongs to.
 inline std::string gpu_identity() {
     int dev = 0;
     cudaDeviceProp prop{};
     if (cudaGetDevice(&dev) != cudaSuccess || cudaGetDeviceProperties(&prop, dev) != cudaSuccess) { (void)cudaGetLastError(); return {}; }
-    std::string id = std::string(prop.name) + '|';
-    char hex[3];
-    for (char b : prop.uuid.bytes) { std::snprintf(hex, sizeof hex, "%02x", unsigned(uint8_t(b))); id += hex; }
-    return id;
+    char bus_id[64] = {};
+    const bool has_bus = (cudaDeviceGetPCIBusId(bus_id, sizeof(bus_id), dev) == cudaSuccess && bus_id[0]);
+    if (!has_bus) (void)cudaGetLastError();
+    auto read_link_width = [](const std::string & pci) -> int {
+#if defined(__linux__)
+        std::ifstream wf("/sys/bus/pci/devices/" + pci + "/current_link_width");
+        int width = 0;
+        if (wf >> width) return width;
+#else
+        (void)pci;
+#endif
+        return 0;
+    };
+    return detail::format_gpu_identity(prop.name, prop.uuid.bytes, has_bus ? bus_id : nullptr,
+                                       prop.pciDomainID, prop.pciBusID, prop.pciDeviceID,
+                                       prop.integrated != 0, read_link_width);
 }
 
 namespace detail {

@@ -3,6 +3,7 @@
 // Flash-Next decode rules (no CUDA): the F39 verify path choice, the F38 slots=auto keep, the adaptive draft stop.
 #include "models/qwen/qwen4exp/reply_step.hpp"
 #include "models/qwen/qwen4exp/decode_rules.hpp"
+#include "models/qwen/qwen4exp/fn_kv_select.hpp"
 #include "models/qwen/qwen4exp/memory_plan.hpp"
 #include "models/qwen/qwen4exp/prefill_plan.hpp"
 #include "experts/packed_span.hpp"
@@ -17,7 +18,15 @@
 
 using namespace tqllm::flashnext;
 static int failures = 0;
+static FnAutoKvChoice sel_builtin_auto_kv(size_t hr, size_t nb, size_t n8, size_t n4, bool sc = false, int ctx = 131072, bool all_fit = true, bool bfw = false, bool ex = false, size_t hc = ~size_t(0)) {
+    static const tqllm::KvFormatInfo d_bf16{"bf16", kFnBf16Codecs, tqllm::KvLossKind::Lossless, {true}, {{tqllm::KvModelFamily::Qwen4, true, 0}}};
+    static const tqllm::KvFormatInfo d_q8{"qsa-q8", kFnQ8Codecs, tqllm::KvLossKind::Measured, {true}, {{tqllm::KvModelFamily::Qwen4, true, 1}}};
+    static const tqllm::KvFormatInfo d_q8q4{"qsa-q8q4", kFnQ8Q4Codecs, tqllm::KvLossKind::Measured, {true}, {{tqllm::KvModelFamily::Qwen4, true, 2}}};
+    return fn_select_auto_kv({{&d_bf16, nb, true}, {&d_q8, n8, true}, {&d_q8q4, n4, true}}, {hr, hc, sc, ctx, all_fit, bfw, ex, false, tqllm::KvModelFamily::Qwen4});
+}
+static bool is_auto_kv_pick(const FnAutoKvChoice & c, const char * nm, bool borrow = false) { return c.info && c.info->name == nm && c.borrow_banks == borrow; }
 static void check(bool ok, const std::string & what) { if (!ok) { std::printf("FAIL %s\n", what.c_str()); ++failures; } }
+int test_decode_rules_kv_keep();
 
 int main() {
     {   // the tiled expert layout only where its kernels exist: a V100 (no mma m16n8) keeps plain rows
@@ -1027,8 +1036,8 @@ int main() {
               cpu_miss_auto_type(23, true) && !cpu_miss_auto_type(23, false) &&
               !cpu_miss_auto_type(306) && !cpu_miss_auto_type(335),
               "GGML_TQT (306) and Volta (!mma) Q8_0/IQ4_NL/IQ4_XS keep adaptive 5 drafts by default");
-        check(!cpu_miss_supports_type(307) && !cpu_miss_supports_type(308) && !cpu_miss_supports_type(330) && !cpu_miss_supports_type(334) && !cpu_miss_supports_type(341) &&
-              !cpu_miss_supports_type(342) && !cpu_miss_supports_type(343) && !cpu_miss_supports_type(346) &&
+        check(!cpu_miss_supports_type(307) && !cpu_miss_supports_type(308) && !cpu_miss_supports_type(320) && !cpu_miss_supports_type(330) && !cpu_miss_supports_type(334) && !cpu_miss_supports_type(341) &&
+              !cpu_miss_supports_type(342) && !cpu_miss_supports_type(343) && !cpu_miss_supports_type(346) && !cpu_miss_supports_type(380) && !cpu_miss_supports_type(383) && !cpu_miss_supports_type(386) && !cpu_miss_supports_type(1023) && !cpu_miss_supports_type(1024) &&
               !cpu_miss_supports_type(350) && !cpu_miss_supports_type(358) && !cpu_miss_auto_type(350, true) &&
               !cpu_miss_auto_type(361, true) && !cpu_miss_supports_type(-1),
               "CpuMissPool excludes TQT2/TQT3/FNT/FITQ/FITQ2 types");
@@ -1077,6 +1086,7 @@ int main() {
         check(!side_branches(false, false, false, false), "host maps (a card that streams experts): none");
         check(!side_branches(true, true, false, false) && !side_branches(true, false, true, false) && !side_branches(true, false, false, true),
               "several sequences, a prefill sink or --split experts: none");
+        check(!side_branches(true, false, false, false, true), "weights whose kernels share one scratch: none");
         // the MTP catch-up after a step only when something drafts
         check(!mtp_after_step(0, false), "drafts=0 without DFlash2: no MTP catch-up per step");
         check(mtp_after_step(1, false) && mtp_after_step(3, false) && mtp_after_step(0, true), "drafting servers keep it");
@@ -1314,22 +1324,23 @@ int main() {
         check(gdn_fused_arch_ok(12, 0) && gdn_fused_arch_ok(12, 1),
               "gdn_fused_arch_ok: enabled on sm_120 and sm_121");
     }
-    {   // auto KV: the most exact format that fits beside every expert bank, else BF16 with host K/V (never a lossy K/V that
-        // still borrows banks: 3090 UD-IQ4_XS 262K, 12-07, 196 -> 97 tok/s after a 105K prompt)
-        const size_t MB = size_t(1) << 20;
-        check(pick_auto_kv(4000 * MB, 3590 * MB, 1900 * MB, 1300 * MB) == AutoKv::Bf16, "auto kv: bf16 when it fits");
-        check(pick_auto_kv(2000 * MB, 3590 * MB, 1900 * MB, 1300 * MB) == AutoKv::Q8, "auto kv: q8 when only it and q8q4 fit");
-        check(pick_auto_kv(1500 * MB, 3590 * MB, 1900 * MB, 1300 * MB) == AutoKv::Q8Q4, "auto kv: q8q4 when only it fits");
-        check(pick_auto_kv(0, 3590 * MB, 3470 * MB, 3448 * MB) == AutoKv::Bf16Host,
-              "auto kv: nothing fits beside the banks (3090 UD-IQ4_XS 262K) -> bf16 + host K/V, not q8q4");
+    {   const size_t MB = size_t(1) << 20;
+        check(is_auto_kv_pick(sel_builtin_auto_kv(4000 * MB, 3590 * MB, 1900 * MB, 1300 * MB), "bf16"), "auto kv: bf16 when it fits");
+        check(is_auto_kv_pick(sel_builtin_auto_kv(2000 * MB, 3590 * MB, 1900 * MB, 1300 * MB), "qsa-q8"), "auto kv: q8 when only it and q8q4 fit");
+        check(is_auto_kv_pick(sel_builtin_auto_kv(1500 * MB, 3590 * MB, 1900 * MB, 1300 * MB), "qsa-q8q4"), "auto kv: q8q4 when only it fits");
+        check(is_auto_kv_pick(sel_builtin_auto_kv(0, 3590 * MB, 3470 * MB, 3448 * MB, false, 131072, false, false, true), "bf16"),
+              "auto kv: nothing fits beside the banks with --exact -> bf16 + host K/V, not q8q4");
     }
     {   check(resolve_fn_kv_name(nullptr) == "bf16" && resolve_fn_kv_name("") == "bf16" &&
               resolve_fn_kv_name("f16") == "bf16" && resolve_fn_kv_name("bf16") == "bf16" &&
+              resolve_fn_kv_name("bf16/bf16") == "bf16" && resolve_fn_kv_name("f16/bf16") == "bf16" &&
               resolve_fn_kv_name("q8") == "qsa-q8" && resolve_fn_kv_name("q8/q8") == "qsa-q8" &&
-              resolve_fn_kv_name("q8_0") == "qsa-q8" && resolve_fn_kv_name("qsa-q8") == "qsa-q8" &&
-              resolve_fn_kv_name("q8/q4") == "qsa-q8q4" && resolve_fn_kv_name("q8_0/q4_0") == "qsa-q8q4" &&
-              resolve_fn_kv_name("tq3") == "tq3",
-              "resolve_fn_kv_name maps Q8/Q4 aliases cleanly and preserves unknown/explicit names");
+              resolve_fn_kv_name("q8_0") == "qsa-q8" && resolve_fn_kv_name("q8_0/q8_0") == "qsa-q8" &&
+              resolve_fn_kv_name("qsa-q8") == "qsa-q8" && resolve_fn_kv_name("q8/q4") == "qsa-q8q4" &&
+              resolve_fn_kv_name("q8_0/q4_0") == "qsa-q8q4" && resolve_fn_kv_name("q8/q4_0") == "qsa-q8q4" &&
+              resolve_fn_kv_name("q8_0/q4") == "qsa-q8q4" && resolve_fn_kv_name("tq3") == "tq3" &&
+              resolve_fn_kv_name("a/b/c") == "a/b/c" && resolve_fn_kv_name("bogus") == "bogus",
+              "resolve_fn_kv_name maps Q8/Q4/BF16 aliases cleanly and preserves unknown/explicit names");
     }
     {   // Section 1: expert-path selection table per (format, cc, rows, dedup) across FullSlots, CacheSplit, Fallback, Waves
         const int ccs[] = {70, 86, 89, 120, 121};
@@ -1809,28 +1820,28 @@ int main() {
               "REAP-128E: Volta MTP bank clamps to 128/128 experts and 40x128 shares the Qwen4 layer entropy profile");
         {
             const size_t MB = size_t(1) << 20;
-            check(pick_auto_kv_long(3500 * MB, 22000 * MB, 12500 * MB, 9800 * MB, true, 1048576, true) == AutoKv::Q8Q4,
+            check(is_auto_kv_pick(sel_builtin_auto_kv(3500 * MB, 22000 * MB, 12500 * MB, 9800 * MB, true, 1048576, true), "qsa-q8q4"),
                   "16 GB REAP-128E at 1M context: auto-KV selects qsa-q8q4 + host_kv when all experts fit");
-            check(pick_auto_kv_long(3500 * MB, 22000 * MB, 12500 * MB, 9800 * MB, false, 1048576, true, false, true) == AutoKv::Bf16Host &&
-                  pick_auto_kv_long(3500 * MB, 22000 * MB, 12500 * MB, 9800 * MB, true, 131072, true, false, true) == AutoKv::Bf16Host &&
-                  pick_auto_kv_long(3500 * MB, 22000 * MB, 12500 * MB, 9800 * MB, true, 1048576, false, false, true) == AutoKv::Bf16Host,
-                  "--exact on: pick_auto_kv_long keeps BF16 host K/V when nothing fits (a lossy KV is an exact conflict)");
-            check(pick_auto_kv_long(3500 * MB, 22000 * MB, 12500 * MB, 9800 * MB, false, 1048576, true) == AutoKv::Q8 &&
-                  pick_auto_kv_long(3500 * MB, 22000 * MB, 12500 * MB, 9800 * MB, true, 131072, true) == AutoKv::Q8 &&
-                  pick_auto_kv_long(3500 * MB, 22000 * MB, 12500 * MB, 9800 * MB, true, 1048576, false) == AutoKv::Q8,
+            check(is_auto_kv_pick(sel_builtin_auto_kv(3500 * MB, 22000 * MB, 12500 * MB, 9800 * MB, false, 1048576, true, false, true), "bf16") &&
+                  is_auto_kv_pick(sel_builtin_auto_kv(3500 * MB, 22000 * MB, 12500 * MB, 9800 * MB, true, 131072, true, false, true), "bf16") &&
+                  is_auto_kv_pick(sel_builtin_auto_kv(3500 * MB, 22000 * MB, 12500 * MB, 9800 * MB, true, 1048576, false, false, true), "bf16"),
+                  "--exact on: fn_select_auto_kv keeps BF16 host K/V when nothing fits (a lossy KV is an exact conflict)");
+            check(is_auto_kv_pick(sel_builtin_auto_kv(3500 * MB, 22000 * MB, 12500 * MB, 9800 * MB, false, 1048576, true), "qsa-q8") &&
+                  is_auto_kv_pick(sel_builtin_auto_kv(3500 * MB, 22000 * MB, 12500 * MB, 9800 * MB, true, 131072, true), "qsa-q8") &&
+                  is_auto_kv_pick(sel_builtin_auto_kv(3500 * MB, 22000 * MB, 12500 * MB, 9800 * MB, true, 1048576, false), "qsa-q8"),
                   "--exact off: no BF16 fallback; q8 with host K/V when no device format fits");
             // .188 3090 driving the display (12-16): all banks + working room fit, a full 140K context beside them does not
-            check(pick_auto_kv_long(0, 3590 * MB, 3470 * MB, 3448 * MB, false, 140000, false, true) == AutoKv::Q8Borrow &&
-                  pick_auto_kv_long(0, 3590 * MB, 3470 * MB, 3448 * MB, false, 140000, false, false) == AutoKv::Q8 &&
-                  pick_auto_kv_long(0, 3590 * MB, 3470 * MB, 3448 * MB, true, 140000, false, true) == AutoKv::Q8 &&
-                  pick_auto_kv_long(0, 3590 * MB, 3470 * MB, 3448 * MB, false, 1048576, false, true) == AutoKv::Q8 &&
-                  pick_auto_kv_long(0, 3590 * MB, 3470 * MB, 3448 * MB, false, 140000, false, true, true) == AutoKv::Bf16Host &&
-                  pick_auto_kv_long(4000 * MB, 3590 * MB, 1900 * MB, 1300 * MB, false, 140000, true, true) == AutoKv::Bf16,
+            check(is_auto_kv_pick(sel_builtin_auto_kv(0, 3590 * MB, 3470 * MB, 3448 * MB, false, 140000, false, true), "qsa-q8", true) &&
+                  is_auto_kv_pick(sel_builtin_auto_kv(0, 3590 * MB, 3470 * MB, 3448 * MB, false, 140000, false, false), "qsa-q8") &&
+                  is_auto_kv_pick(sel_builtin_auto_kv(0, 3590 * MB, 3470 * MB, 3448 * MB, true, 140000, false, true), "qsa-q8") &&
+                  is_auto_kv_pick(sel_builtin_auto_kv(0, 3590 * MB, 3470 * MB, 3448 * MB, false, 1048576, false, true), "qsa-q8") &&
+                  is_auto_kv_pick(sel_builtin_auto_kv(0, 3590 * MB, 3470 * MB, 3448 * MB, false, 140000, false, true, true), "bf16") &&
+                  is_auto_kv_pick(sel_builtin_auto_kv(4000 * MB, 3590 * MB, 1900 * MB, 1300 * MB, false, 140000, true, true), "bf16"),
                   "auto kv: device qsa-q8 (banks borrowed) instead of BF16 host K/V when every bank + working room fits");
-            check(pick_auto_kv_long(1500 * MB, 3590 * MB, 1900 * MB, 1300 * MB, false, 140000, false, true, false, 400 * MB) == AutoKv::Q8Borrow &&
-                  pick_auto_kv_long(2000 * MB, 3590 * MB, 1900 * MB, 1300 * MB, false, 140000, false, true, false, 400 * MB) == AutoKv::Q8Borrow &&
-                  pick_auto_kv_long(2500 * MB, 3590 * MB, 1900 * MB, 1300 * MB, false, 140000, false, true, false, 2000 * MB) == AutoKv::Q8 &&
-                  pick_auto_kv_long(1500 * MB, 3590 * MB, 1900 * MB, 1300 * MB, false, 140000, false, true, true, 400 * MB) == AutoKv::Q8Q4,
+            check(is_auto_kv_pick(sel_builtin_auto_kv(1500 * MB, 3590 * MB, 1900 * MB, 1300 * MB, false, 140000, false, true, false, 400 * MB), "qsa-q8", true) &&
+                  is_auto_kv_pick(sel_builtin_auto_kv(2000 * MB, 3590 * MB, 1900 * MB, 1300 * MB, false, 140000, false, true, false, 400 * MB), "qsa-q8", true) &&
+                  is_auto_kv_pick(sel_builtin_auto_kv(2500 * MB, 3590 * MB, 1900 * MB, 1300 * MB, false, 140000, false, true, false, 2000 * MB), "qsa-q8") &&
+                  is_auto_kv_pick(sel_builtin_auto_kv(1500 * MB, 3590 * MB, 1900 * MB, 1300 * MB, false, 140000, false, true, true, 400 * MB), "qsa-q8q4"),
                   "auto kv: a q8 / q8q4 pick with host K/V becomes device qsa-q8 (banks borrowed) when every bank fits");
             check(small_card_max_chunk(true, 16384, 32768) == 16384 &&
                   small_card_max_chunk(false, 16384, 32768) == 32768 &&
@@ -1983,18 +1994,7 @@ int main() {
               presence_window_has(win, path.data(), int(path.size()) - 1, 64, 30),
               "pick() presence penalty: child of sibB penalizes ancestor 30 and not uncle 20");
     }
-    {   // full_step_warm_tag must distinguish sampled_head from plain temp==0 and greedy so head_matvec_into warms before capture.
-        const int tp = full_step_warm_tag(8, false, 3, true, false, false, 1, true);
-        const int ts = full_step_warm_tag(8, false, 3, true, false, true, 1, true);
-        const int tg = full_step_warm_tag(8, false, 3, true, true, false, 1, true);
-        check(tp != ts && ts != tg && tp != tg, "full_step_warm_tag: sampled_head distinct from plain and greedy");
-    }
-    {   // sample_head_topk_budget: int64 arithmetic prevents signed int overflow when top_k == INT_MAX with presence > 0.
-        check(sample_head_topk_budget(0.8f, 20, 0.f, 64, 128) == 20 && sample_head_topk_budget(0.8f, 20, 0.5f, 64, 128) == 84 &&
-              sample_head_topk_budget(0.8f, 100, 0.5f, 64, 128) == 0 && sample_head_topk_budget(0.8f, 2147483647, 0.5f, 64, 128) == 0 &&
-              sample_head_topk_budget(0.8f, 20, 0.5f, 0, 128) == 0 && sample_head_topk_budget(0.f, 20, 0.f, 64, 128) == 0,
-              "sample_head_topk_budget: exact cap and INT_MAX + presence overflow guard");
-    }
+    failures += test_decode_rules_kv_keep();
     std::printf("decode rules: %s\n", failures ? "FAIL" : "PASS");
     return failures ? 1 : 0;
 }

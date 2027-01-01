@@ -934,11 +934,23 @@ int main() {
         cudaFree(out);
         for (auto * p : keep) cudaFree(p);
     };
-    ud_case("iq4nl_IQ4L", 20, 32, 18, 40, 768, [&](uint8_t * blk) {
-        const __half d = __float2half(0.002f * (1 + byte(g) % 40) * (byte(g) % 2 ? 1 : -1));
-        std::memcpy(blk, &d, 2);
-        for (int i = 2; i < 18; ++i) blk[i] = uint8_t(byte(g));
-    });
+    for (const int cols : {768, 1856, 64, 192}) {  // 1856 = 29 x 64: the down experts of Nemotron 30B
+        ud_case(("iq4nl_IQ4L_" + std::to_string(cols)).c_str(), 20, 32, 18, 40, cols, [&](uint8_t * blk) {
+            const __half d = __float2half(0.002f * (1 + byte(g) % 40) * (byte(g) % 2 ? 1 : -1));
+            std::memcpy(blk, &d, 2);
+            for (int i = 2; i < 18; ++i) blk[i] = uint8_t(byte(g));
+        });
+    }
+    if (tqllm::has_mma_m16n8()) {  // rows of 64-column multiples keep the size of the file: Q8_0 made an 18 GiB model need 25
+        size_t bytes = 0;
+        static char sink[1 << 16];
+        const auto m = tqllm::weight_format(20)->load(std::vector<char>(size_t(4) * 1856 / 32 * 18), 4, 1856,
+            [&](const void *, size_t n) { bytes += n; return static_cast<const void *>(sink); }, nullptr);
+        if (bytes != size_t(4) * 1856 / 32 * 18 || std::string(m.fmt->name()) != "IQ4L") {
+            std::printf("FAIL iq4nl 1856 columns: %s, %zu bytes\n", m.fmt->name(), bytes);
+            ++failures;
+        }
+    }
     ud_case("q5k_K5", 13, 256, 176, 40, 768, [&](uint8_t * blk) {
         const __half d = __float2half(0.0004f * (1 + byte(g) % 40)), dm = __float2half(0.0006f * (1 + byte(g) % 40));
         std::memcpy(blk, &d, 2);

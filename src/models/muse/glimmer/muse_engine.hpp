@@ -80,9 +80,10 @@ struct HostWindow {
     char * p = nullptr;
     size_t n = 0;
     uint32_t saved_at = 0;
+    uint32_t floor = 0, saved_floor = 0;  // lowest position the live ring and the copy hold (MuseRingState)
     HostWindow() = default;
     ~HostWindow();
-    HostWindow(HostWindow && o) noexcept : p(std::exchange(o.p, nullptr)), n(std::exchange(o.n, 0)), saved_at(o.saved_at) {}
+    HostWindow(HostWindow && o) noexcept : p(std::exchange(o.p, nullptr)), n(std::exchange(o.n, 0)), saved_at(o.saved_at), floor(o.floor), saved_floor(o.saved_floor) {}
     HostWindow & operator=(HostWindow &&) = delete;
     bool reserve(size_t bytes);
 };
@@ -392,6 +393,7 @@ struct MuseEngine final : Engine, MemoryLoans {
     MuseRingState drafter_ring(const SlotState & st) const;
     MuseTurnReuse turn_reuse(const SlotState & st, const std::vector<uint32_t> & prompt) const;
     void begin_turn(SlotState & st, uint32_t prompt_len);
+    void shorten_kept(SlotState & st, uint32_t keep, const MuseTurnReuse & plan = {});  // cuts `cached`, records what the rings still hold
     void keep_turn_end(int slot, uint32_t written, uint32_t next);  // before a step to `next`: copy a ring it could take the prompt's end from
     void return_to_turn_end(int slot, const MuseTurnReuse & plan);
     void copy_model_window(SlotState & st, bool to_host);
@@ -473,6 +475,7 @@ struct MuseEngine final : Engine, MemoryLoans {
     void read_verify_amax(int n, uint32_t * dst);
     void commit(int) override {}
     void synchronize() override;
+    std::vector<Model::RankDevice> rank_devices() const override;
     uint32_t layers() const override { return hp.n_layer; }
     uint32_t hidden() const override { return hp.n_embd; }
     uint32_t vocab() const override { return hp.vocab_size; }

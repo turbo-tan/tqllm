@@ -2,11 +2,14 @@
 #include <cmath>
 // Flash-Next decode decisions that change exactness or memory, as pure functions (no CUDA) so tests/decode_rules.cpp can
 // check them on any machine.
+#include "env_flags.hpp"
+#include "kv_names.hpp"
 #include "image_cache_key.hpp"
 #include "gguf.hpp"
 #include "turn_chunks.hpp"
 #include <algorithm>
 #include <atomic>
+#include <climits>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -15,8 +18,6 @@
 #include <map>
 #include <stdexcept>
 #include <tuple>
-#include <cstdlib>
-#include <cstring>
 #include <cstddef>
 #include <vector>
 #include <string>
@@ -92,10 +93,10 @@ inline size_t kv_page_bytes(size_t n, size_t granule) {
 constexpr int kKvHostKeepDefault = 32768;
 constexpr int kKvHostKeepSmallCard = 16384;
 inline int default_kv_host_keep(bool small_card, const char * env = nullptr, size_t kv_pos_bytes = 0) {
-    if (env && *env) return std::atoi(env);
-    if (small_card) return kKvHostKeepSmallCard;
-    if (kv_pos_bytes > 0 && kv_pos_bytes <= 1088) return 2 * kKvHostKeepDefault;
-    return kKvHostKeepDefault;
+    const int fallback = small_card
+        ? kKvHostKeepSmallCard
+        : (kv_pos_bytes > 0 && kv_pos_bytes <= 1088 ? 2 * kKvHostKeepDefault : kKvHostKeepDefault);
+    return int(tqllm::parse_env_int(env, fallback, 0, INT_MAX));
 }
 // Small-VRAM discrete card (< 16 GiB free or <= 17000 MiB total): applies to both slots=auto and explicit partial
 // slots=N manifests so 16 GB cards keep the compact dense cache, staging slices, 64 MTP slots and host-KV defaults.
@@ -338,9 +339,10 @@ inline bool device_maps(int n, int topk, int bank_slots, int experts, bool spec,
 // A one-sequence decode / verify layer whose maps are built on the device (every expert resident, no host wait in the layer)
 // runs the work that only reads the layer's inputs on a parallel branch (fn_runtime.hpp SideBranch): the shared expert beside
 // the router and the routed experts, and in GDN layers the gate / alpha / beta projections beside the qkv projection and the
-// conv. Same kernels on the same inputs. Not with several sequences, a prefill sink or --split experts (their own orders).
-inline bool side_branches(bool device_maps_on, bool several_seqs, bool prefill_sink, bool expert_exchange) {
-    return device_maps_on && !several_seqs && !prefill_sink && !expert_exchange;
+// conv. Same kernels on the same inputs. Not with several sequences, a prefill sink or --split experts (their own orders), nor
+// with EXL3 weights: their kernels share one scratch, which one graph can only use on one stream.
+inline bool side_branches(bool device_maps_on, bool several_seqs, bool prefill_sink, bool expert_exchange, bool one_stream = false) {
+    return device_maps_on && !several_seqs && !prefill_sink && !expert_exchange && !one_stream;
 }
 // The MTP layer's catch-up after each decode step feeds only the next step's drafts: a server that never drafts (drafts=0
 // and no DFlash2 drafter) skips it (the plain step then runs the trunk and the head only).
@@ -772,7 +774,7 @@ inline size_t reply_grow_rows(size_t position, size_t ahead, size_t remaining, s
 inline size_t reply_tokens_left(size_t position, size_t ahead, size_t capacity) {
     return position + ahead + 8 < capacity ? capacity - position - ahead - 8 : 0;
 }
-inline bool kv_grow_reply_on() { static const bool on = [] { const char * e = std::getenv("TQFN_KV_GROW_REPLY"); return e && *e && *e != '0'; }(); return on; }
+inline bool kv_grow_reply_on() { static const bool on = tqllm::env_bool("TQFN_KV_GROW_REPLY", false); return on; }
 // the K/V rows the kept sequence has for the next request: kept_rows when it holds it, else it grows (its rows copied, or
 // more pages mapped) to the request plus room for the next turn, by a quarter at least so a long chat does not grow every
 // turn, never past the slot context; 0: the slot does not hold the request. Reading the whole prompt again instead cost a
@@ -860,11 +862,8 @@ inline bool pin_residual_at_start(size_t bytes, size_t host_ram, size_t availabl
 // 256K: 52-56 -> 65-71 tok/s; contexts up to 2 x 32K move nothing), off on unified memory (GB10: host and device memory are
 // the same). env (TQFN_KV_HOST) "0" / "1" forces it either way; unset, empty or "auto" (the documented default) keeps the
 // GPU's default (#224: atoi("auto") == 0 turned it off on a 16 GB 5080 and decode ran out of memory at 75K).
-inline bool kv_host_forced(const char * env) { return env && *env && std::strcmp(env, "auto") != 0; }
-inline bool kv_host_on(const char * env, bool vmm, bool unified) {
-    if (kv_host_forced(env)) return std::atoi(env) != 0 && vmm;
-    return vmm && !unified;
-}
+inline bool kv_host_forced(const char * env) { return tqllm::parse_env_bool(env, true) == tqllm::parse_env_bool(env, false); }
+inline bool kv_host_on(const char * env, bool vmm, bool unified) { return tqllm::parse_env_bool(env, !unified) && vmm; }
 
 // Tail skip runs in --exact off (idea: Strata's route-tail-skip; --exact on never skips): each token's ranks R and lower of
 // the top-k (tail_skip_targets, per token). One card: R = 8, the skip saves expert copies (3090, 1.9.0 hash prompts: decode
@@ -1263,7 +1262,8 @@ inline bool runs_on_cpu(int layer, int expert, bool resident, bool pool_serves_c
 // memory beside the expert cache's copy-engine DMA faulted the GPU on a 12 GB 3090 (Xid 31 / 32; reproduced without tqLLM:
 // docs ISSUE-12gb-np4-g2), and the pool did not pay at np 4 there. One request keeps it.
 // TQFN_CPU_MISS as cpu_miss_threads' env_threads: its value, -1 when unset
-inline int cpu_miss_env() { const char * v = std::getenv("TQFN_CPU_MISS"); return v ? std::atoi(v) : -1; }
+inline int parse_cpu_miss_env(const char * raw) noexcept { return int(tqllm::parse_env_int(raw, -1, -1, INT_MAX)); }
+inline int cpu_miss_env() { return tqllm::env_flags_detail::with_env_value("TQFN_CPU_MISS", -1, parse_cpu_miss_env); }
 // The pool's kernels are AVX2 (fn_cpu_experts.hpp): elsewhere (GB10 / DGX Spark, arm64) --exact off runs none; only an
 // explicit TQFN_CPU_MISS asks for it there, and the pool then refuses to start (11-18: --exact off on a GB10 failed every
 // request with "TQFN_CPU_MISS needs an x86 CPU with AVX2")
@@ -1279,13 +1279,15 @@ constexpr bool kCpuMissPoolBuilt = false;
 // skip 8 with the pool ran 75-118 tok/s, without it 77-119 (11-20, 2 rounds each), and on .188 the pool beside the copy
 // engine's DMA is the platform fault's trigger (20261120_skip3). Small cards keep it (their CPU-owned experts, F26).
 // Whether CpuMissPool can compute an expert projection of GGUF tensor type `type`: supports all non-trellis GGUF
-// formats plus GGML_TQT (306), excluding trellis formats without a fast CPU decoder (TQT2=307, TQT3=308, FNT=330..346).
+// formats plus GGML_TQT (306), excluding trellis formats the pool has no decoder for (TQT2=307, TQT3=308, X3=320, FNT=330..346, 380..383).
 inline bool cpu_miss_supports_type(int type) {
     if (type < 0) return false;
     if (type == 307 || type == 308) return false;        // GGML_TQT2, GGML_TQT3
+    if (type == 320) return false;                       // GGML_X3: a miss is copied to the card
     if (type >= 330 && type <= 346) return false;        // GGML_FNT*: 640- and 512-weight groups, FNT-kX
+    if (type >= 380 && type <= 386) return false;        // GGML_FNT*G768
     if (gguf_is_fitq_internal(uint32_t(type))) return false; // GGML_FITQ_* / GGML_FITQ2_*
-    if (type == 1023) return false;                      // GGML_FNT_SLOTS
+    if (type == 1023 || type == 1024) return false;      // GGML_FNT_SLOTS, GGML_FNT_SLOTS768
     return true;
 }
 // MTP expert slots on a small card: 64 on sm_80+; below sm_80 every expert of a <= 256-expert quantised trunk
@@ -1680,47 +1682,14 @@ inline std::vector<int> image_rope_positions(int P, const std::vector<tqllm::Ima
 // exist (sm_80+). Volta's expert kernels read plain rows: with tiled banks a V100 computed every routed expert of a prompt
 // from shuffled bytes (Qwen4-35B-A3B UD-IQ4_XS garbage, 2.0.0 - 2.1.0). Trellis files (TQ_XS) have no tiled form, so they ran.
 inline bool tile_expert_banks(bool mma_m16n8) { return mma_m16n8; }
-// Auto KV for one long sequence on a discrete card: the most exact format whose context state fits on the device beside
-// every expert bank. When none fits, BF16 with the K/V in host memory (2.1.2): a lossy device K/V that still borrows expert
-// banks halved decode after a 105K prompt on a 3090 (UD-IQ4_XS, qsa-q8q4: 196 -> 97 tok/s) and changed the output.
-enum class AutoKv { Bf16, Q8, Q8Q4, Bf16Host, Q8Borrow };  // Q8Borrow: device qsa-q8, long prompts borrow banks
-inline AutoKv pick_auto_kv(size_t headroom, size_t need_bf16, size_t need_q8, size_t need_q8q4) {
-    if (need_bf16 <= headroom) return AutoKv::Bf16;
-    if (need_q8 <= headroom) return AutoKv::Q8;
-    if (need_q8q4 <= headroom) return AutoKv::Q8Q4;
-    return AutoKv::Bf16Host;
-}
-// On 16 GB cards where all experts fit (e.g. REAP-128E: ~5.9 GiB banks) and context >= 256K, full-context K/V overflows
-// device VRAM onto host VMM pages: qsa-q8q4 + host_kv keeps all 128/128 banks resident while cutting 1M host-K/V RAM and
-// PCIe gather traffic by 2.46x (8.1 GiB vs 20.0 GiB BF16).
-// A discrete card that holds every bank plus the working room (decode reserve + MTP bank) but not a full context beside
-// them (a 3090 that also drives the display: ~1.5 GB less free): device qsa-q8 whose long prompts borrow banks beats
-// BF16 host K/V, whose host gather keeps decode graphs from capturing (.188 3090, UD-IQ4_XS + DFlash2, 140K context,
-// ad3767b30, 12-16: coding 334 -> 626 tok/s; 100K prompt 121 -> 187; short after it 108 -> 173; passkeys 3/3 both).
-// --exact off never falls back to BF16 host K/V: short of memory, the smaller format is the right trade (BF16 is twice
-// q8's host RAM and PCIe gather); only --exact on, where a lossy KV is a conflict, keeps BF16 host K/V.
-inline AutoKv pick_auto_kv_long(size_t headroom, size_t need_bf16, size_t need_q8, size_t need_q8q4,
-                                bool small_card, int context, bool all_experts_fit, bool banks_fit_working = false,
-                                bool exact = false, size_t host_cut = ~size_t(0)) {
-    const AutoKv base = pick_auto_kv(headroom, need_bf16, need_q8, need_q8q4);
-    // a q8 / q8q4 pick whose K/V would still live in host memory (need > host_cut) loses to device qsa-q8 with borrowed
-    // banks the same way BF16 host does (.188 3090, 12-16: the display moved 150 MB, auto chose q8q4 + host K/V, 410 tok/s)
-    const bool host_side = (base == AutoKv::Q8 && need_q8 > host_cut) || (base == AutoKv::Q8Q4 && need_q8q4 > host_cut);
-    if (host_side && !exact && !small_card && banks_fit_working && context <= 262144) return AutoKv::Q8Borrow;
-    if (base != AutoKv::Bf16Host) return base;
-    if (small_card && all_experts_fit && context >= 262144) return AutoKv::Q8Q4;
-    if (exact) return AutoKv::Bf16Host;
-    if (!small_card && banks_fit_working && context <= 262144) return AutoKv::Q8Borrow;
-    return AutoKv::Q8;  // q8 with its K/V in host memory (half BF16's)
-}
-// Map CLI / TQFN_KV names (including llama.cpp / --list-kv aliases) onto Flash-Next's QSA-capable KV formats.
+// Map CLI / TQFN_KV names (including mixed aliases like q8/q4_0 and bf16/bf16) onto Flash-Next's QSA-capable KV formats.
 inline std::string resolve_fn_kv_name(const char * raw) {
     if (!raw || !*raw) return "bf16";
-    const std::string s(raw);
-    if (s == "q8" || s == "q8/q8" || s == "q8_0" || s == "q8_0/q8_0") return "qsa-q8";
-    if (s == "q8/q4" || s == "q8_0/q4_0") return "qsa-q8q4";
-    if (s == "f16" || s == "bf16") return "bf16";
-    return s;
+    const std::string_view s(raw); const size_t sl = s.find('/');
+    if (sl != std::string_view::npos && s.find('/', sl + 1) != std::string_view::npos) return std::string(s);
+    const std::string n = sl == std::string_view::npos ? tqllm::canonical_kv_side(s)
+        : tqllm::canonical_kv_side(s.substr(0, sl)) + "/" + tqllm::canonical_kv_side(s.substr(sl + 1));
+    return (n == "bf16" || n == "bf16/bf16") ? "bf16" : (n == "q8" || n == "q8/q8") ? "qsa-q8" : n == "q8/q4" ? "qsa-q8q4" : std::string(s);
 }
 
 // Expert kernel selection (ExpertFmtCaps, select_expert_path): expert_path_rules.hpp, included at the top.
@@ -1843,8 +1812,9 @@ struct LiveDraftWindow {
 // Every rank enters min_all under the same (split && !head_only) guard; never guard it by residency.
 template<class MinAll>
 inline int agree_split_drafts(bool split, bool head_only, int req_drafts, int base_drafts,
-                              const LiveDraftWindow & live, bool every_expert_resident, const MinAll & min_all) {
-    int drafts = req_drafts > 0 ? req_drafts : live.window(base_drafts, every_expert_resident);
+                              const LiveDraftWindow & live, bool every_expert_resident, const MinAll & min_all,
+                              bool disable_spec = false) {
+    int drafts = disable_spec ? 0 : (req_drafts > 0 ? req_drafts : live.window(base_drafts, every_expert_resident));
     if (split && !head_only) min_all(drafts);
     return drafts;
 }

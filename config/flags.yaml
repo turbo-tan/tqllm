@@ -59,6 +59,10 @@ flags:
     kind: user
     default: "auto"
     doc: "DeepSeek-V4.1 / NemoChonk: elastic pinned host RAM tier for cold experts (auto: up to 60 % of host RAM, or when routed experts exceed host RAM up to 84 % with direct I/O / 75 % without direct I/O including NemoChonk and Windows, in 512 MiB chunks on discrete GPUs, off under WSL; NemoChonk on one GPU pins no more than the experts missing in VRAM need; off / 0: disable; N: cap at N GiB)"
+  - name: TQLLM_HOST_TIER_RESERVE
+    kind: user
+    default: "auto"
+    doc: "DeepSeek-V4.1 / NemoChonk: host RAM kept available beside pinned HostTier chunks (auto: 5 % of host RAM clamped to engine bounds, or 9 % for oversized direct-I/O models; N: explicit reserve in GiB >= 1.0, clamped to 4096; unified-memory GPUs keep their system floor)"
   - name: TQLLM_DS41_SUFFIX_DRAFT
     kind: user
     default: "auto"
@@ -289,6 +293,10 @@ flags:
     kind: debug
     default: "7"
     doc: "Draft node budget (1..15) for DFlash2 tree verification (total verify tokens = budget + 1)"
+  - name: TQFN_KEEP_MTP_WITH_DFLASH
+    kind: debug
+    default: "0"
+    doc: "1: keep the MTP expert bank loaded alongside DFlash2 under --drafter auto on full-resident Ampere+ GPUs"
   - name: TQFN_COPY_MIN
     kind: debug
     default: "6"
@@ -308,11 +316,11 @@ flags:
   - name: TQFN_PACK_PIN
     kind: user
     default: "1"
-    doc: "0: never pin the experts' pack in RAM; experts are read from the GGUF on demand and the page cache keeps them (for a box that needs its RAM; when the banks hold every expert, only refills after a borrowing prefill read the file)"
+    doc: "0: disable the pinned RAM experts pack (GGUF / non-experts= paths only; ignored with manifest experts=). Also defaults the host expert tier to 0 (no HostExpertTier and no POSIX_FADV_DONTNEED) unless TQFN_HOST_TIER_MB is set; when the banks hold every expert, only refills after a borrowing prefill read the file"
   - name: TQFN_HOST_TIER_MB
     kind: user
     default: "-"
-    doc: "N: at most N MiB of pinned host expert tier when experts are read on demand (0 = none), and no elastic tier chunks"
+    doc: "N: cap the pinned host expert tier budget (base + fixed chunks, including full_base_bytes) at N MiB when experts are read on demand (0 = disable tier and page eviction), and disable elastic tier chunks. Unset with TQFN_PACK_PIN=0 defaults to 0"
   - name: TQFN_KV
     kind: user
     default: "-"
@@ -358,3 +366,7 @@ flags:
     kind: debug
     default: "k3"
     doc: "k3 / u4h / 0: quantized top-16 candidate verify head with exact Q6_K rescore (0 disables)"
+  - name: TQLLM_MONGREL_KV_HMAC_KEY
+    kind: user
+    default: "-"
+    doc: "HMAC-SHA256 shared secret for verifying MongrelKV page manifests (mutually exclusive with --mongrel-kv-hmac-key-file; requires --enable-mongrel-kv-dir or --allow-mongrel-kv-inline)"

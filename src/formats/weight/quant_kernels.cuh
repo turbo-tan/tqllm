@@ -4,7 +4,9 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include <algorithm>
 #include <cstdint>
+#include <memory>
 
 namespace tqllm_cuda {
 void k_expert_gemm(int fmt, const uint8_t *, const void *, const __half *, __nv_bfloat16 *,
@@ -58,6 +60,13 @@ size_t mmq_act_bytes(int rows, int k);
 void mmq_quantize_act(const __half * x, int rows, int k, void * yq, cudaStream_t, int layout = 0);
 void mmq_quantize_act_rows(const __half * x, int rows, int k, const int * rows_of, const int * counts, int cap, int slots, void * yq, cudaStream_t, int layout = 0);
 int mmq_max_tiles(int cap, int slots);
+// Makes `tiles` (any buffer type with a count) large enough for a pass of `slots` lists of up to `cap` rows. It replaces the
+// buffer when it grows, so no queued work may still read the old one.
+template <class Buf> void fit_tile_list(std::unique_ptr<Buf> & tiles, int cap, int slots) {
+    const size_t need = size_t(std::max(1, mmq_max_tiles(cap, slots)));
+    if (tiles && tiles->count >= need) return;
+    tiles.reset(); tiles = std::make_unique<Buf>(need);
+}
 inline int mmq_device_tiles_bound(int total_assigns, int slots, int jb) {
     return (jb > 0 && slots > 0 && total_assigns > 0) ? (total_assigns + slots * (jb - 1)) / jb : 0;
 }

@@ -51,8 +51,12 @@ void vis_rope_pixtral_16(void * qkv16, const int * pos, int n, int heads, int hd
                          cudaStream_t);
 // merge x merge zero-padded spatial unfold from FP32 x[ph, pw, d] -> 16-bit out[ny * nx, d * merge * merge]
 void vis_unfold_merge_16(const float * x, void * out16, int ph, int pw, int d, int merge, bool bf16, cudaStream_t);
+// Optional backend-native BF16 hd == 128 bidirectional FlashAttention-2 fast path.
+// Returns true when launched; returns false to fall back to the portable kernel.
+bool vis_flash_attn_bf16_128_tc(const __nv_bfloat16 * qkv, __nv_bfloat16 * out, int n, int heads, float scale,
+                                cudaStream_t);
 // Full bidirectional tiled FlashAttention on 16-bit QKV [N, 3 * heads * hd] -> 16-bit O [N, heads * hd] (FP32 accum).
-// Uses BF16 MMA Tensor Cores on sm_80+ for hd == 128, and portable warp-tiled online softmax for other shapes / FP16.
+// Uses backend-native BF16 matrix cores when available for hd == 128, and portable warp-tiled online softmax otherwise.
 void vis_flash_attn_16(const void * qkv16, void * out16, int n, int heads, int hd, float scale, bool bf16,
                        cudaStream_t);
 

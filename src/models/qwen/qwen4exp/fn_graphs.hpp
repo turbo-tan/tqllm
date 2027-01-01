@@ -6,6 +6,8 @@
 // stayed (G2). Layers of one kind share an exec (every step updates all kernel parameters, weights included): one exec
 // per layer and variant (~11 x 49) held ~1.3 GB the expert banks had taken. A shape keeps a few execs, one per launch in
 // flight.
+#include "core/graph_lifetime_hooks.hpp"
+#include "debug.hpp"
 #include "decode_rules.hpp"
 #include <cuda_runtime.h>
 #include <cstdio>
@@ -44,7 +46,7 @@ class DecodeGraphs {
         for (auto & [k, v] : spare_) {
             for (auto & g : v) {
                 if (g.done) { cudaEventSynchronize(g.done); cudaEventDestroy(g.done); }
-                if (g.exec) cudaGraphExecDestroy(g.exec);
+                if (g.exec) tqllm::graph_exec_destroy(g.exec);
             }
         }
         spare_.clear();
@@ -107,15 +109,15 @@ public:
         auto rollback_new_slot = [&] {
             if (!added_to_pool || pool.empty()) return;
             Slot & back = pool.back();
-            if (back.exec) cudaGraphExecDestroy(back.exec);
+            if (back.exec) tqllm::graph_exec_destroy(back.exec);
             if (back.done) cudaEventDestroy(back.done);
             pool.pop_back();
         };
         if (slot->exec) {
             cudaGraphExecUpdateResultInfo info;
-            if (cudaGraphExecUpdate(slot->exec, cg, &info) != cudaSuccess) {
+            if (tqllm::graph_exec_update(slot->exec, cg, &info) != cudaSuccess) {
                 cudaGetLastError();
-                cudaGraphExecDestroy(slot->exec);
+                tqllm::graph_exec_destroy(slot->exec);
                 slot->exec = nullptr;
             }
         }
@@ -127,7 +129,7 @@ public:
                 ie = cudaMalloc(&tmp, size_t(1) << 44);
                 if (ie == cudaSuccess && tmp) { cudaFree(tmp); ie = cudaErrorMemoryAllocation; }
             } else {
-                ie = cudaGraphInstantiate(&slot->exec, cg, 0);
+                ie = tqllm::graph_exec_instantiate(&slot->exec, cg, 0);
             }
             if (ie != cudaSuccess) {
                 cudaGetLastError();
@@ -141,7 +143,7 @@ public:
         cudaGraphDestroy(cg);
         cg = nullptr;
         // TQLLM_DEBUG=graphs: launches and instantiations (an exec that cannot be updated in place is built again)
-        static const bool log = std::getenv("TQLLM_DEBUG") && std::strstr(std::getenv("TQLLM_DEBUG"), "graphs");
+        static const bool log = tqllm::debug_on("graphs");
         if (log && ++launched_ % 4096 == 0)
             std::fprintf(stderr, "tqllm: decode graphs: %zu launches, %zu instantiated, %zu execs\n", launched_, instantiated_, execs());
         if (const cudaError_t le = cudaGraphLaunch(slot->exec, stream); le != cudaSuccess) {
@@ -170,7 +172,7 @@ public:
                 if (g.done) cudaEventSynchronize(g.done);
                 if (g.exec && g.done && spares.size() < kExecsPerShape) { spares.push_back(g); continue; }
                 if (g.done) cudaEventDestroy(g.done);
-                if (g.exec) cudaGraphExecDestroy(g.exec);
+                if (g.exec) tqllm::graph_exec_destroy(g.exec);
             }
             it = pools_.erase(it);
         }

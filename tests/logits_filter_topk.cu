@@ -152,6 +152,59 @@ int main() {
         check(threw, "out_topk with max_cand > 4096 throws std::invalid_argument");
     }
 
+    // logits_filter_exp with n = 40 > 32 (exercises logits_filter_init_k stride loop) both eagerly and under graph replay.
+    {
+        constexpr int V2 = 1024, N2 = 40, kMax2 = 128;
+        constexpr float temp2 = 0.7f, min_p2 = 1e-4f;
+        const float delta2 = std::log(min_p2) * temp2;
+        std::vector<float> hl2(size_t(N2) * V2);
+        std::vector<int> exp_cnt2(N2, 0);
+        for (int r = 0; r < N2; ++r) {
+            float * row = hl2.data() + size_t(r) * V2;
+            for (int v = 0; v < V2; ++v) row[v] = -25.f + 0.01f * float((v * 13 + r * 7) % 100);
+            const int peak = (r * 23 + 11) % V2;
+            row[peak] = 4.0f + 0.05f * float(r);
+            row[(peak + 17) % V2] = row[peak] - 1.5f;
+            float mx = row[0];
+            for (int v = 1; v < V2; ++v) mx = std::max(mx, row[v]);
+            const float cut = mx + delta2;
+            for (int v = 0; v < V2; ++v) if (row[v] > cut) ++exp_cnt2[r];
+        }
+        float * dl2 = nullptr, * dp2 = nullptr;
+        int * drm2 = nullptr, * did2 = nullptr, * dc2 = nullptr;
+        ck(cudaMalloc(&dl2, hl2.size() * sizeof(float)));
+        ck(cudaMalloc(&dp2, size_t(N2) * kMax2 * sizeof(float)));
+        ck(cudaMalloc(&drm2, N2 * sizeof(int)));
+        ck(cudaMalloc(&did2, size_t(N2) * kMax2 * sizeof(int)));
+        ck(cudaMalloc(&dc2, N2 * sizeof(int)));
+        ck(cudaMemcpy(dl2, hl2.data(), hl2.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+        cudaStream_t st = nullptr;
+        ck(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+        tqllm_cuda::logits_filter_exp(dl2, V2, N2, temp2, min_p2, drm2, dp2, did2, dc2, kMax2, st);
+        ck(cudaStreamSynchronize(st));
+        std::vector<int> got_c2(N2);
+        ck(cudaMemcpy(got_c2.data(), dc2, N2 * sizeof(int), cudaMemcpyDeviceToHost));
+        check(got_c2 == exp_cnt2, "logits_filter_exp n=40 (>32) eager counts match");
+
+        cudaGraph_t gr = nullptr;
+        cudaGraphExec_t ge = nullptr;
+        ck(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+        tqllm_cuda::logits_filter_exp(dl2, V2, N2, temp2, min_p2, drm2, dp2, did2, dc2, kMax2, st);
+        ck(cudaStreamEndCapture(st, &gr));
+        ck(cudaGraphInstantiate(&ge, gr, 0));
+        ck(cudaGraphDestroy(gr));
+        ck(cudaMemsetAsync(dc2, 0x7f, N2 * sizeof(int), st));
+        ck(cudaGraphLaunch(ge, st));
+        ck(cudaStreamSynchronize(st));
+        ck(cudaMemcpy(got_c2.data(), dc2, N2 * sizeof(int), cudaMemcpyDeviceToHost));
+        check(got_c2 == exp_cnt2, "logits_filter_exp n=40 (>32) graph replay counts match");
+
+        cudaGraphExecDestroy(ge);
+        cudaStreamDestroy(st);
+        cudaFree(dl2); cudaFree(dp2); cudaFree(drm2); cudaFree(did2); cudaFree(dc2);
+    }
+
     cudaFree(d_logits); cudaFree(d_params); cudaFree(d_rmax); cudaFree(d_cnt); cudaFree(d_cand); cudaFree(d_topk);
     return failures ? 1 : 0;
 }

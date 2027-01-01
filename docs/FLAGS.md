@@ -18,6 +18,7 @@ command-line options (`docs/CONFIG.md`).
 | `TQLLM_GLM_EXPERT_BUDGET_MB` | banks + 25 % | GLM-5.3-Flash: device bytes the expert banks plus loader staging may hold. With TQLLM_GLM_EXPERT_SLOTS it caps them; on its own it turns on the shared byte-budget plan (src/experts/expert_bank_plan.hpp), which gives every MoE layer top-k slots and the rest of the bytes to the layers whose routing spreads over more experts (measured over the prompt, re-planned when it ends) |  |
 | `TQLLM_GLM_EXPERTS` | - | GLM-5.3-Flash: packed expert file (glm-pack-experts MODEL.gguf OUT.tqfnexp) for the expert banks: a bank miss copies the expert instead of repacking it; the engine page-locks it when it is at most half the host RAM, which also lets it prefetch (TQLLM_GLM_EXPERT_PF); a bigger file copies misses through pinned staging |  |
 | `TQLLM_HOST_TIER` | auto | DeepSeek-V4.1 / NemoChonk: elastic pinned host RAM tier for cold experts (auto: up to 60 % of host RAM, or when routed experts exceed host RAM up to 84 % with direct I/O / 75 % without direct I/O including NemoChonk and Windows, in 512 MiB chunks on discrete GPUs, off under WSL; NemoChonk on one GPU pins no more than the experts missing in VRAM need; off / 0: disable; N: cap at N GiB) |  |
+| `TQLLM_HOST_TIER_RESERVE` | auto | DeepSeek-V4.1 / NemoChonk: host RAM kept available beside pinned HostTier chunks (auto: 5 % of host RAM clamped to engine bounds, or 9 % for oversized direct-I/O models; N: explicit reserve in GiB >= 1.0, clamped to 4096; unified-memory GPUs keep their system floor) |  |
 | `TQLLM_DS41_SUFFIX_DRAFT` | auto | DeepSeek-V4.1: SuffixCopy context-lookup speculative drafting depth (auto: adaptive up to 6 tokens, 0 / off: disable, 1..7: explicit max draft tokens) |  |
 | `TQLLM_DS41_DRAFT` | 0 | DeepSeek-V4.1: enable session-aware n-gram drafting (per-request SuffixCopy(2) + 32K session SuffixCopy(3) + adaptive policy) beside SuffixCopy (1 enables, 0 keeps default SuffixCopy) |  |
 | `TQLLM_DS41_DSPARK_CONF` | auto | DeepSeek-V4.1: DSpark neural drafter confidence gating (auto: survival policy slot0>=0.65 / cum>=0.48 on partial-VRAM expert banks, 0.25 / 0.15 on full-VRAM banks; 0 / off: accept all draft slots; float in [0.0, 1.0]: explicit per-slot cutoff) |  |
@@ -28,8 +29,8 @@ command-line options (`docs/CONFIG.md`).
 | `TQFN_DFL_TREE` | 1 | 0 / 1: 1 (default) = DFlash2 multi-branch tree verification; 0 = linear chain verification |  |
 | `TQFN_DRAFT_VOCAB` | - | FILE: the MTP draft vocabulary (overrides the manifest's draft_vocab) |  |
 | `TQFN_PACK_SHARE` | 0 | 1: with an experts file (manifest experts=), map this rank's slice of the pack read-only and pin the page-cache pages in place (cudaHostRegister) instead of copying it into a private pinned buffer, so every tqserve that opens the same file shares one copy in RAM (8 ranks of one model: ~13 GB private instead of ~70 GB). Not with sm_80+ tiled banks, which rewrite the pack in place; falls back to the private copy when the pinning is refused |  |
-| `TQFN_PACK_PIN` | 1 | 0: never pin the experts' pack in RAM; experts are read from the GGUF on demand and the page cache keeps them (for a box that needs its RAM; when the banks hold every expert, only refills after a borrowing prefill read the file) |  |
-| `TQFN_HOST_TIER_MB` | - | N: at most N MiB of pinned host expert tier when experts are read on demand (0 = none), and no elastic tier chunks |  |
+| `TQFN_PACK_PIN` | 1 | 0: disable the pinned RAM experts pack (GGUF / non-experts= paths only; ignored with manifest experts=). Also defaults the host expert tier to 0 (no HostExpertTier and no POSIX_FADV_DONTNEED) unless TQFN_HOST_TIER_MB is set; when the banks hold every expert, only refills after a borrowing prefill read the file |  |
+| `TQFN_HOST_TIER_MB` | - | N: cap the pinned host expert tier budget (base + fixed chunks, including full_base_bytes) at N MiB when experts are read on demand (0 = disable tier and page eviction), and disable elastic tier chunks. Unset with TQFN_PACK_PIN=0 defaults to 0 |  |
 | `TQFN_KV` | - | KV format for Flash-Next attention (name from the KV format registry; default bf16) |  |
 | `TQFN_KV_HOST` | auto | auto (default): on for discrete GPUs, off on unified memory; 1 / 0 force it. On: K/V older than TQFN_KV_HOST_KEEP positions lives in host memory after a long prompt (frees VRAM for expert banks; decode copies only the selected rows) |  |
 | `TQFN_KV_HOST_KEEP` | 32768 (16384 on small cards) | positions of K/V kept on the device with TQFN_KV_HOST=1 (16384 on <=16 GB cards so 32K-64K contexts offload old K/V; 32768 otherwise) |  |
@@ -38,6 +39,7 @@ command-line options (`docs/CONFIG.md`).
 | `TQFN_MTP_SLOTS` | 256 | MTP expert slots (every expert when the trunk keeps every expert; 64 on small cards) |  |
 | `TQFN_PREFILL_INT8` | 0 | 1 / 2: int8 activations for the layer-major expert GEMMs (per-32 / per-token scales) |  |
 | `TQFN_PRESENCE_LASTN` | 64 | N: Flash-Next presence_penalty window, the last N output tokens (0 = the whole output, as OpenAI / vLLM) |  |
+| `TQLLM_MONGREL_KV_HMAC_KEY` | - | HMAC-SHA256 shared secret for verifying MongrelKV page manifests (mutually exclusive with --mongrel-kv-hmac-key-file; requires --enable-mongrel-kv-dir or --allow-mongrel-kv-inline) |  |
 
 ## Debug
 
@@ -51,6 +53,7 @@ command-line options (`docs/CONFIG.md`).
 | `TQLLM_DFLASH_TAU` | 0 | Muse DFlash2: confidence threshold among top-16 candidates to truncate draft chain |  |
 | `TQLLM_TOPK_MT` | 0 | multi-tile override for u4h/k3 topk16 verification head (0 = auto) |  |
 | `TQFN_DFL_TREE_BUDGET` | 7 | Draft node budget (1..15) for DFlash2 tree verification (total verify tokens = budget + 1) |  |
+| `TQFN_KEEP_MTP_WITH_DFLASH` | 0 | 1: keep the MTP expert bank loaded alongside DFlash2 under --drafter auto on full-resident Ampere+ GPUs |  |
 | `TQFN_COPY_MIN` | 6 | Tokens of the text's end that must match before a copy draft replaces the DFlash2 tree (or its chain), and the least length of the copy (0 = never). With --exact on a copy has at most 7 tokens, so 8 or more turns these copies off there |  |
 | `TQFN_GPU_PLE` | 1 | 1 / 0: map per-layer token embeddings into device-readable pinned host memory when enough host RAM is free |  |
 | `TQFN_PREFILL_MXFP8` | 1 | 1 / 0: resident SM121 MXFP8 cuBLASLt GEMM for dense prefill projections >= --dense-min tokens |  |
@@ -182,7 +185,7 @@ Generated from `config/debug_keys.yaml`.
 | `moe_cpu_stats` |  | qwen35moe CPU expert pool: CPU time per job and GPU + handoff time between jobs, every 4000 jobs |
 | `moe_cpu_threads` | N | CPU expert threads for qwen35moe, DS41 HostTierCpuExec, and DSpark CPU offload (0: disable CPU experts) |
 | `layer_dump` | L:DIR | Flash-Next: every stage buffer of trunk layer L (mixers, attention block, shared and routed expert outputs, combine) as raw f32 files in DIR, to diff two GPUs stage by stage |
-| `moe_dump` | DIR[@L] | qwen35 MoE expert inputs of prefill chunks, layer L only with @L; Flash-Next: moe_dump:A-B:DIR, the routed experts' FP16 inputs and routes of trunk layers A..B per forward, for expert quantisers |
+| `moe_dump` | DIR[@L] | qwen35 MoE expert inputs of prefill chunks, layer L only with @L; Flash-Next and NemoChonk: moe_dump:A-B:DIR, the routed experts' FP16 inputs and routes of trunk layers A..B per forward, for expert quantisers |
 | `moe_nan` |  | Flash-Next decode split path: every layer call's routed-expert outputs checked for non-finite values; synchronises, slow |
 | `moe_profile` | FILE | qwen35 MoE: per-layer expert routing counts written at exit |
 | `moe_res_trace` | FILE | qwen35moe adaptive residency: committed routing per position to FILE (offline policy studies) |

@@ -117,7 +117,7 @@ struct Mxfp4 final : WeightFormat {
     size_t aux_row_bytes(int cols) const override { return (cols > 0 && (cols % 32) == 0) ? size_t(cols) / 32 : 0; }
     bool has_load_into() const override { return true; }
     bool has_row_split_load_into() const override { return true; }
-    void check_expert_support() const override { tqllm::require_mma("MXFP4 weights"); }
+    void check_expert_support() const override { tqllm::require_bf16("MXFP4 weights"); }
     bool load_into(const char * raw, size_t raw_bytes, int rows, int cols,
                    void * dst, size_t dst_bytes, void * dst_aux, size_t dst_aux_bytes, Mat & out) const override {
         if (!raw || rows <= 0 || cols <= 0 || (cols % 32) != 0) return false;
@@ -130,7 +130,7 @@ struct Mxfp4 final : WeightFormat {
         return true;
     }
     Mat load(const std::vector<char> & raw, int rows, int cols, const Upload & up, cudaStream_t) const override {
-        tqllm::require_mma("MXFP4 weights");
+        tqllm::require_bf16("MXFP4 weights");
         if (rows <= 0 || cols <= 0 || (cols % 32) != 0)
             throw std::runtime_error("MXFP4: expected positive rows and cols % 32 == 0");
         const size_t need_raw = size_t(rows) * size_t(cols >> 5) * 17u;
@@ -163,6 +163,7 @@ struct Mxfp4 final : WeightFormat {
     bool has_expert_matvec() const override { return true; }
     bool has_expert_matvec2() const override { return true; }
     bool has_expert_dedup() const override { return true; }
+    bool has_expert_gemm() const override { return true; }
     static void check_expert_bank(const char * op, const Mat & m, int rows, int experts, int capacity) {
         if (experts > 0 && capacity > 0 && (rows <= 0 || int64_t(experts) * int64_t(rows) > int64_t(m.rows)))
             throw std::invalid_argument(std::string("MXFP4: ") + op + " rows exceed matrix bank");

@@ -27,6 +27,9 @@
 
 ## 🔥 News
 
+- **3.9.0** (2026-12-29): faster long chats for Qwen4-35B, most of all TQX_mini and 16 GB cards, NemoChonk Nano TQX files with a bit rate for
+  every expert, `--exact strict`, and many fixes for tool calls, WSL 2 and several users.
+  [Release notes](https://github.com/turbo-tan/tqllm/releases/tag/v3.9.0)
 - **3.8.0** (2026-12-25): sparse attention for very long Muse-Glimmer-1.5 chats, new TQX files for Qwen4-35B and Muse on 16 GB cards, faster
   Qwen4-35B prompts, the DFlash2 drafter for several Qwen4-35B users on 16 GB cards, faster decoding on a Mac, and many memory fixes.
   [Release notes](https://github.com/turbo-tan/tqllm/releases/tag/v3.8.0)
@@ -69,6 +72,10 @@ tqllm                                            # starts the server; the first 
 tqllm models                                     # the downloaded models; tqllm asks which one to serve
 ```
 
+`tqllm settings` makes a file `settings.yaml` and prints where it is. Name another default model there (from Hugging
+Face or a file of yours), its drafter, and the context. Options on the command line come first, then this file, then the
+choice for your computer.
+
 More: [Mac guide](docs/guides/mac.md)
 
 </details>
@@ -80,7 +87,7 @@ More: [Mac guide](docs/guides/mac.md)
 sudo apt install python3-venv                    # once, on a fresh Ubuntu
 python3 -m venv ~/tqllm && . ~/tqllm/bin/activate
 pip install tqllm
-tqllm serve                                      # downloads Qwen3.8-27B on the first run
+tqllm serve                                      # downloads Muse-Glimmer-1.5-30B on the first run (3.9: Qwen3.8-27B)
 ```
 
 Not in the wheel or the Docker image: GTX 16 / RTX 20 / T4, A100 and Tesla V100. V100 runs with a
@@ -194,7 +201,7 @@ covered are in [Supported models](docs/SUPPORTED.md).
 </tr>
 <tr>
   <td nowrap><img src="https://raw.githubusercontent.com/turbo-tan/tqllm/main/docs/assets/model-icons/mistral.svg" width="20" height="20" alt="">&nbsp;<strong>NemoChonk Nano 95B-A7B</strong></td>
-  <td>official HF folder, llama.cpp <code>nemochonk</code> GGUF + vision (<a href="docs/models/nemochonk.md">notes</a>)</td>
+  <td><a href="https://huggingface.co/YTan2000/NemoChonk-Nano-95B-A7B-TQX">TQX_M</a>, official HF folder, llama.cpp <code>nemochonk</code> GGUF + vision (<a href="docs/models/nemochonk.md">notes</a>)</td>
   <td align="center">✓</td><td></td><td></td><td></td><td></td><td></td>
 </tr>
 <tr>
@@ -334,9 +341,11 @@ medians of 3 cold launches; prefill and chat decode are separate tests.
 <details open>
 <summary><h3><img src="https://raw.githubusercontent.com/turbo-tan/tqllm/main/docs/assets/model-icons/qwen.svg" width="24" height="24" alt=""> Qwen4-35B-A3B</h3></summary>
 
-- Qwen4-35B-A3B (Unsloth UD-IQ4_XS) on one RTX 3090, exact mode, MTP drafting: short prompts decode at **420 tok/s**
-  on code and **300 tok/s** on prose, and a **261K-token** prompt gets its first token in **48 s**
-  ([method and every length](docs/BENCHMARKS.md)).
+- Qwen4-35B-A3B (Unsloth UD-IQ4_XS) on one RTX 3090, exact mode, default drafter (3.9.0): code at **503 tok/s** in a short
+  chat, **438** with 32K tokens in the chat, **397** with 128K; prose at 295, 244 and 222 tok/s
+  ([every length](docs/BENCHMARKS.md#writing-speed-in-long-chats-390)).
+- Same file and card with MTP drafting (3.0.0): short prompts decode at 420 tok/s on code and 300 tok/s on prose, and a
+  **261K-token** prompt gets its first token in **48 s** ([method and every length](docs/BENCHMARKS.md)).
 - `--drafter auto` (3.3.0), one RTX 3090, UD-IQ4_XS: HumanEval+ coding decode 638 tok/s (pass 93.3 %), greedy
   312 tok/s, sampled (temp 1.0) 238 tok/s.
 - RTX 5060 Ti 16 GB, UD-IQ4_XS, 1,024-token greedy story (3.4.0): 128.1 tok/s.
@@ -363,7 +372,7 @@ on GB10.
 | `TQ_L` | 15.12 GB (4.34) | 0.03788 / 0.00353 | 95.20 % | 98.0 % (196/200) | 45.5 tok/s (273.9 text with DFlash2) | 2,436.9 tok/s | 17,744 MiB |
 
 <p align="center">
-  <img src="https://tqllm.com/assets/tqllm-3.8.0.png" alt="tqLLM 3.8.0" width="760">
+  <img src="https://tqllm.com/assets/tqllm-3.9.0.png" alt="tqLLM 3.9.0" width="760">
 </p>
 
 </details>

@@ -14,6 +14,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <numeric>
 #include <random>
 #include <vector>
@@ -890,8 +891,8 @@ int main() {
         std::snprintf(d, sizeof(d), "matvec max rel %.2e, dequant mismatches %d, rotation max abs %.2e", worst, dq_bad, rot_err);
         verdict("tq4_kernels", worst < 5e-3 && dq_bad == 0 && rot_err < 1e-2, d);
     }
-    { // lattice
-        const int n = 8, rank = 256, vocab = 1000;
+    for (int rank : {256, 48}) { // lattice (full-warp rank=256 and non-multiple-of-32 rank=48 with r < rank masking)
+        const int n = 8, vocab = 1000;
         std::vector<uint32_t> cand(size_t(n) * 16);
         for (auto & c : cand) c = g() % vocab;
         std::vector<float> unary(size_t(n) * 16);
@@ -916,11 +917,23 @@ int main() {
                     for (int r = 0; r < rank; ++r)
                         a += double(__bfloat162float(nx[size_t(cand[i * 16 + k]) * rank + r])) *
                              __bfloat162float(pv[size_t(p) * rank + r]) * __bfloat162float(gate[size_t(i) * rank + r]);
-                    worst = std::fmax(worst, std::fabs(a - got[(size_t(i) * 16 + j) * 16 + k]));
+                    const double e = std::fabs(a - got[(size_t(i) * 16 + j) * 16 + k]);
+                    if (!(e <= worst)) worst = e;  // propagate NaN
                 }
+        bool ok = worst < 1e-3 && cudaGetLastError() == cudaSuccess;
+        if (rank == 48) {
+            auto * dan = dev(std::vector<uint32_t>{anchor});
+            auto * dsm = dev(std::vector<float>(size_t(n) * 256, 0.f));
+            tqllm_cuda::dflash_lattice_multi(dc, du, dg, n * 16, n * rank, n * 256, rank, {dn}, {dpv},
+                                             n, rank, dsm, dan, 1, nullptr);
+            const auto gotm = host(dsm, size_t(n) * 256);
+            ok &= cudaGetLastError() == cudaSuccess && std::memcmp(got.data() + 256, gotm.data() + 256, size_t(n - 1) * 256 * sizeof(float)) == 0;
+            cudaFree(dan); cudaFree(dsm);
+        }
+        cudaFree(dc); cudaFree(du); cudaFree(dg); cudaFree(dn); cudaFree(dpv); cudaFree(ds);
         char d[64];
-        std::snprintf(d, sizeof(d), "max abs %.2e", worst);
-        verdict("dflash_lattice", worst < 1e-3, d);
+        std::snprintf(d, sizeof(d), "rank=%d max abs %.2e", rank, worst);
+        verdict(rank == 256 ? "dflash_lattice" : "dflash_lattice_r48", ok, d);
     }
     { // lattice on Q4_K selector tables: scores bit-identical to the lattice on the BF16 tables the host reference
       // dequantisation (dequantize_host, rounded to BF16) expands them to, as the engine did at load before
@@ -1005,6 +1018,18 @@ int main() {
         // the same seed and index reproduce the same drafts; a different seed changes some of them
         tqllm_cuda::dflash_chain_coupled(di, ds, want, dt, seed + 1, base, 1.f / T, cut, nullptr);
         verdict("dflash_chain_coupled_seed", host(dt, size_t(want)) != gotc || want < 3, "seed changes the draw");
+        // degenerate score rows (all NaN or all below log_cut) must fall back to entry 0 without OOB
+        std::vector<uint32_t> fallback_ref(want, 0u);
+        for (int i = 0; i < want; ++i) fallback_ref[size_t(i)] = idx[size_t(i + 1) * 16];
+        auto * d_nan = dev(std::vector<float>(score.size(), std::numeric_limits<float>::quiet_NaN()));
+        cudaMemset(dt, 0xff, size_t(want) * sizeof(uint32_t));
+        tqllm_cuda::dflash_chain_coupled(di, d_nan, want, dt, seed, base, 1.f / T, cut, nullptr);
+        const bool nan_ok = host(dt, size_t(want)) == fallback_ref && cudaGetLastError() == cudaSuccess;
+        cudaMemset(dt, 0xff, size_t(want) * sizeof(uint32_t));
+        tqllm_cuda::dflash_chain_coupled(di, ds, want, dt, seed, base, 1.f / T, +1.0f, nullptr);
+        const bool cut_ok = host(dt, size_t(want)) == fallback_ref && cudaGetLastError() == cudaSuccess;
+        cudaFree(d_nan);
+        verdict("dflash_chain_coupled_deg", nan_ok && cut_ok, "all-NaN and all-cut fall back to entry 0");
     }
     { // batched DFlash2 kernels vs single-sequence launches across varying sequence lengths & ring > 0
         const int S = 4, heads = 16, kvheads = 4, dim = 128, rot = 128, max_n = 8, nq = 6;

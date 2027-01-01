@@ -122,7 +122,7 @@ void test_dense_codes_and_shapes() {
                 check(got_b[i] == got_bf_full[i + 1], "BF16 vs unaligned BF16AsF32 mismatch");
                 check(__half2float(got_h[i]) == __half2float(__float2half_rn(got_b[i])), "F16FromBf16 mismatch");
                 check(__half2float(got_h[i]) == __half2float(got_h_ua[i + 1]), "aligned vs unaligned F16FromBf16 mismatch");
-                check(std::fabs(got_b[i] - round_bf16(ref[i])) <= 0.05f, "dense BF16 diff");
+                check(got_b[i] == round_bf16(got[i]), "dense BF16 mismatch vs F32");
             }
         }
 
@@ -420,23 +420,13 @@ void test_routed_experts_all_modes() {
         d_dmap.put(dmap);
         A8ExpertRoutes r_dedup{d_slots.p, nullptr, nullptr, tokens, topk, 0, 0, d_dmap.p, 4};
 
-        // Capture paired (g, u) + down dedup decode in a CUDA graph!
-        cudaStream_t st = nullptr;
-        ck(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
-        cudaGraph_t gr = nullptr;
-        cudaGraphExec_t ex = nullptr;
-        ck(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal));
-        efmt->act_a8(shared_desc, d_x.p, tokens, hidden, shared, st);
-        efmt->expert_gateup_a8(ga_bank, up_bank, ff, nullptr, r_dedup, {d_ga_dedup.p}, {d_up_dedup.p}, false, st,
-                               nullptr, shared, d_pair_ex.p);
-        efmt->expert_down_a8(dn_bank, hidden, d_dn_in.p, r_dedup, {d_dn_dedup.p}, false, st, d_dn_ws.p, d_dn_ex.p);
-        ck(cudaStreamEndCapture(st, &gr));
-        ck(cudaGraphInstantiate(&ex, gr, nullptr, nullptr, 0));
-        ck(cudaGraphLaunch(ex, st));
-        ck(cudaStreamSynchronize(st));
-        cudaGraphExecDestroy(ex);
-        cudaGraphDestroy(gr);
-        cudaStreamDestroy(st);
+        // Capture paired (g, u) + down dedup decode in a CUDA graph (run_in_cuda_graph syncs stream-0 d_dmap upload).
+        run_in_cuda_graph([&](cudaStream_t st) {
+            efmt->act_a8(shared_desc, d_x.p, tokens, hidden, shared, st);
+            efmt->expert_gateup_a8(ga_bank, up_bank, ff, nullptr, r_dedup, {d_ga_dedup.p}, {d_up_dedup.p}, false, st,
+                                   nullptr, shared, d_pair_ex.p);
+            efmt->expert_down_a8(dn_bank, hidden, d_dn_in.p, r_dedup, {d_dn_dedup.p}, false, st, d_dn_ws.p, d_dn_ex.p);
+        });
 
         const auto ga_f = d_ga_flat.get(ref_ga.size());
         const auto ga_d = d_ga_dedup.get(ref_ga.size());
@@ -765,7 +755,7 @@ void test_decode_fused_norot_and_splitk() {
                 DevBuf<char> dy_fused(off + out_b + guard_b), dy_ref(out_b);
                 ck(cudaMemset(dy_fused.p, 0xA5, off + out_b + guard_b));
                 fmt->project_a8(m, nullptr, dy_fused.p + off, mode, n, nullptr, nullptr, &sh);
-                mma(m, sh, n, 8, 1, dacc.p, nullptr, mode, nullptr);
+                mma(m, sh, n, 8, 1, dacc.p, nullptr, mode, nullptr, nullptr);
                 v2_epilogue(m, dacc.p, dy_ref.p, mode, n, 1, nullptr);
                 ck(cudaDeviceSynchronize());
                 std::vector<char> hall(off + out_b + guard_b), hr(out_b);
@@ -978,19 +968,10 @@ void test_decode_fused_norot_and_splitk() {
         DevBuf<float> dx_tok(x_tok.size()), dg_out(size_t(a) * rows), du_out(size_t(a) * rows);
         dx_tok.put(x_tok);
         DevBuf<char> dws_p(size_t(2) * efmt->a8_act_bytes(cols, a)), dex_p(ex_paired_b);
-        cudaStream_t pgs = nullptr;
-        ck(cudaStreamCreateWithFlags(&pgs, cudaStreamNonBlocking));
-        cudaGraph_t pgr = nullptr;
-        cudaGraphExec_t pgx = nullptr;
-        ck(cudaStreamBeginCapture(pgs, cudaStreamCaptureModeGlobal));
-        efmt->expert_gateup_a8(db, db_u, rows, dx_tok.p, r_dd, {dg_out.p}, {du_out.p}, false, pgs, dws_p.p, {}, dex_p.p);
-        ck(cudaStreamEndCapture(pgs, &pgr));
-        ck(cudaGraphInstantiate(&pgx, pgr, nullptr, nullptr, 0));
-        ck(cudaGraphLaunch(pgx, pgs));
-        ck(cudaStreamSynchronize(pgs));
-        cudaGraphExecDestroy(pgx);
-        cudaGraphDestroy(pgr);
-        cudaStreamDestroy(pgs);
+        // Drain stream-0 H2D uploads (db_u, dx_tok) before capturing on a non-blocking stream.
+        run_in_cuda_graph([&](cudaStream_t pgs) {
+            efmt->expert_gateup_a8(db, db_u, rows, dx_tok.p, r_dd, {dg_out.p}, {du_out.p}, false, pgs, dws_p.p, {}, dex_p.p);
+        });
         const auto gh = dg_out.get(size_t(a) * rows), uh = du_out.get(size_t(a) * rows);
         check(gh != uh, "paired asymmetric splits=4 banks produce distinct outputs");
         std::vector<float> ref_u(rows);
@@ -1443,17 +1424,11 @@ void test_fused_clamped_relu_sqr_parity() {
 
     // 2c. CUDA graph capture/replay for both fused entry points (succeeds with workspace, throws with null workspace).
     {
-        cudaStream_t gs = nullptr;
-        ck(cudaStreamCreateWithFlags(&gs, cudaStreamNonBlocking));
         const auto * f5 = weight_format(GGML_FITQ2_FQ5);
-        const Mat m5 = f5->load(make_v2_payload(5, 128, 256, true, false, 6580u), 128, 256, up, gs);
+        const Mat m5 = f5->load(make_v2_payload(5, 128, 256, true, false, 6580u), 128, 256, up, nullptr);
         DevBuf<float> gx(256), gy_eager(128), gy_graph(128);
         gx.put(make_inputs(256, 1, 6581u));
         DevBuf<char> gws(f5->a8_workspace_bytes(m5, 1, false));
-        check(f5->project_a8_clamped_relu_sqr(m5, gx.p, gy_eager.p, A8OutMode::F32, 1, 7.0f, gs, gws.p),
-              "dense eager graph ref");
-        ck(cudaStreamSynchronize(gs));
-
         const std::vector<int> sl1 = {0};
         DevBuf<int> d_sl1(1);
         d_sl1.put(sl1);
@@ -1463,6 +1438,13 @@ void test_fused_clamped_relu_sqr_parity() {
         const A8ExpertRoutes r1{d_sl1.p, nullptr, nullptr, 1, 1};
         DevBuf<char> gews(efmt->a8_act_bytes(F, 1));
         DevBuf<char> geex(std::max<size_t>(efmt->expert_a8_extra_bytes(L, F, r1, false), 16));
+        // Drain stream-0 H2D uploads before launching or capturing on the non-blocking stream.
+        ck(cudaDeviceSynchronize());
+        cudaStream_t gs = nullptr;
+        ck(cudaStreamCreateWithFlags(&gs, cudaStreamNonBlocking));
+        check(f5->project_a8_clamped_relu_sqr(m5, gx.p, gy_eager.p, A8OutMode::F32, 1, 7.0f, gs, gws.p),
+              "dense eager graph ref");
+        ck(cudaStreamSynchronize(gs));
         check(efmt->expert_down_a8_bf16_clamped_relu_sqr(d_bank, L, gxb.p, 7.0f, r1, {gye_eager.p}, true, gs, gews.p, geex.p),
               "expert eager graph ref");
         ck(cudaStreamSynchronize(gs));

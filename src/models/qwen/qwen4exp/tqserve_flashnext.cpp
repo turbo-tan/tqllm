@@ -6,19 +6,15 @@
 #include "gguf.hpp"
 #include "fitq_file.hpp"
 #include "tokenizer_path.hpp"
+#include "hf/hf_folder.hpp"
 #include "tqllm/tokenizer.hpp"
 
 namespace {
 using tqllm::flashnext::FlashNextEngine;
-// --kv wins; otherwise -ctk / -ctv (llama.cpp names) count: q8_0/q8_0 -> qsa-q8, q8_0/q4_0 -> qsa-q8q4. A pair without a
-// Flash-Next selected-position path (tq3, turbo3, ...) keeps the auto choice and says so instead of being dropped silently.
+// --kv wins; otherwise -ctk / -ctv (llama.cpp names) go through the same Flash-Next codec validation as --kv, so
+// unsupported or unknown pairs are refused instead of being dropped or falling back to BF16.
 std::string flashnext_kv_option(const tqllm::EngineOptions & o) {
-    if (!o.kv.empty() || (o.cache_k.empty() && o.cache_v.empty())) return o.kv;
-    const std::string name = tqllm::flashnext::resolve_fn_kv_name(o.kv_format().c_str());
-    bool ok = false;
-    try { ok = tqllm::kv_format(name)->selected_ok(); } catch (const std::exception &) {}
-    if (!ok) std::fprintf(stderr, "tqllm: -ctk/-ctv %s has no Flash-Next attention path; the KV format is chosen automatically\n", o.kv_format().c_str());
-    return ok ? name : std::string();
+    return tqllm::flashnext::fn_resolve_kv_option(o.kv, o.cache_k, o.cache_v, o.kv_format());
 }
 struct TpChannel final : tqllm::ByteChannel {  // the lockstep calls go over the link's host control socket
     explicit TpChannel(std::shared_ptr<tqllm::TpComm> t) : tp(std::move(t)) {}
@@ -26,6 +22,7 @@ struct TpChannel final : tqllm::ByteChannel {  // the lockstep calls go over the
     void recv(void * p, size_t n) override { tp->ctl_recv(p, n); }
     bool alive() const noexcept override { return tp->alive(); }
     void shutdown() noexcept override { tp->shutdown(); }
+    void mark_clean_stop() noexcept override { tp->mark_clean_stop(); }
     std::shared_ptr<tqllm::TpComm> tp;
 };
 std::unique_ptr<tqllm::Engine> make_flashnext(const std::string & manifest, const std::string & tokenizer, uint32_t context, int slots,
@@ -72,16 +69,28 @@ std::unique_ptr<tqllm::Engine> make_flashnext(const std::string & manifest, cons
         cfg.split = std::make_shared<tqllm::TpComm>(o.tp_rank, o.tp_world, o.tp_peer.empty() ? "127.0.0.1" : o.tp_peer, o.tp_port);
         cfg.split_at = o.split_at;
         auto comm = cfg.split;
-        auto e = std::make_unique<FlashNextEngine>(manifest, context, slots, cfg);
-        e->lockstep_channel = std::make_shared<TpChannel>(comm); e->lockstep_rank = o.tp_rank;  // Model wraps it
-        return e;
+        try {
+            auto e = std::make_unique<FlashNextEngine>(manifest, context, slots, cfg);
+            e->lockstep_channel = std::make_shared<TpChannel>(comm); e->lockstep_rank = o.tp_rank;  // Model wraps it
+            return e;
+        } catch (...) {
+            if (cfg.split) cfg.split->shutdown();
+            if (cfg.ep) cfg.ep->shutdown();
+            throw;
+        }
     }
-    return std::make_unique<FlashNextEngine>(manifest, context, slots, cfg);
+    try {
+        return std::make_unique<FlashNextEngine>(manifest, context, slots, cfg);
+    } catch (...) {
+        if (cfg.ep) cfg.ep->shutdown();
+        throw;
+    }
 }
 // a model path ending in .tqfn or a qwen4exp GGUF selects Flash-Next; this object file is linked
 // into tqserve directly (not through the static library), so its registration runs
 const bool registered_flashnext = (tqllm::register_engine({"flashnext", [](const std::filesystem::path & p) {
                                                                return p.extension() == ".tqfn" || tqllm::fitq::is_fitq_source(p) ||
+                                                                      (tqllm::hf_folder_arch(p.string()) == "qwen4exp" && tqllm::hf_folder_exl3(p.string())) ||
                                                                       (p.extension() == ".gguf" && tqllm::gguf_architecture(p.string()) == "qwen4exp");
                                                            },
                                                            &make_flashnext, /*exact_path*/ true, /*shared_context*/ true, /*native_qsa*/ true}), true);

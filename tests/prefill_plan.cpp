@@ -9,6 +9,7 @@
 #include <memory>
 #include <set>
 #include <stdexcept>
+#include <string>
 #include <vector>
 using namespace tqllm;
 
@@ -60,6 +61,8 @@ int main() {
     expect(p8.chunks == 4 && p32.chunks == 1, "4 chunks at 8K, 1 at 32K");
     expect(p32.host_copies * 4 == p8.host_copies, "one chunk streams a quarter of the expert bytes");
     expect(p8.host_copies > 170 * 1000 * MB && p8.host_copies < 200 * 1000 * MB, "8K chunks: ~174-192 GB streamed at 32K");
+    expect(std::string(prefill_expert_stream_label()) == "GB of experts to stream (plan estimate)",
+           "prefill labels expert traffic as a plan estimate");
     expect(p8.release == p8.need - free0 && p32.release > p8.release, "release covers the shortfall, more for 32K");
     // Flash-Next attention state: 12 attention layers, 2 kv heads x 256, indexer dim 128, sub-chunk 2048
     const size_t ctx32 = prefill_context_bytes(33024, 2048, 12, 2, 256, 128), ctx128 = prefill_context_bytes(126976, 2048, 12, 2, 256, 128);
@@ -76,7 +79,7 @@ int main() {
         const auto tune = tuning(tokens);
         const auto base = prefill_chunk_bytes(plain, tune, tokens);
         const auto fitq_bytes = prefill_chunk_bytes(fitq, tune, tokens);
-        expect(base.activations == 233 * MB + 5 * MB / 16, "existing FP16 expert-input estimate");
+        expect(base.activations == 245 * MB + 5 * MB / 16 + 1024, "FP16 expert-input estimate includes 16 MiB GPU pf_idx table at 16K/256E");
         expect(fitq_bytes.activations == base.activations + 128 * MB && fitq_bytes.total() == base.total() + 128 * MB,
                "16K FITQ prefill charges 128 MiB of FP32 expert inputs");
         const auto ordinary = prefill_plan(plain, tune, tokens, base.total());
@@ -384,6 +387,24 @@ int main() {
         const auto c_lo = prefill_choice(q4, tune_49k, 49500, r_lo.room, mtp_b, 0, 32768, 2048);
         expect(c_hi.chunk == c_lo.chunk && c_hi.block == c_lo.block,
                "--exact on: 49.5K prompt chooses identical chunk and selection block across transient free_bytes values");
+        {   // MongrelKV GPU cache bytes counted as reclaimable in room_for() keep a 16 GB card's fixed plan_room
+            // invariant (default and --exact on), whereas omitting them drops from_budget=false and shrinks chunk.
+            const size_t budget_16g = 12288 * MB, banks_16g = 11264 * MB, free_clean = 1152 * MB;
+            const size_t mk_cache_b = 512 * MB;
+            const auto r_clean = plan_room(budget_16g, free_clean, banks_16g, 0, 0, 0, false);
+            const auto r_uncounted = plan_room(budget_16g, free_clean - mk_cache_b, banks_16g, 0, 0, 0, false);
+            const auto r_counted = plan_room(budget_16g, free_clean - mk_cache_b, banks_16g, mk_cache_b, 0, 0, false);
+            const auto r_exact = plan_room(budget_16g, free_clean - mk_cache_b, banks_16g, mk_cache_b, 0, 0, true);
+            expect(r_clean.from_budget && !r_uncounted.from_budget && r_uncounted.room < r_clean.room,
+                   "16 GB plan_room: uncounted 512 MiB GPU cache drops from_budget=false and shrinks room");
+            expect(r_counted.from_budget && r_counted.room == r_clean.room && r_counted.have == r_clean.have &&
+                   r_exact.from_budget && r_exact.room == r_clean.room && r_exact.have == r_clean.have,
+                   "16 GB plan_room: counting mk_gpu_cache_bytes as reclaimable keeps room/have/from_budget invariant");
+            const auto ch_clean = prefill_choice(q4, tune_49k, 49500, r_clean.room, mtp_b, 0, 32768, 2048);
+            const auto ch_counted = prefill_choice(q4, tune_49k, 49500, r_counted.room, mtp_b, 0, 32768, 2048);
+            expect(ch_counted.chunk == ch_clean.chunk && ch_counted.block == ch_clean.block,
+                   "16 GB plan_room: populated GPU cache plans identical chunk and selection block");
+        }
         {   // another program took GPU memory after the start: the plan on the fixed room is refused by the ledger, and the
             // plan on what is free then fits (8 GB card, 27.6K prompt: "5222 MB needed, 4797 MB free after releasing 40 banks")
             const auto tune_8g = [&](int chunk, int block) {
@@ -669,6 +690,64 @@ int main() {
         }
         expect(same, "slots of their own size: every plan counts exactly the staging its uploads need");
         expect(uniform, "one slot size: staging is the number of experts times their size");
+    }
+    {
+        expect(prefill_gpu_pass_ok(8192, 256) && prefill_gpu_pass_ok(16384, 256) && prefill_gpu_pass_ok(16384, 512),
+               "gpu prefill pass allows up to 16K chunks when experts <= 512");
+        expect(!prefill_gpu_pass_ok(16384, 1024) && !prefill_gpu_pass_ok(32768, 256) && !prefill_gpu_pass_ok(0, 256),
+               "gpu prefill pass rejects >512 experts at 16K and >16K chunks");
+        // prefill_chunk_bytes budgets the actual E * (1 + n) * 4 persistent pf_idx table when prefill_gpu_pass_ok is true
+        const PrefillShape e512{2048, 4, 512, 8, 512, 40, 0};
+        const PrefillShape e1024{2048, 4, 512, 8, 1024, 40, 0};
+        const auto b512 = prefill_chunk_bytes(e512, tuning(16384), 16384);
+        const auto b1024 = prefill_chunk_bytes(e1024, tuning(16384), 16384);
+        expect(b512.activations == b1024.activations + 28 * MB + 2048,
+               "16K/512E budgets full 32 MiB pf_idx table (+28 MiB over 8*A*4 fallback)");
+        // Multi-chunk prompts with primary chunk > 16384 (or > 8192 when E > 512) must also budget a GPU-routed tail
+        const auto single_18k = prefill_chunk_bytes(e512, tuning(18432), 18432);
+        const auto multi_34k = prefill_chunk_bytes(e512, tuning(18432), 34816);  // chunk 1 = 18432, tail = 16384
+        const size_t pf_idx_18k_fallback = 8 * size_t(18432) * 8 * 4;  // 4.5 MiB
+        const size_t pf_idx_16k_gpu = size_t(512) * 16385 * 4;         // 32 MiB + 2 KiB
+        expect(multi_34k.activations == single_18k.activations + (pf_idx_16k_gpu - pf_idx_18k_fallback),
+               "multi-chunk 18K + 16K tail (512E) budgets persistent 32 MiB GPU pf_idx table");
+        const auto single_16k_e1024 = prefill_chunk_bytes(e1024, tuning(16384), 16384);
+        const auto multi_24k_e1024 = prefill_chunk_bytes(e1024, tuning(16384), 24576);  // chunk 1 = 16384, tail = 8192
+        expect(multi_24k_e1024.activations == single_16k_e1024.activations + (size_t(1024) * 8193 * 4 - 4 * MB),
+               "multi-chunk 16K + 8K tail (1024E) budgets persistent 32 MiB GPU pf_idx table");
+        // ledger_has_lent_banks: release == 0 enters State::Borrowed with 0 lent banks (must not trigger mid-prefill MTP restore)
+        MockDevice dev0(24 * size_t(1024) * MB, 274 * MB, 8500 * MB, 48);
+        BankLedger l_zero(dev0.ops());
+        l_zero.borrow(0, BorrowMode::Auto, 0, 100 * MB);
+        expect(l_zero.state() == BankLedger::State::Borrowed && l_zero.borrowed_layers().empty() &&
+               !ledger_has_lent_banks(&l_zero) && !ledger_has_lent_banks(nullptr),
+               "ledger_has_lent_banks is false when borrow(release=0) lent zero trunk banks");
+        BankLedger l_lent(dev0.ops());
+        l_lent.borrow(600 * MB, BorrowMode::Auto, 0, dev0.free() + 600 * MB);
+        expect(ledger_has_lent_banks(&l_lent), "ledger_has_lent_banks is true when trunk banks were actually lent");
+        // a kept state cuts a 16385 chunk at 16384, which is routed on the GPU: its table is counted, not the 63-row tail's
+        const PrefillShape e256{2048, 4, 512, 8, 256, 40, 0};
+        PrefillTuning cut_t = tuning(16385); cut_t.policy.may_cut = true;
+        const auto cut_16k = prefill_chunk_bytes(e256, cut_t, 16448), whole_16k = prefill_chunk_bytes(e256, tuning(16385), 16385);
+        expect(cut_16k.activations == whole_16k.activations + size_t(256) * 16385 * 4 - 8 * size_t(16385) * 8 * 4,
+               "a 16385 chunk cut at 16384 by a kept state counts the 16384-row pass table");
+        for (int n = 16385; n <= 16448; ++n) {   // the same cut in a prompt that fits in one chunk
+            PrefillTuning one = tuning(n); one.policy.may_cut = true;
+            expect(prefill_chunk_bytes(e256, one, n).activations ==
+                       prefill_chunk_bytes(e256, tuning(n), n).activations + size_t(256) * 16385 * 4 - 8 * size_t(n) * 8 * 4,
+                   "a one-chunk prompt cut at 16384 counts the 16384-row pass table");
+        }
+        // resident_no_borrow_min_chunk(tokens, exact, exact_turn, has_snap, min_chunk)
+        expect(resident_no_borrow_min_chunk(1024, false, false, false, 1024) == 0 &&
+               resident_no_borrow_min_chunk(8192, true, true, true, 1024) == 1024 &&
+               resident_no_borrow_min_chunk(16896, true, false, false, 1024) == 1024 &&
+               resident_no_borrow_min_chunk(24576, true, false, false, 1024) == 0 &&
+               resident_no_borrow_min_chunk(24576, false, false, true, 1024) == 0 &&
+               resident_no_borrow_min_chunk(24576, false, false, false, 1024) == 4096,
+               "resident_no_borrow_min_chunk keeps the >16K chunks under --exact on and with kept states");
+        expect(resident_no_borrow_min_chunk(24728, false, true, false, 1024) == 0,
+               "--turn-chunks exact keeps its >16K chunks without a kept state: 8192 would cut an 8200-token message into 8192 + 8");
+        expect(!kv_plan_due(1204, 8192) && kv_plan_due(8192, 8192),
+               "the K/V takes the free memory after the largest piece, not after a short first message");
     }
     {   // grow_prefill_ring: no-op preserves metadata; growing waits for pre before reallocating and clears pre/ring state.
         int ring_layer = 3, pre_layer = 4;

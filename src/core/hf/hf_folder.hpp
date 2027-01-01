@@ -88,6 +88,14 @@ public:
     GgufTensor fitq2_int8row(const std::string & module) const;
     // Plain BF16 / F16 / F32 per-expert matrices (`module`.weight [rows, cols]) stacked lazily into [cols, rows, experts].
     GgufTensor plain_stack(const std::vector<std::string> & modules) const;
+    // An exl3 matrix of any width decoded to `type` (F16 / BF16 / F32), rows [row0, row0 + nrows) (0: all), blocks reordered.
+    GgufTensor trellis_values(const std::string & module, uint32_t type, const HfBlockOrder & rows = {}, const HfBlockOrder & cols = {},
+                              uint64_t row0 = 0, uint64_t nrows = 0) const;
+    // A token table stored rotated at K in 1..8 bits (`module`.trellis I16 [rows][groups * (1 + 16 * K)],
+    // .signs F16 [groups][256] or [groups * 256]), read by row as F32; cols > 0 trims a padded last group.
+    GgufTensor rotated_table(const std::string & module, uint64_t cols = 0) const;
+    // ngram_embedding.safetensors (exl3 ng8: `prefix`shard_N.trellis [rows][65], head_bias [heads][128], head_offsets) read by row.
+    GgufTensor ng8_table(const std::string & file, const std::string & prefix) const;
     // A 1-D weight as F32; plus_one stores 1 + w (the engine's norms are plain x * w).
     GgufTensor norm(const std::string & tensor, bool plus_one) const;
     // A tensor stored as is (BF16 / F16 / F32), the engine type from its dtype.
@@ -139,12 +147,26 @@ private:
     mutable std::shared_ptr<ShardMaps> shard_maps_;
 };
 
+// Nearest BF16 / FP16 of a decoded value (ties to even).
+uint16_t hf_to_bf16(float v);
+uint16_t hf_to_f16(float v);
+// The bytes of `make` (rows of n values of es bytes) with blocks of columns in a new order: block j is stored block order[j].
+// An order that leaves the matrix is refused: blocks of 0, past `extent` rows (or columns), an index past the blocks.
+void hf_check_order(const HfBlockOrder & o, uint64_t extent, const std::string & what);
+// Reads the stored tensors once so that their pages are cached; the bytes read.
+size_t hf_warm(const std::vector<SafeTensor> & parts, int threads);
+std::function<std::vector<char>()> hf_reorder_columns(std::function<std::vector<char>()> make, HfBlockOrder cols, uint64_t n, uint64_t es);
 // The HF value conversion also applies to exact FITQ tensors stored as byte ranges.
 GgufTensor hf_tensor_values(const SafeTensor & tensor, const std::string & name, uint32_t type, std::vector<uint64_t> shape,
                             float (*transform)(float) = nullptr, const HfBlockOrder & order = {});
 
 // The engine architecture of a checkpoint folder hf_arch.cpp maps ("" for any other path).
 std::string hf_folder_arch(const std::string & path);
+// True when `path` is a folder whose config names the exl3 quantisation.
+bool hf_folder_exl3(const std::string & path);
+// Where a Qwen4-MoE folder keeps its text tensors ("model.language_model." and the like).
+std::string hf_qwen4_exp_prefix(const HfFolder & h);
+uint64_t hf_qwen4_exp_vocab(const HfFolder & h, const std::string & prefix);  // vocab_size, else the token table's rows
 // True when `path` is a checkpoint folder of an architecture hf_arch.cpp maps.
 inline bool hf_folder(const std::string & path) { return !hf_folder_arch(path).empty(); }
 

@@ -1,5 +1,6 @@
 // Flash-Next multi-sequence batched step and static CUDA graph cache.
 #include "fn_model.hpp"
+#include "core/graph_lifetime_hooks.hpp"
 #include "core/pinned_host_cuda.hpp"
 #include "debug.hpp"
 #include <algorithm>
@@ -59,7 +60,7 @@ struct FullMultiGraphs {
     void clear() {
         if (!execs.empty()) cudaDeviceSynchronize();
         for (auto & [k, exec] : execs) {
-            if (exec) cudaGraphExecDestroy(exec);
+            if (exec) tqllm::graph_exec_destroy(exec);
         }
         execs.clear();
         lru.clear();
@@ -72,7 +73,7 @@ struct FullMultiGraphs {
     }
     void insert_exec(const FullMultiKey & key, cudaGraphExec_t exec, size_t cap) {
         if (auto it = execs.find(key); it != execs.end()) {
-            if (it->second && it->second != exec) (void) cudaGraphExecDestroy(it->second);
+            if (it->second && it->second != exec) (void) tqllm::graph_exec_destroy(it->second);
             it->second = exec;
             touch_lru(key);
             return;
@@ -82,7 +83,7 @@ struct FullMultiGraphs {
                 const FullMultiKey victim = lru.front();
                 lru.erase(lru.begin());
                 if (auto vit = execs.find(victim); vit != execs.end()) {
-                    if (vit->second) (void) cudaGraphExecDestroy(vit->second);
+                    if (vit->second) (void) tqllm::graph_exec_destroy(vit->second);
                     execs.erase(vit);
                 }
                 owners.erase(victim);
@@ -108,7 +109,7 @@ struct FullMultiGraphs {
         cudaDeviceSynchronize();
         for (const auto & k : drop) {
             if (auto it = execs.find(k); it != execs.end()) {
-                if (it->second) cudaGraphExecDestroy(it->second);
+                if (it->second) tqllm::graph_exec_destroy(it->second);
                 execs.erase(it);
             }
             for (auto lit = lru.begin(); lit != lru.end(); ++lit)
@@ -250,8 +251,9 @@ std::unique_ptr<Device<float>> DecodeModel::step_multi(const std::vector<DecodeM
                     const int tail_end = tqllm::flashnext::kv_step_rows_end(m.position, nn, acap);
                     const size_t k_rb = a.k ? a.k->bytes / size_t(acap) : 0;
                     const size_t v_rb = a.v ? a.v->bytes / size_t(acap) : 0;
-                    if (a.k && a.v && a.len == m.position) kv_decode_tail_to_device(a, k_rb, v_rb, m.position, tail_end);
-                    if (!a.k || !a.v || !a.k->range_on_device(k_rb, m.position, tail_end) ||
+                    if (a.k && a.v && a.len == m.position)
+                        kv_decode_tail_to_device(a, k_rb, v_rb, m.position, tail_end, &cp.rt.kv_epoch);
+                    if (gm.kv_epoch != cp.rt.kv_epoch || !a.k || !a.v || !a.k->range_on_device(k_rb, m.position, tail_end) ||
                         !a.v->range_on_device(v_rb, m.position, tail_end) || a.len != m.position) ok = false;
                 }
             }
@@ -370,7 +372,7 @@ std::unique_ptr<Device<float>> DecodeModel::step_multi(const std::vector<DecodeM
                 ~ExecGuard() {
                     if (!e) return;
                     if (launched) (void) cudaStreamSynchronize(cudaStreamPerThread);
-                    cudaGraphExecDestroy(e);
+                    tqllm::graph_exec_destroy(e);
                 }
             } exec_guard{exec, exec_launched};
             const size_t arena_used = g_arena->used;
@@ -491,7 +493,7 @@ std::unique_ptr<Device<float>> DecodeModel::step_multi(const std::vector<DecodeM
                 }
                 }
                 ck(cudaStreamEndCapture(cudaStreamPerThread, &cg));
-                ck(cudaGraphInstantiate(&exec, cg, 0));
+                ck(tqllm::graph_exec_instantiate(&exec, cg, 0));
                 cudaGraphDestroy(cg); cg = nullptr;
                 g_arena->used = arena_used;
             }
@@ -502,7 +504,7 @@ std::unique_ptr<Device<float>> DecodeModel::step_multi(const std::vector<DecodeM
                     if (cap_cg) cudaGraphDestroy(cap_cg);
                 }
                 if (cg) { cudaGraphDestroy(cg); cg = nullptr; }
-                if (exec) { cudaGraphExecDestroy(exec); exec = nullptr; }
+                if (exec) { tqllm::graph_exec_destroy(exec); exec = nullptr; }
                 cudaGetLastError();
                 for (size_t i = 0; i < ms.size(); ++i) {
                     for (int sl = 0; sl < slots_cnt; ++sl) {
@@ -549,7 +551,7 @@ std::unique_ptr<Device<float>> DecodeModel::step_multi(const std::vector<DecodeM
                     exec = nullptr;
                 } else {
                     ck(cudaStreamSynchronize(cudaStreamPerThread));
-                    ck(cudaGraphExecDestroy(exec));
+                    ck(tqllm::graph_exec_destroy(exec));
                     exec = nullptr;
                     gm.fail = true;
                 }

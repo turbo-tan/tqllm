@@ -6,7 +6,7 @@ build-backend = "scikit_build_core.build"
 
 [project]
 name = "tqllm"
-version = "3.8.0"
+version = "3.9.0"
 description = "tqLLM: fast exact LLM serving (tqserve for Apple Silicon and Linux with NVIDIA)"
 readme = "README.md"
 license = {text = "Apache-2.0"}
@@ -19,6 +19,7 @@ dependencies = [
   "nvidia-cusparse>=12,<13; sys_platform == 'linux'",
   "nvidia-nvjitlink>=13,<14; sys_platform == 'linux'",
   "huggingface_hub>=0.24; sys_platform == 'linux'",
+  "pyyaml>=6",
 ]
 
 [project.optional-dependencies]

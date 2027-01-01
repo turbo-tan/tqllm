@@ -113,6 +113,116 @@ int main() {
         a.join();
         check(threw, "only rank 0 fans out");
     }
+    {   // wait_clean_barrier: 3-rank success within timeout
+        const int port = port_base() + 7;
+        std::atomic<int> ok_count{0};
+        auto run = [&](int r) {
+            try {
+                std::vector<char> b = {'b'};
+                tqllm::CtlStar s(r, 3, "127.0.0.1", port, b, "barrier");
+                if (s.wait_clean_barrier(1, 2000)) ok_count.fetch_add(1);
+            } catch (...) {}
+        };
+        std::thread t0(run, 0), t1(run, 1), t2(run, 2);
+        t0.join(); t1.join(); t2.join();
+        check(ok_count.load() == 3, "wait_clean_barrier succeeds for 3 ranks");
+    }
+    {   // wait_clean_barrier: timeout returns false promptly when peer never enters barrier
+        const int port = port_base() + 9;
+        bool b0 = true;
+        std::atomic<bool> r0_done{false};
+        const auto t0 = std::chrono::steady_clock::now();
+        std::thread a([&] {
+            try {
+                std::vector<char> b = {'t'};
+                tqllm::CtlStar s(0, 2, "127.0.0.1", port, b, "barrier");
+                b0 = s.wait_clean_barrier(1, 200);
+            } catch (...) { b0 = true; }
+            r0_done.store(true);
+        });
+        std::thread p1([&] {
+            try {
+                std::vector<char> b;
+                tqllm::CtlStar s(1, 2, "127.0.0.1", port, b, "barrier");
+                const auto dl = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+                while (!r0_done.load() && std::chrono::steady_clock::now() < dl) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                }
+            } catch (...) {}
+        });
+        a.join(); p1.join();
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+        check(!b0, "wait_clean_barrier returns false on timeout");
+        check(ms >= 150 && ms < 1500, "wait_clean_barrier timeout is bounded");
+    }
+    {   // wait_clean_barrier: 3-rank hangup returns false when rank 1 sends byte 1 and drops before rank 2 joins
+        const int port = port_base() + 11;
+        bool b0 = true;
+        std::atomic<bool> r0_done{false};
+        std::thread a([&] {
+            try {
+                std::vector<char> b = {'h'};
+                tqllm::CtlStar s(0, 3, "127.0.0.1", port, b, "barrier");
+                b0 = s.wait_clean_barrier(1, 2000);
+            } catch (...) { b0 = true; }
+            r0_done.store(true);
+        });
+        std::thread p1([&] {
+            try {
+                std::vector<char> b;
+                tqllm::CtlStar s(1, 3, "127.0.0.1", port, b, "barrier");
+                const uint8_t byte = 1;
+                s.send(0, &byte, 1);
+                std::this_thread::sleep_for(std::chrono::milliseconds(40));
+            } catch (...) {}
+        });
+        std::thread p2([&] {
+            try {
+                std::vector<char> b;
+                tqllm::CtlStar s(2, 3, "127.0.0.1", port, b, "barrier");
+                const auto dl = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
+                while (!r0_done.load() && std::chrono::steady_clock::now() < dl) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                }
+            } catch (...) {}
+        });
+        const auto t0 = std::chrono::steady_clock::now();
+        a.join(); p1.join(); p2.join();
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+        check(!b0, "wait_clean_barrier returns false when already-ready peer hangs up");
+        check(ms < 1000, "wait_clean_barrier detects already-ready peer hangup promptly");
+    }
+    {   // wait_clean_barrier: cancel atomic stops wait promptly
+        const int port = port_base() + 13;
+        bool b0 = true;
+        std::atomic<bool> cancel{false};
+        std::atomic<bool> r0_done{false};
+        std::thread a([&] {
+            try {
+                std::vector<char> b = {'c'};
+                tqllm::CtlStar s(0, 2, "127.0.0.1", port, b, "barrier");
+                b0 = s.wait_clean_barrier(1, 5000, &cancel);
+            } catch (...) { b0 = true; }
+            r0_done.store(true);
+        });
+        std::thread p1([&] {
+            try {
+                std::vector<char> b;
+                tqllm::CtlStar s(1, 2, "127.0.0.1", port, b, "barrier");
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                cancel.store(true);
+                const auto dl = std::chrono::steady_clock::now() + std::chrono::milliseconds(1000);
+                while (!r0_done.load() && std::chrono::steady_clock::now() < dl) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                }
+            } catch (...) {}
+        });
+        const auto t0 = std::chrono::steady_clock::now();
+        a.join(); p1.join();
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+        check(!b0, "wait_clean_barrier returns false when cancelled");
+        check(ms < 1000, "wait_clean_barrier cancel returns promptly");
+    }
     if (failures) return 1;
     std::puts("ctl_star: ok");
     return 0;

@@ -219,8 +219,15 @@ void NemoChonkCuda::fit_host_tier() {
     const size_t cur_avail = host_available_ram_bytes();
     const bool want_detach = before > 0 && cur_avail < host_tier_reserve_b;
     const size_t rem_downstream = (local_ranks > 1u && tp) ? size_t(std::max(0, tp->local_downstream())) : 0u;
-    const size_t attach_reserve = nemochonk_host_tier_attach_reserve(
-        host_tier_reserve_b, chunk_b, !first_fit, rem_downstream, host_tier_min_viable_chunks, local_ranks);
+    size_t attach_reserve = nemochonk_host_tier_attach_reserve(
+        host_tier_reserve_b, chunk_b, !first_fit, rem_downstream, host_tier_min_viable_chunks, local_ranks,
+        host_tier_reserve_explicit);
+    if (unified_memory) {
+        const size_t lazy_b = remaining_lazy_vram_pad(), tier_b = first_fit ? host_tier_vram_overhead_b : 0u;  // the tier itself
+        attach_reserve = nemochonk_unified_attach_reserve(
+            attach_reserve, bank_keep_free, unbuilt_planned_bytes() + (lazy_b > tier_b ? lazy_b - tier_b : 0u), chunk_b,
+            host_tier_reserve_explicit);
+    }
     const int target_add = !want_detach
         ? host_tier_attach_chunks(before, max_target, host_tier_min_viable_chunks,
                                   uint64_t(cur_avail), uint64_t(attach_reserve), uint64_t(chunk_b),

@@ -14,6 +14,12 @@ struct Engine;
 struct SplitFitHint;
 class TpComm;
 
+// Runtime capability checks for load-time --dense-quant (shared by builtin_nemochonk.cpp and NemoChonkCuda).
+bool nemochonk_can_dense_requant();
+bool nemochonk_can_fp8_requant();
+bool nemochonk_can_nvfp4_requant();
+void nemochonk_require_dense_quant_caps(NemoChonkDenseQuant dq);
+
 std::unique_ptr<Engine> make_nemochonk_engine(const GgufFile & g, NemoChonkConfig cfg, uint32_t context,
                                               LayerRange range, std::shared_ptr<TpComm> comm = {},
                                               size_t expert_budget = 0, size_t keep_free = 0,
@@ -21,7 +27,8 @@ std::unique_ptr<Engine> make_nemochonk_engine(const GgufFile & g, NemoChonkConfi
                                               bool enable_mtp = false, bool prompt_cache = true,
                                               int prefill_int8 = -1,
                                               NemoChonkDenseQuant dense_quant = NemoChonkDenseQuant::Off,
-                                              SplitFitHint * fit_hint = nullptr);
+                                              SplitFitHint * fit_hint = nullptr,
+                                              int chunk_override = 0, int super_max_override = 0);
 
 // Calibrate CPU-lane / DDR / PCIe speeds once before any local rank pins HostTier RAM chunks.
 void nemochonk_calibrate_cpu_lane(Engine & engine);

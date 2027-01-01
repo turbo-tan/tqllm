@@ -406,9 +406,11 @@ def main():
                 assert pc_graph[3] == pc_eager[3], f"FITQ prompt-cache turn 2 differs: {pc_graph[3]!r} vs {pc_eager[3]!r}"
                 print(f"FITQ default prompt-cache ON 2-turn matches eager: {pc_graph[3]!r}")
                 if results[0][2]:
-                    spilled, _, _, _ = run(sys.argv[1], model, tmp / "server-arena.log", graphs=True, arena_mb=0)  # no arena: no step can fit, however small it gets
+                    spilled, _, spill_full, _ = run(sys.argv[1], model, tmp / "server-arena.log", graphs=True, arena_mb=1, mtp=True)  # 1 MB holds a plain step, not one with drafts (0: default size)
                     assert spilled == answers[1], f"FITQ constrained-arena text differs from eager: {spilled!r} vs {answers[1]!r}"
-                    print("FITQ constrained-arena capture spill rejected and greedy tokens match eager")
+                    # the MTP bank can leave room for fewer experts than the plain server had: then nothing is captured or rejected
+                    print("FITQ constrained-arena capture spill rejected and greedy tokens match eager" if spill_full else
+                          "FITQ constrained-arena greedy tokens match eager; capture spill NOT CHECKED (partial expert banks with MTP)")
                 print(f"FITQ hello is byte-identical across fresh servers: {answers[0]!r}")
         except Exception:
             for log in sorted(tmp.glob("server-*.log")):

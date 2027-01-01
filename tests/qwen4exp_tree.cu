@@ -182,6 +182,89 @@ void test_dense_attention_tree() {
     std::printf("dense_attention_tree: PASS\n");
 }
 
+void test_dense_attention_workspace_cap() {
+    // Regression: fn_dense_attention_workspace caps split storage to 64 MiB (block < n queries).
+    // Both fn_dense_attention_tree and fn_dense_attention_dpos must batch in <= block chunks without overrunning ws.
+    // With n=7, max_pos=131072 (splits=1025), block=3 for all 3 shapes -> batches [0..3), [3..6), [6..7),
+    // exercising both BN=2 (with odd tail) at tok_off=3 and BN=1 at tok_off=6.
+    std::mt19937 rng(304);
+    const int dim = 256, n = 7, max_pos = 131072, pos = 192;
+    const int splits = (max_pos + n + 127) / 128;
+    constexpr size_t kGuard = 4096;
+    constexpr float kSentinel = 12345.625f;
+    const std::vector<float> guard_init(kGuard, kSentinel);
+    Dev<float> dws((size_t(64) << 20) / sizeof(float) + kGuard);
+
+    // Covers GQA-8 (fn_attention_split_gqa8_k), GQA-4 (tree_k<4> / split_gqa_k), and GQA-6 (tree_k<2> / split_dpos_k).
+    const struct { int heads, kvheads; } shapes[] = {{16, 2}, {16, 4}, {18, 3}};
+    for (const auto & sh : shapes) {
+        const int heads = sh.heads, kvheads = sh.kvheads;
+        const size_t per_query = size_t(heads) * size_t(splits) * size_t(dim + 2);
+        const size_t ws_floats = tqllm_cuda::fn_dense_attention_workspace(heads, dim, n, max_pos);
+        const int block = int(ws_floats / per_query);
+        if (block <= 0 || block >= n || ws_floats + kGuard > dws.n)
+            throw std::runtime_error("workspace cap test shape did not clamp below full n");
+
+        const int kv_len = pos + n;
+        const auto q = randf(rng, size_t(n) * heads * dim, -0.5f, 0.5f);
+        const auto kf = randf(rng, size_t(kv_len) * kvheads * dim, -0.5f, 0.5f);
+        const auto vf = randf(rng, size_t(kv_len) * kvheads * dim, -0.5f, 0.5f);
+        std::vector<__nv_bfloat16> kc(kf.size()), vc(vf.size());
+        for (size_t i = 0; i < kc.size(); ++i) {
+            kc[i] = __float2bfloat16_rn(kf[i]);
+            vc[i] = __float2bfloat16_rn(vf[i]);
+        }
+        const auto par = random_tree(rng, n);
+
+        Dev<float> dq(q), dout_dpos(q.size()), dout_tree(q.size()), dref(q.size());
+        Dev<__nv_bfloat16> dkc(kc), dvc(vc);
+        Dev<int> dpos(std::vector<int>{pos}), dpar(par);
+        ck(cudaMemcpy(dws.p + ws_floats, guard_init.data(), kGuard * sizeof(float), cudaMemcpyHostToDevice));
+
+        auto check_guard = [&](const char * what) {
+            std::vector<float> guard(kGuard);
+            ck(cudaMemcpy(guard.data(), dws.p + ws_floats, kGuard * sizeof(float), cudaMemcpyDeviceToHost));
+            for (float g : guard)
+                if (g != kSentinel) throw std::runtime_error(std::string(what) + " overran clamped workspace");
+        };
+
+        // 1) fn_dense_attention_dpos vs fn_dense_attention (all n queries across all 3 batches)
+        tqllm_cuda::fn_dense_attention_dpos(dq.p, dkc.p, dvc.p, dout_dpos.p, heads, kvheads, dim, n, dpos.p, max_pos, nullptr, dws.p);
+        ck(cudaDeviceSynchronize());
+        check_guard("fn_dense_attention_dpos");
+        Dev<float> ws_ref(tqllm_cuda::fn_dense_attention_workspace(heads, dim, n, pos));
+        tqllm_cuda::fn_dense_attention(dq.p, dkc.p, dvc.p, dref.p, heads, kvheads, dim, n, pos, nullptr, ws_ref.p);
+        const auto got_dpos = dout_dpos.get(q.size()), ref_dpos = dref.get(q.size());
+        if (std::memcmp(got_dpos.data(), ref_dpos.data(), got_dpos.size() * sizeof(float)) != 0)
+            throw std::runtime_error("fn_dense_attention_dpos clamped mismatch at heads=" + std::to_string(heads) + " kvheads=" + std::to_string(kvheads));
+
+        // 2) fn_dense_attention_tree vs fn_dense_attention on root-to-node paths across all 3 batches
+        tqllm_cuda::fn_dense_attention_tree(dq.p, dkc.p, dvc.p, dout_tree.p, heads, kvheads, dim, n, dpos.p, dpar.p, max_pos, nullptr, dws.p);
+        ck(cudaDeviceSynchronize());
+        check_guard("fn_dense_attention_tree");
+        const auto got_tree = dout_tree.get(q.size());
+        for (int z : {0, block, n - 1}) {
+            const auto p = path_of(par, z);
+            const int m = int(p.size());
+            std::vector<float> qp(size_t(m) * heads * dim);
+            auto kcp = kc, vcp = vc;
+            for (int i = 0; i < m; ++i) {
+                const int node = p[size_t(i)];
+                std::memcpy(&qp[size_t(i) * heads * dim], &q[size_t(node) * heads * dim], size_t(heads * dim) * sizeof(float));
+                std::memcpy(&kcp[size_t(pos + i) * kvheads * dim], &kc[size_t(pos + node) * kvheads * dim], size_t(kvheads * dim) * sizeof(__nv_bfloat16));
+                std::memcpy(&vcp[size_t(pos + i) * kvheads * dim], &vc[size_t(pos + node) * kvheads * dim], size_t(kvheads * dim) * sizeof(__nv_bfloat16));
+            }
+            Dev<float> dqp(qp), drout(qp.size()), wsp(tqllm_cuda::fn_dense_attention_workspace(heads, dim, m, pos));
+            Dev<__nv_bfloat16> dkcp(kcp), dvcp(vcp);
+            tqllm_cuda::fn_dense_attention(dqp.p, dkcp.p, dvcp.p, drout.p, heads, kvheads, dim, m, pos, nullptr, wsp.p);
+            const auto ref = drout.get(qp.size());
+            if (std::memcmp(&got_tree[size_t(z) * heads * dim], &ref[size_t(m - 1) * heads * dim], size_t(heads * dim) * sizeof(float)) != 0)
+                throw std::runtime_error("fn_dense_attention_tree clamped mismatch at heads=" + std::to_string(heads) + " kvheads=" + std::to_string(kvheads));
+        }
+    }
+    std::printf("dense_attention_workspace_cap: PASS\n");
+}
+
 void test_qsa_tree(int max_cells, int pos0) {
     std::mt19937 rng(404);
     const int ratio = 4, top_k = 2048, iheads = 4, idim = 128, rot = 128;
@@ -550,6 +633,7 @@ int main() {
     test_gdn_tree();
     test_gdn_fused();
     test_dense_attention_tree();
+    test_dense_attention_workspace_cap();
     test_qsa_tree(8192, 4101);
     test_qsa_tree(3000, 2885);  // a sequence sized for its own prompt (--prompt-cache off): fewer blocks than the top-k keeps
     test_accept_tree_dense_kv_bounds();

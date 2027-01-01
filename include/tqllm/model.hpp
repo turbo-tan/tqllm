@@ -5,11 +5,14 @@
 #include "tqllm/weight_view.hpp"
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
 namespace tqllm {
 struct StateBlob;  // src/kv/conversation_state.hpp
+struct MongrelKvVerifiedPage;  // src/core/mongrelkv.hpp
+struct MongrelKvExportOptions;  // src/core/mongrelkv.hpp
 struct WeightInfo { std::string name; uint8_t dtype; std::vector<uint64_t> shape; uint64_t offset; uint64_t bytes; };
 struct LoadTimings {
     bool populated = false;
@@ -121,6 +124,21 @@ public:
     std::unique_ptr<StateBlob> export_state_for(const std::vector<uint32_t> & prompt, const std::string & entity);
     std::string adopt_state(StateBlob blob);
     void release_state(uint64_t conv);
+    // Mindfall MongrelKV (MKKV v1/v2, MHSP v1/v2, CHSP v1/v2) atomic injection into slot: "" on success, else fail-closed reason.
+    struct MongrelKvCaps {
+        bool supported = false;
+        bool hybrid = false;
+        std::string format;
+        std::vector<uint32_t> attn_layers;
+        std::vector<uint32_t> recr_layers;
+    };
+    bool supports_mongrel_kv() const;
+    MongrelKvCaps mongrel_kv_capabilities() const;
+    std::string inject_mongrel_kv(int slot, const MongrelKvVerifiedPage & page);
+    std::string export_mongrel_kv(int slot, const std::vector<uint32_t> & tokens,
+                                  const MongrelKvExportOptions & opts, std::vector<uint8_t> & out_bytes);
+    void clear_mongrel_kv(int slot) noexcept;
+    void set_cache_salt(int slot, const std::string & salt);
     // while idle: true when background engine work (expert preload / refills, --kv-compact) is waiting
     bool idle_pending() const;
     // while idle: run one bounded slice of background work (called when idle so request latency stays bounded)
@@ -134,6 +152,16 @@ public:
     void synchronize();
     // --split layer, ranks > 0: make rank 0's engine calls until it stops (no HTTP server on these ranks)
     void follow();
+    struct RankDevice {
+        int rank = 0;
+        std::string host;
+        std::string bus;   // PCI bus ID (e.g. "0000:0B:00.0")
+        std::string name;  // device name reported by the rank
+        std::optional<uint32_t> layer_start, layer_end;
+        uint64_t total_bytes = 0;
+    };
+    // multi-GPU ranks participating in this model (empty for single-GPU loads)
+    std::vector<RankDevice> rank_devices() const;
     uint32_t layers() const;
     uint32_t hidden_size() const;
     uint32_t vocab_size() const;

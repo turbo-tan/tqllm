@@ -139,6 +139,7 @@ struct PluginPatch final : WeightFormat {
                             int capacity, int experts, int topk, cudaStream_t s) const override {
         return base->expert_gemm_gateup(g, u, x, y, rows, counts, groups, capacity, experts, topk, s);
     }
+    bool has_expert_gemm() const override { return base->has_expert_gemm(); }
     bool has_expert_gemm_rot() const override { return base->has_expert_gemm_rot(); }
     void rot128_rows(const __half * x, __half * xr, int rows, int cols, cudaStream_t s) const override {
         base->rot128_rows(x, xr, rows, cols, s);

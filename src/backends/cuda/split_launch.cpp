@@ -22,6 +22,7 @@ std::unique_ptr<Engine> run_split_fit(TpComm & comm, uint32_t req_ctx, uint64_t 
                                       const EngineOptions & opt, const std::function<std::unique_ptr<Engine>(uint32_t)> & load,
                                       const size_t & exp_bytes, const std::function<void(Engine &)> & after_keep,
                                       const SplitFitHint * fit_hint) {
+    try {
     if (!opt.fit) {
         auto e = load(req_ctx);
         warn_dropped_tier(*e, req_ctx, false);
@@ -38,7 +39,7 @@ std::unique_ptr<Engine> run_split_fit(TpComm & comm, uint32_t req_ctx, uint64_t 
         size_t tot = 0;
         size_t free_now = device_free_bytes(&tot);
         free_now = free_now > exp_bytes ? free_now - exp_bytes : 0;
-        const Wire mine{ctx, e ? 1u : 0u, e ? uint64_t(free_now) : 0u, uint64_t(tot), (opt.fit_lossy && !opt.exact_strict) ? 1u : 0u,
+        const Wire mine{ctx, e ? 1u : 0u, uint64_t(free_now), uint64_t(tot), (opt.fit_lossy && !opt.exact_strict) ? 1u : 0u,
                         opt.exact_strict ? 1u : 0u,
                         e ? uint64_t(e->memory_report().dropped_tier) : 0u,
                         fit_hint ? fit_hint->tier_fit_ctx : 0u,
@@ -84,6 +85,10 @@ std::unique_ptr<Engine> run_split_fit(TpComm & comm, uint32_t req_ctx, uint64_t 
         }
         std::fprintf(stderr, "tqllm: fit: --split layer: every rank loads again at context %u\n", step.ctx);
         ctx = step.ctx;
+    }
+    } catch (...) {
+        comm.shutdown();
+        throw;
     }
 }
 

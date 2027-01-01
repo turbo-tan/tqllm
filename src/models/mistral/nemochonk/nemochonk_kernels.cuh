@@ -51,9 +51,11 @@ void layernorm_f32(const float * x, const float * w, const float * b,
 
 // Clamped squared-ReLU: x <= 0 ? 0 : (clamp * tanh(x / clamp))^2 (or x^2 if clamp <= 0).
 void clamped_relu_sqr_f32(const float * in, float * out_f32, __half * out_h,
-                          int count, float clamp_scale, cudaStream_t s);
+                          size_t count, float clamp_scale, cudaStream_t s);
+void clamped_relu_sqr_f32_to_bf16(const float * in, __nv_bfloat16 * out,
+                                  size_t count, float clamp_scale, cudaStream_t s);
 void clamped_relu_sqr_bf16_to_half(const __nv_bfloat16 * in, __half * out,
-                                   int count, float clamp_scale, cudaStream_t s);
+                                   size_t count, float clamp_scale, cudaStream_t s);
 void clamped_relu_sqr_bf16_to_half_grouped(const __nv_bfloat16 * in, __half * out,
                                            const int * counts, const int * groups,
                                            int n_slots, int group_cap, int width,
@@ -79,7 +81,8 @@ void weighted_scatter_add_bf16_f32(const __nv_bfloat16 * src, const int * asg_id
 // Deterministic form of the above: rows sorted by assignment id (sorted_asg[i], source row src_row[i]); each token's
 // rows are added in that order by one thread per column, so the sum is independent of scheduling.
 void weighted_sorted_add_bf16_f32(const __nv_bfloat16 * src, const int * sorted_asg, const int * src_row,
-                                  const float * weights, float * dst, int count, int width, int top_k, cudaStream_t s);
+                                  const float * weights, float * dst, int tokens, int count, int width, int top_k,
+                                  cudaStream_t s);
 
 // Unpack row-fused projection outputs [n, sum(w_i)] into separate contiguous buffers [n, w_i] (for n > 1).
 void split_2_f32(const float * src, float * d0, int w0, float * d1, int w1, int n, cudaStream_t s);
@@ -154,5 +157,12 @@ void dsa_sparse_mqa(const float * q, const __nv_bfloat16 * k_cache, const __nv_b
                     const int * topk_ids, float * out,
                     int n_head, int head_dim, int pos, int n, int top_k, float scale, cudaStream_t s,
                     float * split_scratch = nullptr, const int * d_pos = nullptr);
+
+// Tensor-Core / WMMA BF16 prefill paths (dispatched when has_bf16() is true).
+void dsa_mqa_16x256_tc(bool sparse, const float * q, const __nv_bfloat16 * k_cache, const __nv_bfloat16 * v_cache,
+                       const int * topk_ids, float * out, int n_head, int pos, int n, int top_k, float scale,
+                       cudaStream_t s, const int * d_pos = nullptr);
+void dsa_indexer_scores_tc128(const float * iq, const float * iw, const __nv_bfloat16 * ik_cache, float * scores_buf,
+                              int idx_n_head, int pos, int n, int seq_len, cudaStream_t s);
 
 }  // namespace tqllm::nemochonk_cuda

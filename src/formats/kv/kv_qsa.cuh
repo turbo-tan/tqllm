@@ -18,7 +18,7 @@ void qsa_set_tc(int on);  // 0: scalar instead of tensor-core prefill selected a
 void qsa_reserve_split_scratch();  // allocate the split-attention scratch now (start-up)
 void qsa_attention_direct(const float * query, const __nv_bfloat16 * keys, const __nv_bfloat16 * values,
                           const QsaDeviceSelection & selected, float * output, int tokens, int first_cells,
-                          int heads, int kv_heads, int dim, cudaStream_t);
+                          int heads, int kv_heads, int dim, cudaStream_t, int block = 0);  // block: KvSelected::block
 
 // Same results as qsa_attention_direct, K/V rows read once per kv head: scores [tokens][heads][width] and inv
 // [tokens][heads] are caller scratch.
@@ -51,7 +51,7 @@ void qsa_quantize_kv_multi(const __nv_bfloat16 * k_bf16, const __nv_bfloat16 * v
 void qsa_attention_selected_fmt(const float * query, const void * keys, const void * values,
                                 const QsaDeviceSelection & selected, float * scores, float * inv, float * output,
                                 int tokens, int first_cells, int heads, int kv_heads, int dim,
-                                QsaKvKind k_kind, QsaKvKind v_kind, cudaStream_t stream);
+                                QsaKvKind k_kind, QsaKvKind v_kind, cudaStream_t stream, int block = 0);
 
 bool qsa_attention_dense_tc_fmt(const float * query, const void * keys, const void * values, float * output,
                                 int tokens, int first_cells, int heads, int kv_heads, int dim,
