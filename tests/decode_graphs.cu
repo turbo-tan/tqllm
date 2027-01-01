@@ -57,13 +57,20 @@ int main() {
     expect(g.execs() == 0 && g.warm_entries() == 0, "released owners leave no execs and no warm-up entries");
     expect(used <= (8ll << 20), "device memory after " + std::to_string(owners) + " owners within 8 MiB of after 10 (" + std::to_string(used >> 10) + " KiB used)");
     // a new owner after a released one with the same shapes updates the released owner's execs: no instantiation
+    // (each step is waited for: a shape takes one exec per launch in flight, so without it a GPU that falls behind during b
+    // rightly needs one more than a left behind)
     {
         const uint64_t a = next_graph_owner(), b = next_graph_owner();
-        for (int s = 0; s < steps; ++s) for (int l = 0; l < layers; ++l) step(g, a, l, 3, counter);
-        check(cudaStreamSynchronize(cudaStreamPerThread)); g.release(a);
+        const auto all_steps = [&](uint64_t owner) {
+            for (int s = 0; s < steps; ++s) {
+                for (int l = 0; l < layers; ++l) step(g, owner, l, 3, counter);
+                check(cudaStreamSynchronize(cudaStreamPerThread));
+            }
+            g.release(owner);
+        };
+        all_steps(a);
         const size_t before = g.instantiated();
-        for (int s = 0; s < steps; ++s) for (int l = 0; l < layers; ++l) step(g, b, l, 3, counter);
-        check(cudaStreamSynchronize(cudaStreamPerThread)); g.release(b);
+        all_steps(b);
         expect(g.instantiated() == before, "a new owner reuses a released owner's execs (" + std::to_string(g.instantiated() - before) + " instantiated)");
         expect(g.execs() == 0, "released owners leave no live execs");
     }
