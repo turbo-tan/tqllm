@@ -684,6 +684,25 @@ int main() {
             assert(std::isfinite(v) && std::fabs(v) < 20.0f);
         }
 
+        // A head stored as an EXL3 trellis is the head, not the token table, and its rows are the vocabulary's: 16 of the 128 of its
+        // tile (the 1.5 checkpoints: 202,048 of 202,112). A row count that is not that rounding stays as stored and is refused.
+        for (const uint64_t rows : {128u, 256u}) {
+            auto kfc = ts;
+            kfc.erase("lm_head.weight");
+            kfc["lm_head.trellis"] = {"I16", {H / 16, rows / 16, 96}, std::vector<char>(H / 16 * (rows / 16) * 96 * 2, 1)};
+            kfc["lm_head.suh"] = {"F16", {H}, std::vector<char>(H * 2, 0)};
+            kfc["lm_head.svh"] = {"F16", {rows}, std::vector<char>(rows * 2, 0)};
+            kfc["lm_head.mul1"] = {"I32", {1}, std::vector<char>(4, 0)};
+            write_safetensors_file(dir / "model.safetensors", kfc);
+            const GgufFile k = gguf_open(dir.string());
+            const auto & o = k.tensors.at("output.weight");
+            if (o.type != GGML_X3) throw std::runtime_error("the stored EXL3 head was not used");  // also in a Release build
+            bool taken = true;
+            try { muse_validate_gguf(k); } catch (const std::runtime_error &) { taken = false; }
+            if (taken != (rows == 128)) throw std::runtime_error("EXL3 head of " + std::to_string(rows) + " rows");
+        }
+        write_safetensors_file(dir / "model.safetensors", ts);
+
         // "sliding_window": -1 means no window: fine when every layer has full attention.
         std::string text;
         { std::ifstream in(dir / "config.json"); text.assign(std::istreambuf_iterator<char>(in), {}); }

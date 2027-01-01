@@ -48,7 +48,13 @@ struct X3Part {
 struct X3Desc {
     std::vector<X3Part> parts;
     int rows, cols;
-    float* sc = nullptr;  // load-time int8 row scales [rows], amax/127 (1 for a zero row); lives with the descriptor
+    float* sc = nullptr;  // load-time int8 row scales [stored()], amax/127 (1 for a zero row); lives with the descriptor
+    // A single record may store its rows rounded up to the 128-row tile (a 202,048-row head as 202,112): the kernels write whole
+    // tiles, so its outputs go through pad [max_matvec_cols()][stored()] and tail [128][cols], and only `rows` reach the caller.
+    float* pad = nullptr;
+    half* tail = nullptr;
+    int stored() const { return parts.size() == 1 ? parts[0].rows : rows; }
+    bool padded() const { return stored() != rows; }
     // routed-expert bank (every part the same rows): one XwExpert per part on the device, the bank's codecs by slot
     x3::XwExpert* bank = nullptr;
     std::vector<const x3::X3Codec*> codecs;
@@ -461,7 +467,7 @@ struct X3Format final : WeightFormat {
 
     Mat load(const std::vector<char>& raw, int rows, int cols, const Upload& up, cudaStream_t stream) const override {
         tqllm::require_mma("X3 weights");
-        if (cols % 128 || rows % 128) throw std::runtime_error("x3: dims must be multiples of 128");
+        if (cols % 128) throw std::runtime_error("x3: columns must be a multiple of 128");
         auto d = std::make_unique<X3Desc>();
         d->rows = rows; d->cols = cols;
         // one upload per tensor: every record's body at a 256-byte offset inside one host blob (a device allocation per
@@ -503,8 +509,15 @@ struct X3Format final : WeightFormat {
             p.rows = int(b.rows); p.cols = cols;
             d->parts.push_back(p);
         }
-        if (total != rows) throw std::runtime_error("x3: records total " + std::to_string(total) + " rows, tensor has " +
+        const bool rounded_up = d->parts.size() == 1 && rows > 0 && total == (int64_t(rows) + 127) / 128 * 128;
+        if (total != rows && !rounded_up) throw std::runtime_error("x3: records total " + std::to_string(total) + " rows, tensor has " +
                                                     std::to_string(rows));
+
+        if (d->padded()) {
+            size_t pad_cap = 0, tail_cap = 0;
+            grow(reinterpret_cast<void**>(&d->pad), pad_cap, size_t(max_matvec_cols()) * d->stored() * sizeof(float));
+            grow(reinterpret_cast<void**>(&d->tail), tail_cap, size_t(128) * cols * sizeof(half));
+        }
 
         // Warm the shared scratch at load time (outside any CUDA graph capture). matvec/dequant_h
         // must never cudaMalloc: the engine captures CUDA graphs around decode, and an allocation
@@ -517,21 +530,21 @@ struct X3Format final : WeightFormat {
             const bool dense_like = !d->bank || d->parts.size() <= kMaxDenseFusedParts;
             if (dense_like) {
                 if (window_ok(*d) || window_f32_ok(*d)) window_scratch(sc, *d);
-                if (!window_ok(*d)) {
+                if (!window_ok(*d) || !window_f32_ok(*d)) {  // either output can take the gemv path
                     size_t lb = 0;
                     for (const X3Part& p : d->parts) lb = std::max(lb, p.codec->ws_bytes(p.cols, p.rows));
                     const int nb = max_matvec_cols();
                     grow(reinterpret_cast<void**>(&sc.a), sc.a_cap, size_t(nb) * cols * sizeof(float));
                     grow(reinterpret_cast<void**>(&sc.had), sc.had_cap, size_t(nb) * cols * sizeof(half));
-                    grow(reinterpret_cast<void**>(&sc.c), sc.c_cap, size_t(nb) * rows * sizeof(float));
+                    grow(reinterpret_cast<void**>(&sc.c), sc.c_cap, size_t(nb) * d->stored() * sizeof(float));
                     if (lb) grow(reinterpret_cast<void**>(&sc.locks), sc.locks_cap, lb);
                 }
             }
         }
 
         // dense matrices take the int8 prefill path: their row scales at load, as before (built on the first prefill they
-        // cost the first request 27 %); expert banks never take it and skip them
-        if (!d->bank) ensure_scales(*d, stream);
+        // cost the first request 27 %); expert banks and a head stored with extra rows never take it and skip them
+        if (!d->bank && !d->padded()) ensure_scales(*d, stream);
         Mat m;
         m.p = reinterpret_cast<const char*>(d->parts.front().trellis);  // first part's base (informational)
         m.type = GGML_X3;
@@ -557,7 +570,7 @@ struct X3Format final : WeightFormat {
     // if dequant_i8 is ever called on it (prefill, never inside a graph capture).
     static void ensure_scales(X3Desc& d, cudaStream_t stream) {
         if (d.sc) return;
-        const int rows = d.rows, cols = d.cols;
+        const int rows = d.stored(), cols = d.cols;
         {
             const cudaError_t err = cudaMalloc(&d.sc, size_t(rows) * 4);
             if (err != cudaSuccess)
@@ -1203,6 +1216,9 @@ private:
         std::lock_guard<std::mutex> lock(sc.mtx);
         ScratchStream on_stream(sc, s);
         void* ws = window_scratch(sc, d, on_stream.captured);
+        Out* const dst = y;
+        const int ld_dst = ldy;
+        if (d.padded()) y = reinterpret_cast<Out*>(d.pad), ldy = d.stored();
         for_each_window_run(d, [&](size_t i, size_t j, int off) {
             x3::XwList L;
             x3::xw_begin(L, d.cols, n);
@@ -1214,6 +1230,26 @@ private:
             x3::xw_bind_scratch(L, ws);
             xw_entry(*d.parts[i].codec, y)(L, x, y, ldy, s);
         });
+        if (d.padded()) copy_rows(d, y, dst, ld_dst, n, s);
+    }
+
+    // The tensor's own rows of n padded output columns.
+    template <class Out>
+    static void copy_rows(const X3Desc& d, const Out* pad, Out* y, int ldy, int n, cudaStream_t s) {
+        if (cudaMemcpy2DAsync(y, size_t(ldy) * sizeof(Out), pad, size_t(d.stored()) * sizeof(Out), size_t(d.rows) * sizeof(Out),
+                              size_t(n), cudaMemcpyDeviceToDevice, s) != cudaSuccess)
+            throw std::runtime_error("x3: padded output copy failed");
+    }
+
+    // Rows [a, b) of a part, a on a 128-row tile; b too, or the end of a padded tensor (its last tile through d.tail).
+    static void dequant_part(const X3Desc& d, const X3Part& p, half* out, int a, int b, cudaStream_t s) {
+        const int whole = a + (b - a) / 128 * 128;
+        if (whole > a) p.codec->dequant_rows_range(out, p.cols, p.trellis, p.suh, p.svh, p.rows, p.cols, a, whole - a, s);
+        if (whole == b) return;
+        p.codec->dequant_rows_range(d.tail, p.cols, p.trellis, p.suh, p.svh, p.rows, p.cols, whole, 128, s);
+        if (cudaMemcpyAsync(out + size_t(whole - a) * p.cols, d.tail, size_t(b - whole) * p.cols * sizeof(half),
+                            cudaMemcpyDeviceToDevice, s) != cudaSuccess)
+            throw std::runtime_error("x3: padded row copy failed");
     }
 
 public:
@@ -1239,6 +1275,12 @@ public:
             const size_t lb = p.codec->ws_bytes(p.cols, p.rows);
             if (lb) locks = static_cast<int*>(grow(reinterpret_cast<void**>(&sc.locks), sc.locks_cap, lb));
             p.codec->gemv(a, p.trellis, c, n, p.cols, p.rows, p.suh, had, p.svh, locks, s);
+            if (d->padded()) {
+                auto* pad = reinterpret_cast<__nv_bfloat16*>(d->pad);
+                x3::x3_copy_f32_bf16_strided(c, pad, p.rows, p.rows, 0, n, s);
+                copy_rows(*d, pad, y, m.rows, n, s);
+                return;
+            }
             x3::x3_copy_f32_bf16_strided(c, y, p.rows, m.rows, off, n, s);
             off += p.rows;
         }
@@ -1395,7 +1437,8 @@ public:
             const size_t lb = p.codec->ws_bytes(p.cols, p.rows);
             if (lb) locks = static_cast<int*>(grow(reinterpret_cast<void**>(&sc.locks), sc.locks_cap, lb));
             if (d->parts.size() == 1) {
-                p.codec->gemv(a, p.trellis, y, n, p.cols, p.rows, p.suh, had, p.svh, locks, s);
+                p.codec->gemv(a, p.trellis, d->padded() ? d->pad : y, n, p.cols, p.rows, p.suh, had, p.svh, locks, s);
+                if (d->padded()) copy_rows(*d, d->pad, y, m.rows, n, s);
                 return;
             }
             float* c = static_cast<float*>(grow(reinterpret_cast<void**>(&sc.c), sc.c_cap, size_t(p.rows) * n * sizeof(float)));
@@ -1412,6 +1455,7 @@ public:
     // single uniform expert slots loaded via load_into() (m.aux == nullptr, m.layout == slot_bytes).
     void dequant_h(const Mat& m, __half* out, cudaStream_t s) const override {
         if (const auto* d = static_cast<const X3Desc*>(m.aux)) {
+            if (d->padded()) return dequant_part(*d, d->parts[0], out, 0, d->rows, s);
             int off = 0;
             for (const X3Part& p : d->parts) {
                 p.codec->dequant_rows(out + size_t(off) * m.cols, m.cols, p.trellis, p.suh, p.svh, p.rows, p.cols, s);
@@ -1432,12 +1476,17 @@ public:
     }
 
     // A row range of it: the same walk, clipped to the parts the range touches. Record rows are multiples of 128
-    // (checked at load), so a range whose own bounds are multiples of 128 clips to whole 128-row kernel tiles.
+    // (checked at load), so a range whose own bounds are multiples of 128 clips to whole 128-row kernel tiles. The last range of
+    // a padded tensor ends at its last row.
     int dequant_rows_h_align() const override { return 128; }
     bool dequant_rows_h(const Mat& m, __half* out, int row0, int nrows, cudaStream_t s) const override {
         if (!out || m.rows <= 0 || m.cols <= 0 || row0 < 0 || nrows <= 0 || row0 >= m.rows || nrows > m.rows - row0 ||
-            (row0 % 128) != 0 || (nrows % 128) != 0) return false;
+            (row0 % 128) != 0 || ((nrows % 128) != 0 && row0 + nrows != m.rows)) return false;
         if (const auto* d = static_cast<const X3Desc*>(m.aux)) {
+            if (d->padded()) {
+                dequant_part(*d, d->parts[0], out, row0, row0 + nrows, s);
+                return true;
+            }
             int off = 0;
             for (const X3Part& p : d->parts) {
                 const int a = std::max(row0, off), b = std::min(row0 + nrows, off + p.rows);
@@ -1467,6 +1516,7 @@ public:
     bool dequant_i8(const Mat& m, int8_t* w8, float* row_scale, cudaStream_t s) const override {
         auto* d = static_cast<X3Desc*>(const_cast<void*>(m.aux));
         if (!d) throw std::runtime_error("x3: missing descriptor for dequant_i8");
+        if (d->padded()) throw std::runtime_error("x3: no int8 rows for a matrix stored with extra rows");  // heads only
         ensure_scales(*d, s);
         int off = 0;
         for (const X3Part& p : d->parts) {
