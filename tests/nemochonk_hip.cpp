@@ -1789,6 +1789,8 @@ int main() {
     test_fp_kernels();
     test_mxfp4_kernels();
     test_gdp_production_shape();
+    nemochonk_cuda_test::run_router_sigmoid_topk_tests("nemochonk-hip");
+    nemochonk_cuda_test::run_router_sigmoid_topk_edge_tests("nemochonk-hip");
     test_moe_and_gumbel_and_dsa();
     test_lazy_vmm_kv();
     test_end_to_end_engine_parity();
