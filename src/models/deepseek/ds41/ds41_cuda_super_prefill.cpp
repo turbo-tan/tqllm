@@ -521,8 +521,14 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
     auto drain_super_streams = [&]() noexcept {
         // release_prefill_borrow can destroy the workspace before an exception reaches here.
         if (const auto *live = super_pf_work.get()) {
-            if (live->h2d_stream && cudaStreamSynchronize(live->h2d_stream.get()) != cudaSuccess) unusable = true;
-            if (live->d2h_stream && cudaStreamSynchronize(live->d2h_stream.get()) != cudaSuccess) unusable = true;
+            if (live->h2d_stream && cudaStreamSynchronize(live->h2d_stream.get()) != cudaSuccess) {
+                unusable = true;
+                if (tp) tp->shutdown();
+            }
+            if (live->d2h_stream && cudaStreamSynchronize(live->d2h_stream.get()) != cudaSuccess) {
+                unusable = true;
+                if (tp) tp->shutdown();
+            }
         }
     };
     try {

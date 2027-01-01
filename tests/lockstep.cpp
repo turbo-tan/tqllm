@@ -81,13 +81,20 @@ struct Log : tqllm::Engine, tqllm::MemoryLoans, tqllm::LoraAdapters, tqllm::Chun
     tqllm::ChunkedPrefill * chunked_prefill() override { return this; }
     void spec_prefill_begin(const std::vector<uint32_t> &, uint32_t, int) override {}
     bool spec_prefill_step() override { return false; }
-    void spec_abort(int s) override { o << "abort " << s << '\n'; }
+    void spec_abort(int s) override {
+        o << "abort " << s << '\n';
+        if (throw_on_spec_abort) throw std::runtime_error("spec_abort failed");
+    }
     void spec_step(const int * s, int n, bool * done) override {
         o << "spec_step";
         for (int i = 0; i < n; ++i) o << ' ' << s[i], done[i] = false;
         o << '\n';
     }
-    std::vector<uint32_t> spec_finish(uint64_t *) override { o << "finish\n"; return {7}; }
+    std::vector<uint32_t> spec_finish(uint64_t *) override {
+        o << "finish\n";
+        if (throw_on_spec_finish) throw std::runtime_error("spec_finish failed");
+        return {7};
+    }
     void spec_stop() override { o << "stop\n"; }
     bool prefill_state(const std::vector<uint32_t> & t, uint32_t pos) override {
         o << "prefill " << t.size() << ' ' << pos << '\n';
@@ -104,6 +111,8 @@ struct Log : tqllm::Engine, tqllm::MemoryLoans, tqllm::LoraAdapters, tqllm::Chun
     }
     int idle_left = 2;
     bool throw_on_drain_idle = false;
+    bool throw_on_spec_abort = false;
+    bool throw_on_spec_finish = false;
     bool collective_drain_idle = false;
     void synchronize() override {}
     uint32_t layers() const override { return 64; }
@@ -256,8 +265,8 @@ int main() {
         check(threw && !r.available() && fl->o.str().empty(), "lora: a frame for an engine without adapters closes the link");
     }
 
-    // A follower exception in Op::drain_idle is recoverable for engines without a drain_idle collective (e.g. DS41),
-    // and closes the link only when the engine declares drain_idle_collective() == true (NemoChonk).
+    // A follower exception in Op::drain_idle / Op::spec_abort / Op::spec_finish is recoverable only for engines
+    // without a collective idle sync, and closes the link when drain_idle_collective() == true (NemoChonk, DS41).
     {
         auto p = std::make_shared<Pipe>();
         auto * fl = new Log;
@@ -283,6 +292,23 @@ int main() {
         try { r.follow(); } catch (const std::exception &) { threw = true; }
         check(threw && !r.available() && !r.idle_pending(),
               "collective follower drain_idle exception closes the link and clears availability/idle_pending");
+    }
+    for (const auto op : {tqllm::lockstep::Op::spec_abort, tqllm::lockstep::Op::spec_finish}) {
+        auto p = std::make_shared<Pipe>();
+        auto * fl = new Log;
+        fl->collective_drain_idle = true;
+        fl->throw_on_spec_abort = (op == tqllm::lockstep::Op::spec_abort);
+        fl->throw_on_spec_finish = (op == tqllm::lockstep::Op::spec_finish);
+        tqllm::LockstepEngine r(std::unique_ptr<tqllm::Engine>(fl), p, 1);
+        if (op == tqllm::lockstep::Op::spec_abort)
+            tqllm::lockstep::Writer(op).put(int32_t(0)).send(*p);
+        else
+            tqllm::lockstep::Writer(op).send(*p);
+        tqllm::lockstep::Writer(tqllm::lockstep::Op::stop).send(*p);
+        threw = false;
+        try { r.follow(); } catch (const std::exception &) { threw = true; }
+        check(threw && !r.available() && !r.idle_pending(),
+              "collective follower spec_abort / spec_finish exception closes the link");
     }
 
     // Pure-CPU PrefillCancellation scope checks (runs in CPU CI too)
