@@ -11,7 +11,6 @@
 #include <cuda_runtime.h>
 
 #include <cstdint>
-#include <cstring>
 
 namespace tqllm_hip::q8 {
 
@@ -24,9 +23,19 @@ __device__ __forceinline__ void unpack_i8_16_to_f16x2(const int8_t (&qb)[16], tq
 }
 
 __device__ __forceinline__ void unpack_i8_16_to_f16x2(uint4 raw, tqllm_hip::f16x2 (&wh)[8]) {
-    int8_t qb[16];
-    std::memcpy(qb, &raw, sizeof(qb));
-    unpack_i8_16_to_f16x2(qb, wh);
+    // Keep int16_t intermediates so AMDGPU lowers directly to native v_cvt_f16_i16 (not v_cvt_f32_i32 + v_cvt_f16_f32).
+    auto unpack4 = [](uint32_t w, tqllm_hip::f16x2 & lo, tqllm_hip::f16x2 & hi) {
+        const int16_t b0 = static_cast<int8_t>(w & 0xffu);
+        const int16_t b1 = static_cast<int8_t>((w >> 8) & 0xffu);
+        const int16_t b2 = static_cast<int8_t>((w >> 16) & 0xffu);
+        const int16_t b3 = static_cast<int8_t>(w >> 24);
+        lo = tqllm_hip::f16x2{static_cast<_Float16>(b0), static_cast<_Float16>(b1)};
+        hi = tqllm_hip::f16x2{static_cast<_Float16>(b2), static_cast<_Float16>(b3)};
+    };
+    unpack4(raw.x, wh[0], wh[1]);
+    unpack4(raw.y, wh[2], wh[3]);
+    unpack4(raw.z, wh[4], wh[5]);
+    unpack4(raw.w, wh[6], wh[7]);
 }
 
 void expert_matvec(const void * w, const void * aux, const __half * x, __nv_bfloat16 * y,

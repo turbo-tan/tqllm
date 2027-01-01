@@ -157,16 +157,18 @@ __device__ __forceinline__ float fdot2_h2(f16x2 a, f16x2 b, float acc) {
 }
 
 __device__ __forceinline__ float dot16_h2_vec(const f16x2 (&wh)[8], const __half * __restrict__ x16) {
-    const uint4 xv0 = *reinterpret_cast<const uint4 *>(x16);
-    const uint4 xv1 = *reinterpret_cast<const uint4 *>(x16 + 8);
-    f16x2 xh0[4], xh1[4];
-    std::memcpy(xh0, &xv0, sizeof(xh0));
-    std::memcpy(xh1, &xv1, sizeof(xh1));
+    uint4 xv0, xv1;
+    __builtin_memcpy(&xv0, __builtin_assume_aligned(x16, 16), sizeof(xv0));
+    __builtin_memcpy(&xv1, __builtin_assume_aligned(x16 + 8, 16), sizeof(xv1));
     float dot = 0.0f;
-#pragma unroll
-    for (int j = 0; j < 4; ++j) dot = fdot2_h2(wh[j], xh0[j], dot);
-#pragma unroll
-    for (int j = 0; j < 4; ++j) dot = fdot2_h2(wh[4 + j], xh1[j], dot);
+    dot = fdot2_h2(wh[0], __builtin_bit_cast(f16x2, xv0.x), dot);
+    dot = fdot2_h2(wh[1], __builtin_bit_cast(f16x2, xv0.y), dot);
+    dot = fdot2_h2(wh[2], __builtin_bit_cast(f16x2, xv0.z), dot);
+    dot = fdot2_h2(wh[3], __builtin_bit_cast(f16x2, xv0.w), dot);
+    dot = fdot2_h2(wh[4], __builtin_bit_cast(f16x2, xv1.x), dot);
+    dot = fdot2_h2(wh[5], __builtin_bit_cast(f16x2, xv1.y), dot);
+    dot = fdot2_h2(wh[6], __builtin_bit_cast(f16x2, xv1.z), dot);
+    dot = fdot2_h2(wh[7], __builtin_bit_cast(f16x2, xv1.w), dot);
     return dot;
 }
 
@@ -174,9 +176,9 @@ __device__ __forceinline__ float dot16_h2_scalar(const f16x2 (&wh)[8], const __h
     float dot = 0.0f;
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
-        f16x2 xh;
-        std::memcpy(&xh, x16 + 2 * j, sizeof(xh));
-        dot = fdot2_h2(wh[j], xh, dot);
+        uint32_t u = 0u;
+        __builtin_memcpy(&u, x16 + 2 * j, sizeof(u));
+        dot = fdot2_h2(wh[j], __builtin_bit_cast(f16x2, u), dot);
     }
     return dot;
 }

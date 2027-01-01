@@ -106,18 +106,17 @@ __global__ void __launch_bounds__(256) dense_requant_nvfp4_row_k(
         const float step = decode_e4m3_scalar(sc) * gl;
         const float inv = step > 0.0f ? (1.0f / step) : 0.0f;
         const bool fin_inv = isfinite(inv);
-        uint8_t packed[8];
+        uint32_t pk0 = 0u, pk1 = 0u;
 #pragma unroll
         for (int u = 0; u < 8; ++u) {
             const float s0 = step > 0.0f ? (fin_inv ? (vals[2 * u] * inv) : (vals[2 * u] / step)) : 0.0f;
             const float s1 = step > 0.0f ? (fin_inv ? (vals[2 * u + 1] * inv) : (vals[2 * u + 1] / step)) : 0.0f;
-            const uint8_t lo = nvf4_quant_elem_fp(s0);
-            const uint8_t hi = nvf4_quant_elem_fp(s1);
-            packed[u] = uint8_t(lo | (hi << 4));
+            const uint32_t b = uint32_t(nvf4_quant_elem_fp(s0)) | (uint32_t(nvf4_quant_elem_fp(s1)) << 4);
+            if (u < 4) pk0 |= b << (u * 8);
+            else pk1 |= b << ((u - 4) * 8);
         }
-        uint64_t pk64 = 0u;
-        std::memcpy(&pk64, packed, sizeof(pk64));
-        std::memcpy(cr + size_t(g) * 8u, &pk64, sizeof(pk64));
+        const uint2 pk2 = make_uint2(pk0, pk1);
+        __builtin_memcpy(cr + size_t(g) * 8u, &pk2, sizeof(pk2));
         ar[g] = sc;
     }
 }
@@ -140,7 +139,6 @@ __global__ void __launch_bounds__(256) nvfp4_dequant_h_k(
     float gl = 0.0f;
     std::memcpy(&gl, ar + size_t(ng), sizeof(gl));
     const bool vec_w = (reinterpret_cast<uintptr_t>(wr) & 7u) == 0u;
-    const bool vec_o = (reinterpret_cast<uintptr_t>(out_r) & 15u) == 0u;
     for (int grp = int(threadIdx.x); grp < ng; grp += 256) {
 #if defined(__GFX12__)
         const float sc = decode_e4m3_scalar(ar[grp]);
@@ -153,24 +151,20 @@ __global__ void __launch_bounds__(256) nvfp4_dequant_h_k(
         } else {
             std::memcpy(&raw, wr + size_t(grp) * 8u, sizeof(raw));
         }
-        f16x2 wh[8];
-        decode_nvfp4_16_h2(raw.x, raw.y, wh);
-        __align__(16) __half v[16];
+        // Multiply E2M1 by E4M3 group scale before global scale (matches CUDA nvfp4.cu and avoids 0 * Inf = NaN).
+        auto store8 = [&](uint32_t raw_u, __half * dst) {
+            const uint4 u = decode_nvfp4_8_u4(raw_u);
+            const uint32_t words[4] = {u.x, u.y, u.z, u.w};
 #pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            // Multiply E2M1 by E4M3 group scale before global scale (matches CUDA nvfp4.cu and avoids 0 * Inf = NaN).
-            v[2 * j + 0] = __float2half_rn((float(wh[j][0]) * sc) * gl);
-            v[2 * j + 1] = __float2half_rn((float(wh[j][1]) * sc) * gl);
-        }
-        if (vec_o) {
-            uint4 o0, o1;
-            std::memcpy(&o0, v, sizeof(o0));
-            std::memcpy(&o1, v + 8, sizeof(o1));
-            reinterpret_cast<uint4 *>(out_r)[grp * 2] = o0;
-            reinterpret_cast<uint4 *>(out_r)[grp * 2 + 1] = o1;
-        } else {
-            std::memcpy(out_r + size_t(grp) * 16u, v, sizeof(v));
-        }
+            for (int j = 0; j < 4; ++j) {
+                const f16x2 p = __builtin_bit_cast(f16x2, words[j]);
+                dst[2 * j + 0] = __float2half_rn((float(p[0]) * sc) * gl);
+                dst[2 * j + 1] = __float2half_rn((float(p[1]) * sc) * gl);
+            }
+        };
+        __half * dst = out_r + size_t(grp) * 16u;
+        store8(raw.x, dst);
+        store8(raw.y, dst + 8u);
     }
 }
 
