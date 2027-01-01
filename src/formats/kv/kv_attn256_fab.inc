@@ -225,7 +225,9 @@ template <bool Q8, bool TURBO3V>
 void mq_launch(const __nv_bfloat16 * q, const void * kc, const void * vc, const __half * ksc, const __half * vsc,
                __nv_bfloat16 * y, float * part, const int * dseq0, int nq, int h, int kh, float scale, int nsplit,
                cudaStream_t s, int query_offset, const int * par = nullptr, const int * dep = nullptr) {
-    if (h <= 0 || kh <= 0 || h % kh || h / kh > MQ_MAXROWS || nq <= 0)
+    // Volta cache-part kernel: 48 query rows on V100 (96 KB shared memory per block), 32 on Turing (64 KB)
+    const int mq_rows = tqllm_dev::attn_volta() ? tqllm_dev::volta_mq_max_rows() : MQ_MAXROWS;
+    if (h <= 0 || kh <= 0 || h % kh || h / kh > mq_rows || nq <= 0)
         throw std::invalid_argument("attention_mq256: invalid head or query count");
     constexpr int DIM = 256, KS = DIM + 8;
     constexpr bool Q8V = Q8 && !TURBO3V;
@@ -251,16 +253,16 @@ void mq_launch(const __nv_bfloat16 * q, const void * kc, const void * vc, const 
     }
     if (par) {  // two-part verify attention: cache keys here, the block's ancestors in attn_blk_k, merged in fixed order
         if (Q8 || TURBO3V || query_offset) throw std::invalid_argument("tree attention: BF16 K/V, one verify block");
-        const int qmax = MQ_MAXROWS / (h / kh);  // queries per tiled launch; each query's rows are independent
+        const int qmax = mq_rows / (h / kh);  // queries per tiled launch; each query's rows are independent
         for (int z0 = 0; z0 < nq; z0 += qmax) {
             const int nz = std::min(qmax, nq - z0);
-            if (dep == nullptr && z0) throw std::invalid_argument("tree attention: > 8 queries need node depths");
+            const int qoff = dep ? 0 : z0;  // a chain without depths: row z sits at depth z
 #define TQ_MQ_TREE(SBV) attn_mq_k<DIM, Q8, TURBO3V, false, SBV><<<dim3(kh, nsplit), DIM, smem, s>>>( \
                 q + int64_t(z0) * h * DIM, kc, vc, ksc, vsc, part + int64_t(z0) * h * (nsplit + 1) * (DIM + 2), dseq0, nz, h, \
-                kh, scale, nsplit, 0, nsplit + 1, 1, dep ? dep + z0 : nullptr)
+                kh, scale, nsplit, qoff, nsplit + 1, 1, dep ? dep + z0 : nullptr)
             if (v70)
                 volta_mq_part(q + int64_t(z0) * h * DIM, kc, vc, ksc, vsc, VoltaKv::bf16, part + int64_t(z0) * h * (nsplit + 1) * (DIM + 2), dseq0,
-                              nz, h, kh, scale, nsplit, 0, nsplit + 1, 1, dep ? dep + z0 : nullptr, nullptr, 0, 1, s);
+                              nz, h, kh, scale, nsplit, qoff, nsplit + 1, 1, dep ? dep + z0 : nullptr, nullptr, 0, 1, s);
             else if (sb) TQ_MQ_TREE(true); else TQ_MQ_TREE(false);
 #undef TQ_MQ_TREE
         }
@@ -269,7 +271,7 @@ void mq_launch(const __nv_bfloat16 * q, const void * kc, const void * vc, const 
                                                     scale, nsplit, nsplit + 1, y);
         return;
     }
-    const int qmax = MQ_MAXROWS / (h / kh);
+    const int qmax = mq_rows / (h / kh);
     for (int z0 = 0; z0 < nq; z0 += qmax) {
         const int nz = std::min(qmax, nq - z0);
         const int64_t offset = int64_t(z0) * h * DIM;

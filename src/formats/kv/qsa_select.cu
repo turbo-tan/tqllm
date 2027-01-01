@@ -1142,6 +1142,11 @@ void qsa_score_bits_impl(const float * pooled_keys, const float * query, uint32_
         return;
     }
     static constexpr size_t smem = size_t(2 * kTcB + 2 * kTcQ) * kTcLd * 2;
+    if (smem > tqllm_dev::smem_optin()) {  // Turing (sm_75): 64 KB per block, the tc tile (68 KB) does not fit
+        score_bits_k<4, 16, 8><<<dim3(unsigned((blocks + 31) / 32), unsigned((tokens + 15) / 16)), dim3(32, 8), 0, stream>>>(
+            pooled_keys, query, scores, blocks, tokens, QsaPosSrc{first_position, nullptr}, ratio);
+        return;
+    }
     static tqllm_dev::PerDevice opt_in;
     opt_in.once([&] { ck(cudaFuncSetAttribute(score_bits_tc_k, cudaFuncAttributeMaxDynamicSharedMemorySize, int(smem))); });
     score_bits_tc_k<<<dim3(unsigned((blocks + kTcB - 1) / kTcB), unsigned((tokens + kTcQ - 1) / kTcQ)), 256, smem, stream>>>(

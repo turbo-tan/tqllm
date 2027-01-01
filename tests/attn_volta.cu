@@ -202,11 +202,17 @@ std::vector<int> path_of(const std::vector<int> & par, int z) {
 
 // tree verify (two-part): node z at pos + depth sees the committed keys [0, pos) and its path's slots pos + column.
 // qsa: rows take the 2048 keys of their 512 selected blocks in place of the committed keys below their split point.
-void test_tree(int heads, int kvh, int n, int pos, int nsplit, bool qsa, std::mt19937 & rng) {
+// chain: the verify block is a chain given with parents but without depths (par[i] = i - 1, dep[i] = i, no ddep).
+void test_tree(int heads, int kvh, int n, int pos, int nsplit, bool qsa, std::mt19937 & rng, bool chain = false) {
     const int ctx = pos + n;
-    const auto par = random_tree(n, rng);
-    std::vector<int> dep(static_cast<size_t>(n), 0);
-    for (int i = 1; i < n; ++i) dep[size_t(i)] = dep[size_t(par[size_t(i)])] + 1;
+    std::vector<int> par(static_cast<size_t>(n), -1), dep(static_cast<size_t>(n), 0);
+    if (chain) {
+        for (int i = 1; i < n; ++i) par[size_t(i)] = i - 1;
+        for (int i = 0; i < n; ++i) dep[size_t(i)] = i;
+    } else {
+        par = random_tree(n, rng);
+        for (int i = 1; i < n; ++i) dep[size_t(i)] = dep[size_t(par[size_t(i)])] + 1;
+    }
     const auto q = rnd_bf(size_t(n) * heads * D, rng), k = rnd_bf(size_t(ctx) * kvh * D, rng), v = rnd_bf(size_t(ctx) * kvh * D, rng);
     std::vector<int32_t> sel;
     if (qsa) {
@@ -223,7 +229,7 @@ void test_tree(int heads, int kvh, int n, int pos, int nsplit, bool qsa, std::mt
     float * part = nullptr;
     cudaMalloc(&part, size_t(tqllm_cuda::attention_mq_partial_floats(heads, n, nsplit + 1)) * 4);
     int * dp = upload(std::vector<int>{pos, pos + 1});
-    int *dpar = upload(par), *ddep = upload(dep);
+    int * dpar = upload(par), * ddep = chain ? nullptr : upload(dep);
     int32_t * dsel = qsa ? upload(sel) : nullptr;
     const float scale = 1.f / 16.f;
     auto got = both([&] {
@@ -246,7 +252,7 @@ void test_tree(int heads, int kvh, int n, int pos, int nsplit, bool qsa, std::mt
         for (int h = 0; h < heads; ++h) ref_row(&q[(size_t(z) * heads + h) * D], k, v, keys, kvh, h / (heads / kvh), scale, &want[(size_t(z) * heads + h) * D]);
     }
     char what[96];
-    std::snprintf(what, sizeof what, "%s h%d/%d n %d pos %d", qsa ? "QSA tree" : "tree", heads, kvh, n, pos);
+    std::snprintf(what, sizeof what, "%s%s h%d/%d n %d pos %d", qsa ? "QSA " : "", chain ? "chain" : "tree", heads, kvh, n, pos);
     report(what, got, want);
     cudaFree(dq), cudaFree(dk), cudaFree(dv), cudaFree(dy), cudaFree(part), cudaFree(dp), cudaFree(dpar), cudaFree(ddep);
     if (dsel) cudaFree(dsel);
@@ -281,7 +287,7 @@ void test_prefill(int heads, int kvh, int nq, int seq0, bool causal, std::mt1993
 }
 
 // TQ3_0 K + V (attention_kv_split): records written by the cache writer, the CPU reference over the decoded records.
-// mode 0: chain verify (queries z at seq0 - 1 + z); 1: tree; 2: QSA tree; 3: prefill chunk (nq queries)
+// mode 0: chain verify (queries z at seq0 - 1 + z); 1: tree; 2: QSA tree; 3: prefill chunk (nq queries); 4: chain verify block
 std::vector<float> tq3_decode(const std::vector<uint8_t> & rec, size_t rows) {
     static const int LV[8] = {-127, -82, -47, -16, 15, 46, 81, 127};
     const uint32_t NEG = 0x696B4B4Au;
@@ -331,6 +337,9 @@ void test_tq3(int heads, int kvh, int mode, int n, int pos, int nsplit, std::mt1
     if (mode == 1 || mode == 2) {
         par = random_tree(n, rng);
         for (int i = 1; i < n; ++i) dep[size_t(i)] = dep[size_t(par[size_t(i)])] + 1;
+    } else if (mode == 4) {
+        for (int i = 1; i < n; ++i) par[size_t(i)] = i - 1;
+        for (int i = 0; i < n; ++i) dep[size_t(i)] = i;
     }
     std::vector<int32_t> sel;
     if (mode == 2) {
@@ -349,10 +358,10 @@ void test_tq3(int heads, int kvh, int mode, int n, int pos, int nsplit, std::mt1
     cudaMalloc(&part, pf * 4);
     // mode 0 / 3: *dseq0 = pos + 1 (query z sees keys [0, pos + 1 + z)); tree: *dseq0 = pos + 1, block at slots pos ..
     int * dp = upload(std::vector<int>{pos, pos + 1});
-    int *dpar = upload(par), *ddep = upload(dep);
+    int *dpar = upload(par), *ddep = mode == 4 ? nullptr : upload(dep);
     int32_t * dsel = mode == 2 ? upload(sel) : nullptr;
     const float scale = 1.f / 16.f;
-    const bool tree = mode == 1 || mode == 2;
+    const bool tree = mode == 1 || mode == 2 || mode == 4;
     auto got = both([&] {
         cudaMemset(dy, 0, q.size() * 2);
         tqllm_cuda::attention_kv_split(KvCodec::Tq3, KvCodec::Tq3, dq, dk, dv, dy, part, dp + 1, n, heads, kvh, scale,
@@ -378,7 +387,7 @@ void test_tq3(int heads, int kvh, int mode, int n, int pos, int nsplit, std::mt1
         for (int h = 0; h < heads; ++h) ref_row(&q[(size_t(z) * heads + h) * D], k, v, keys, kvh, h / (heads / kvh), scale, &want[(size_t(z) * heads + h) * D]);
     }
     // K / V decoded from the records: Q is rounded to FP16 in the rotated basis, the CPU uses the decoded values exactly
-    static const char * names[] = {"tq3 verify", "tq3 tree", "tq3 QSA tree", "tq3 prefill"};
+    static const char * names[] = {"tq3 verify", "tq3 tree", "tq3 QSA tree", "tq3 prefill", "tq3 chain"};
     char what[96];
     std::snprintf(what, sizeof what, "%s h%d/%d n %d pos %d", names[mode], heads, kvh, n, pos);
     report(what, got, want, 0.03, true);  // the sm_80 TQ3 kernels quantise Q to int8 per 128 values
@@ -425,20 +434,8 @@ int bench() {
     std::printf("%s\n", cudaGetErrorString(cudaGetLastError()));
     return 0;
 }
-}  // namespace
 
-int main(int argc, char ** argv) {
-    if (argc > 1 && std::string(argv[1]) == "--bench") {  // --bench [volta]: force the Volta kernels
-        if (argc > 2 && std::string(argv[2]) == "volta") tqllm_dev::attn_volta_override() = 1;
-        return bench();
-    }
-    int dev = 0, major = 0, minor = 0;
-    cudaGetDevice(&dev);
-    cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
-    cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
-    sm80 = major >= 8;
-    std::printf("sm_%d%d: Volta kernels%s\n", major, minor, sm80 ? " vs the sm_80 kernels and the CPU" : " vs the CPU");
-    std::mt19937 rng(7);
+void run_all(std::mt19937 & rng) {
     for (auto hk : {std::pair<int, int>{24, 4}, std::pair<int, int>{16, 4}}) {
         const int h = hk.first, kh = hk.second;
         test_chain(h, kh, 1, 1, 4, rng);
@@ -448,6 +445,7 @@ int main(int argc, char ** argv) {
         test_chain(h, kh, 12, 129, 2, rng);  // > 48 rows: two launches
         test_tree(h, kh, 8, 333, 6, false, rng);
         test_tree(h, kh, 12, 350, 4, false, rng);
+        test_tree(h, kh, 8, 347, 6, false, rng, true);  // the split point moves inside the chain
         test_prefill(h, kh, 1, 1, true, rng);
         test_prefill(h, kh, 65, 1, true, rng);
         test_prefill(h, kh, 200, 37, true, rng);
@@ -461,12 +459,35 @@ int main(int argc, char ** argv) {
         test_tq3(h, kh, 0, 4, 333, 6, rng);
         test_tq3(h, kh, 0, 12, 129, 3, rng);
         test_tq3(h, kh, 1, 8, 333, 6, rng);
+        test_tq3(h, kh, 4, 8, 347, 6, rng);
         test_tq3(h, kh, 3, 100, 40, 1, rng);
         test_tq3(h, kh, 3, 300, 2000, 1, rng);
     }
     test_tq3(24, 4, 2, 5, 2600, 6, rng);
     test_tree(24, 4, 5, 2600, 6, true, rng);
     test_tree(16, 4, 8, 3000, 6, true, rng);
+}
+}  // namespace
+
+int main(int argc, char ** argv) {
+    if (argc > 1 && std::string(argv[1]) == "--bench") {  // --bench [volta]: force the Volta kernels
+        if (argc > 2 && std::string(argv[2]) == "volta") tqllm_dev::attn_volta_override() = 1;
+        return bench();
+    }
+    int dev = 0, major = 0, minor = 0;
+    cudaGetDevice(&dev);
+    cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+    cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
+    sm80 = major >= 8;
+    std::printf("sm_%d%d: Volta kernels%s\n", major, minor, sm80 ? " vs the sm_80 kernels and the CPU" : " vs the CPU");
+    // the card's own shared-memory limit, then Turing's 64 KB per block (the smaller block shapes), on any card
+    for (size_t limit : {size_t(0), size_t(64 * 1024)}) {
+        tqllm_dev::smem_optin_override() = limit;
+        std::printf("shared memory per block: %zu KB\n", tqllm_dev::smem_optin() / 1024);
+        std::mt19937 rng(7);
+        run_all(rng);
+    }
+    tqllm_dev::smem_optin_override() = 0;
     const auto err = cudaGetLastError();
     if (err != cudaSuccess) {
         std::printf("CUDA error: %s\n", cudaGetErrorString(err));

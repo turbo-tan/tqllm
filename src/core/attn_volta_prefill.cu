@@ -1,5 +1,6 @@
-// Volta (sm_70) prefill attention (FA2 style), normalised BF16 output (attn_volta.cuh): WMMA m16n16k16 FP16 tiles, FP32
-// accumulators and FP32 online softmax.
+// Volta (sm_70) / Turing (sm_75) prefill attention (FA2 style), normalised BF16 output (attn_volta.cuh): WMMA m16n16k16
+// FP16 tiles, FP32 accumulators and FP32 online softmax. V70 (8 warps, 64 rows, 94 KB) on a 96 KB device, V75 (4 warps,
+// 32 rows, 63.5 KB) on Turing's 64 KB per block.
 // Block = 8 warps for 64 (query, head) rows of one KV head (4 m-tiles). Q (scaled; TQ3: in the K basis) and one 64-key
 // tile in FP16 shared memory; K and V take turns in the same tile buffer (94 KB, one block per SM on V100). Per tile:
 //   K -> buffer; S = Q K^T (warp w: m-tile w / 2, key n-tiles 2 (w % 2) + {0, 1}); V -> buffer, softmax (4 threads per
@@ -20,50 +21,62 @@ namespace {
 using namespace v70c;
 
 namespace v70p {
-constexpr int NW = 8, ROWS = 64, MT = ROWS / 16, TILE = 64, DIM = 256, QS = DIM + 8, KS = DIM + 8, SCS = TILE + 4,
-              PS = TILE + 8, OS = DIM + 4;
-constexpr size_t OFF_T = size_t(ROWS) * QS * 2, OFF_SC = OFF_T + size_t(TILE) * KS * 2;
-constexpr size_t OFF_P = OFF_SC + size_t(ROWS) * SCS * 4, OFF_ST = OFF_P + size_t(ROWS) * PS * 2;
-constexpr size_t OFF_RID = OFF_ST + 4 * size_t(ROWS) * 4, SMEM = OFF_RID + 16 * 16 * 4;
-static_assert(SMEM <= 96 * 1024, "V100: 96 KB of shared memory per block");
-static_assert(size_t(ROWS) * OS * 4 <= OFF_SC, "output staging fits in the Q / tile buffers");
-static_assert(OFF_T % 32 == 0 && OFF_SC % 32 == 0 && OFF_P % 32 == 0 && OFF_RID % 32 == 0, "WMMA alignment");
+// Two block shapes: V70 (Volta, 96 KB/block: 8 warps x 64 rows) and V75 (Turing, 64 KB/block: 4 warps x 32 rows).
+constexpr int TILE = 64, DIM = 256, QS = DIM + 8, KS = DIM + 8, SCS = TILE + 4, OS = DIM + 4;
+template <int NW_, int ROWS_, int PS_>
+struct Shape {
+    static constexpr int NW = NW_, ROWS = ROWS_, MT = ROWS / 16, PS = PS_;
+    static constexpr int NCOL = DIM / 16 / NW;  // 16-column output tiles per warp
+    static constexpr size_t OFF_T = size_t(ROWS) * QS * 2, OFF_SC = OFF_T + size_t(TILE) * KS * 2;
+    static constexpr size_t OFF_P = OFF_SC + size_t(ROWS) * SCS * 4, OFF_ST = OFF_P + size_t(ROWS) * PS * 2;
+    static constexpr size_t OFF_RID = OFF_ST + 4 * size_t(ROWS) * 4, SMEM = OFF_RID + 16 * 16 * 4;
+    static_assert(SMEM <= (NW == 8 ? size_t(96) : size_t(64)) * 1024, "V70 (8 warps): 96 KB, V75 (4 warps): 64 KB of shared memory per block");
+    static_assert(size_t(ROWS) * OS * 4 <= OFF_SC, "output staging fits in the Q / tile buffers");
+    static_assert(OFF_T % 32 == 0 && OFF_SC % 32 == 0 && OFF_P % 32 == 0 && OFF_RID % 32 == 0, "WMMA alignment");
+    static_assert(NW == 2 * MT, "Q K^T: two warps per m-tile (warp w: m-tile w / 2, key n-tiles 2 (w % 2) + {0, 1})");
+    static_assert(DIM / 16 % NW == 0, "P V: whole 16-column tiles per warp");
+};
+using V70 = Shape<8, 64, TILE + 8>;  // 94 KB
+using V75 = Shape<4, 32, TILE>;      // 63.5 KB: Turing allows 64 KB per block
 }  // namespace v70p
 
-// one tile of K or V in flight: BF16 8 x 16 B per thread; TQ3 2 (key, 32-value block) units per thread
-template <int KV> struct TileRegs;
-template <> struct TileRegs<KV_BF16> {
-    uint4 r[8];
+// one tile of K or V in flight, NT = threads per block (256 on V70, 128 on V75):
+// BF16 2048 / NT x 16 B per thread; TQ3 512 / NT (key, 32-value block) units per thread
+template <int KV, int NT> struct TileRegs;
+template <int NT> struct TileRegs<KV_BF16, NT> {
+    static constexpr int ITEMS = 2048 / NT;
+    uint4 r[ITEMS];
     // rs: elements from one key's row to the next (kvheads * 256, or the fused QKV row of a varlen V)
     __device__ void load(const __nv_bfloat16 * c, int t0, int key_end, int64_t rs, int kh, int t) {
 #pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            const int i = t + j * 256, p = i / 32, x = i % 32;
+        for (int j = 0; j < ITEMS; ++j) {
+            const int i = t + j * NT, p = i / 32, x = i % 32;
             r[j] = t0 + p < key_end ? *reinterpret_cast<const uint4 *>(c + int64_t(t0 + p) * rs + kh * 256 + x * 8)
                                     : make_uint4(0, 0, 0, 0);  // zero tail: 0 * stale NaN in the MMA
         }
     }
     __device__ void store(__half * dst, int t) const {
 #pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            const int i = t + j * 256, p = i / 32, x = i % 32;
+        for (int j = 0; j < ITEMS; ++j) {
+            const int i = t + j * NT, p = i / 32, x = i % 32;
             *reinterpret_cast<uint4 *>(dst + p * v70p::KS + x * 8) = bf8_h8(r[j], 1.f);
         }
     }
 };
-template <> struct TileRegs<KV_TQ3> {
-    Tq3Blk r[2];
+template <int NT> struct TileRegs<KV_TQ3, NT> {
+    static constexpr int ITEMS = 512 / NT;
+    Tq3Blk r[ITEMS];
     __device__ void load(const uint8_t * c, int t0, int key_end, int64_t rs, int kh, int t) {  // rs: kvheads records
 #pragma unroll
-        for (int j = 0; j < 2; ++j) {
-            const int i = t + j * 256, p = i % 64, b = i / 64;
+        for (int j = 0; j < ITEMS; ++j) {
+            const int i = t + j * NT, p = i % 64, b = i / 64;
             r[j] = t0 + p < key_end ? tq3_load(c + (int64_t(t0 + p) * rs + kh) * TQ3_RB, b) : tq3_zero();
         }
     }
     __device__ void store(__half * dst, int t) const {
 #pragma unroll
-        for (int j = 0; j < 2; ++j) {
-            const int i = t + j * 256, p = i % 64, b = i / 64;
+        for (int j = 0; j < ITEMS; ++j) {
+            const int i = t + j * NT, p = i % 64, b = i / 64;
             tq3_dec32(r[j], dst + p * v70p::KS + b * 32);
         }
     }
@@ -71,12 +84,14 @@ template <> struct TileRegs<KV_TQ3> {
 
 // tiles (varlen, bidirectional BF16 only): block y takes {seg_start, seg_len, r0} = tiles[3 y .. 3 y + 2], its segment's
 // q / k / y rows start at seg_start and V rows are v_stride elements apart; without tiles one sequence of nq queries.
-template <bool CAUSAL, int KV>
-__global__ void __launch_bounds__(v70p::NW * 32, 1) attn_prefill_v70_k(const __nv_bfloat16 * q, const void * kc_,
-                                                                       const void * vc_, __nv_bfloat16 * y,
-                                                                       const int * dseq0, int nq, int heads, int kvheads,
-                                                                       float scale, const int * tiles, int v_stride) {
+template <class S, bool CAUSAL, int KV>
+__global__ void __launch_bounds__(S::NW * 32, 1) attn_prefill_v70_k(const __nv_bfloat16 * q, const void * kc_,
+                                                                     const void * vc_, __nv_bfloat16 * y,
+                                                                     const int * dseq0, int nq, int heads, int kvheads,
+                                                                     float scale, const int * tiles, int v_stride) {
     using namespace v70p;
+    constexpr int NW = S::NW, ROWS = S::ROWS, MT = S::MT, PS = S::PS, NCOL = S::NCOL;
+    constexpr size_t OFF_T = S::OFF_T, OFF_SC = S::OFF_SC, OFF_P = S::OFF_P, OFF_ST = S::OFF_ST, OFF_RID = S::OFF_RID;
     using CT = std::conditional_t<KV == KV_TQ3, uint8_t, __nv_bfloat16>;
     const CT * kc = static_cast<const CT *>(kc_), * vc = static_cast<const CT *>(vc_);
     const int64_t krs = KV == KV_TQ3 ? kvheads : int64_t(kvheads) * DIM, vrs = KV == KV_TQ3 ? kvheads : v_stride;
@@ -115,17 +130,17 @@ __global__ void __launch_bounds__(v70p::NW * 32, 1) attn_prefill_v70_k(const __n
                 bf8_h8(*reinterpret_cast<const uint4 *>(q + (int64_t(rr / g) * heads + kh * g + rr % g) * DIM + c * 8), scale);
         }
     }
-    ridm[t] = float(t / 16);
+    for (int i = t; i < 16 * 16; i += NW * 32) ridm[i] = float(i / 16);
     if (t < ROWS) {
         lim[t] = CAUSAL ? seq0 + min(r0 + t, rows - 1) / g : key_end;  // key < lim visible
         mrow[t] = -CUDART_INF_F, lrow[t] = 0.f;
     }
-    TileRegs<KV> kr, vr;
-    FragC o[MT][2];
+    TileRegs<KV, NW * 32> kr, vr;
+    FragC o[MT][NCOL];
 #pragma unroll
     for (int m = 0; m < MT; ++m)
 #pragma unroll
-        for (int j = 0; j < 2; ++j) wm::fill_fragment(o[m][j], 0.f);
+        for (int j = 0; j < NCOL; ++j) wm::fill_fragment(o[m][j], 0.f);
     __syncthreads();
     FragC rid;
     wm::load_matrix_sync(rid, ridm, 16, wm::mem_row_major);
@@ -190,20 +205,20 @@ __global__ void __launch_bounds__(v70p::NW * 32, 1) attn_prefill_v70_k(const __n
 #pragma unroll
         for (int m = 0; m < MT; ++m)
 #pragma unroll
-            for (int j = 0; j < 2; ++j)
+            for (int j = 0; j < NCOL; ++j)
 #pragma unroll
                 for (int i = 0; i < rid.num_elements; ++i) o[m][j].x[i] *= arow[m * 16 + int(rid.x[i])];
 #pragma unroll
         for (int kk = 0; kk < TILE / 16; ++kk) {
-            FragBr b[2];
+            FragBr b[NCOL];
 #pragma unroll
-            for (int j = 0; j < 2; ++j) wm::load_matrix_sync(b[j], tb + kk * 16 * KS + (warp * 2 + j) * 16, KS);
+            for (int j = 0; j < NCOL; ++j) wm::load_matrix_sync(b[j], tb + kk * 16 * KS + (warp * NCOL + j) * 16, KS);
 #pragma unroll
             for (int m = 0; m < MT; ++m) {
                 FragA a;
                 wm::load_matrix_sync(a, ph + m * 16 * PS + kk * 16, PS);
 #pragma unroll
-                for (int j = 0; j < 2; ++j) wm::mma_sync(o[m][j], a, b[j], o[m][j]);
+                for (int j = 0; j < NCOL; ++j) wm::mma_sync(o[m][j], a, b[j], o[m][j]);
             }
         }
         __syncthreads();  // the buffer and P are rewritten by the next tile
@@ -214,10 +229,10 @@ __global__ void __launch_bounds__(v70p::NW * 32, 1) attn_prefill_v70_k(const __n
 #pragma unroll
     for (int m = 0; m < MT; ++m)
 #pragma unroll
-        for (int j = 0; j < 2; ++j) {
+        for (int j = 0; j < NCOL; ++j) {
 #pragma unroll
             for (int i = 0; i < rid.num_elements; ++i) o[m][j].x[i] *= arow[m * 16 + int(rid.x[i])];
-            wm::store_matrix_sync(obuf + m * 16 * OS + (warp * 2 + j) * 16, o[m][j], OS, wm::mem_row_major);
+            wm::store_matrix_sync(obuf + m * 16 * OS + (warp * NCOL + j) * 16, o[m][j], OS, wm::mem_row_major);
         }
     __syncthreads();
     for (int i = t; i < ROWS * (DIM / 2); i += NW * 32) {
@@ -228,14 +243,24 @@ __global__ void __launch_bounds__(v70p::NW * 32, 1) attn_prefill_v70_k(const __n
     }
 }
 
+// V70 (96 KB/block: Volta) when the device allows it, else V75 (64 KB/block: Turing).
+inline bool pref_shape_v70() { return tqllm_dev::smem_optin() >= v70p::V70::SMEM; }
+
+template <class S, bool CAUSAL, int KV>
+void go_shape(const __nv_bfloat16 * q, const void * kc, const void * vc, __nv_bfloat16 * y, const int * dseq0, int nq,
+              int heads, int kvheads, float scale, cudaStream_t s) {
+    static tqllm_dev::PerDevice opt_in;
+    opt_in.once([&] { tqllm_dev::set_dyn_smem(attn_prefill_v70_k<S, CAUSAL, KV>, S::SMEM, "attn_prefill_v70_k"); });
+    const dim3 grid(kvheads, ((heads / kvheads) * nq + S::ROWS - 1) / S::ROWS);
+    attn_prefill_v70_k<S, CAUSAL, KV><<<grid, S::NW * 32, S::SMEM, s>>>(q, kc, vc, y, dseq0, nq, heads, kvheads, scale,
+                                                                          nullptr, kvheads * v70p::DIM);
+}
+
 template <bool CAUSAL, int KV>
 void go(const __nv_bfloat16 * q, const void * kc, const void * vc, __nv_bfloat16 * y, const int * dseq0, int nq, int heads,
         int kvheads, float scale, cudaStream_t s) {
-    static tqllm_dev::PerDevice opt_in;
-    opt_in.once([&] { tqllm_dev::set_dyn_smem(attn_prefill_v70_k<CAUSAL, KV>, v70p::SMEM, "attn_prefill_v70_k"); });
-    const dim3 grid(kvheads, ((heads / kvheads) * nq + v70p::ROWS - 1) / v70p::ROWS);
-    attn_prefill_v70_k<CAUSAL, KV><<<grid, v70p::NW * 32, v70p::SMEM, s>>>(q, kc, vc, y, dseq0, nq, heads, kvheads, scale,
-                                                                           nullptr, kvheads * v70p::DIM);
+    if (pref_shape_v70()) go_shape<v70p::V70, CAUSAL, KV>(q, kc, vc, y, dseq0, nq, heads, kvheads, scale, s);
+    else go_shape<v70p::V75, CAUSAL, KV>(q, kc, vc, y, dseq0, nq, heads, kvheads, scale, s);
 }
 
 }  // namespace
@@ -254,19 +279,29 @@ void volta_prefill(const __nv_bfloat16 * q, const void * kc, const void * vc, __
     }
 }
 
-int volta_prefill_rows() { return v70p::ROWS; }
+int volta_prefill_rows() { return pref_shape_v70() ? v70p::V70::ROWS : v70p::V75::ROWS; }
 
 void volta_prefill_bidir_varlen(const __nv_bfloat16 * q, const __nv_bfloat16 * kc, const __nv_bfloat16 * vc, int v_stride,
                                 __nv_bfloat16 * y, const int * tiles, int ntiles, int heads, int kvheads, float scale,
                                 cudaStream_t s) {
     if (heads <= 0 || kvheads <= 0 || heads % kvheads || v_stride % 8)
         throw std::invalid_argument("volta_prefill_bidir_varlen: invalid shape or V stride");
-    static tqllm_dev::PerDevice opt_in;
-    opt_in.once([&] { tqllm_dev::set_dyn_smem(attn_prefill_v70_k<false, KV_BF16>, v70p::SMEM, "attn_prefill_v70_k"); });
-    for (int t0 = 0; t0 < ntiles; t0 += 65535) {
-        const int nt = std::min(65535, ntiles - t0);
-        attn_prefill_v70_k<false, KV_BF16><<<dim3(kvheads, nt), v70p::NW * 32, v70p::SMEM, s>>>(
-            q, kc, vc, y, nullptr, 0, heads, kvheads, scale, tiles + 3 * size_t(t0), v_stride);
+    if (pref_shape_v70()) {
+        static tqllm_dev::PerDevice opt_in;
+        opt_in.once([&] { tqllm_dev::set_dyn_smem(attn_prefill_v70_k<v70p::V70, false, KV_BF16>, v70p::V70::SMEM, "attn_prefill_v70_k"); });
+        for (int t0 = 0; t0 < ntiles; t0 += 65535) {
+            const int nt = std::min(65535, ntiles - t0);
+            attn_prefill_v70_k<v70p::V70, false, KV_BF16><<<dim3(kvheads, nt), v70p::V70::NW * 32, v70p::V70::SMEM, s>>>(
+                q, kc, vc, y, nullptr, 0, heads, kvheads, scale, tiles + 3 * size_t(t0), v_stride);
+        }
+    } else {
+        static tqllm_dev::PerDevice opt_in75;
+        opt_in75.once([&] { tqllm_dev::set_dyn_smem(attn_prefill_v70_k<v70p::V75, false, KV_BF16>, v70p::V75::SMEM, "attn_prefill_v70_k"); });
+        for (int t0 = 0; t0 < ntiles; t0 += 65535) {
+            const int nt = std::min(65535, ntiles - t0);
+            attn_prefill_v70_k<v70p::V75, false, KV_BF16><<<dim3(kvheads, nt), v70p::V75::NW * 32, v70p::V75::SMEM, s>>>(
+                q, kc, vc, y, nullptr, 0, heads, kvheads, scale, tiles + 3 * size_t(t0), v_stride);
+        }
     }
 }
 
