@@ -23,6 +23,8 @@
 #include <vector>
 
 #if !defined(_WIN32)
+#include <cerrno>
+#include <sys/mman.h>
 #include <unistd.h>
 #endif
 
@@ -323,5 +325,720 @@ void test_fast_load_parity_and_rejection() {
         MongrelKvLoadRequest lr; lr.page_path = "page.mkkv"; MongrelKvVerifiedPage vp;
         CHECK(load_and_verify_mongrel_kv(cfg, lr, vp).ok() && vp.n_tokens == 2u, "load_and_verify with 0-byte .raw");
         fs::remove_all(tmp, ec);
+    }
+}
+
+void test_mongrelkv_cap_overrides() {
+    struct ScopedEnvVar {
+        std::string name;
+        bool had_old = false;
+        std::string old_val;
+        explicit ScopedEnvVar(const char * n) : name(n) {
+            if (const char * v = std::getenv(n)) {
+                had_old = true;
+                old_val = v;
+            }
+        }
+        void set(const char * v) const {
+#if defined(_WIN32)
+            const int rc = _putenv_s(name.c_str(), v ? v : "");
+            CHECK(rc == 0, "_putenv_s(%s) failed: %d", name.c_str(), rc);
+#else
+            const int rc = v ? ::setenv(name.c_str(), v, 1) : ::unsetenv(name.c_str());
+            CHECK(rc == 0, "setenv/unsetenv(%s) failed", name.c_str());
+#endif
+        }
+        ~ScopedEnvVar() {
+#if defined(_WIN32)
+            (void) _putenv_s(name.c_str(), had_old ? old_val.c_str() : "");
+#else
+            if (had_old) (void) ::setenv(name.c_str(), old_val.c_str(), 1);
+            else (void) ::unsetenv(name.c_str());
+#endif
+        }
+    };
+
+    auto parse_hint_min = [](const std::string & msg, const std::string & needle) -> uint64_t {
+        const size_t pos = msg.find(needle);
+        if (pos == std::string::npos) return 0u;
+        const size_t beg = pos + needle.size();
+        size_t end = beg;
+        while (end < msg.size() && msg[end] >= '0' && msg[end] <= '9') ++end;
+        return (end > beg) ? std::stoull(msg.substr(beg, end - beg)) : 0u;
+    };
+    auto write_u16_le = [](uint8_t * p, uint16_t v) {
+        p[0] = static_cast<uint8_t>(v & 0xFFu);
+        p[1] = static_cast<uint8_t>((v >> 8u) & 0xFFu);
+    };
+    auto write_u32_le = [](uint8_t * p, uint32_t v) {
+        p[0] = static_cast<uint8_t>(v & 0xFFu);
+        p[1] = static_cast<uint8_t>((v >> 8u) & 0xFFu);
+        p[2] = static_cast<uint8_t>((v >> 16u) & 0xFFu);
+        p[3] = static_cast<uint8_t>((v >> 24u) & 0xFFu);
+    };
+
+    // 1. Strict production decimal parsers (C++, C, and CLI) - ALL platforms including 32-bit & Windows.
+    {
+        size_t out = 0u, cout = 0u;
+        bool from_env = true;
+        CHECK(parse_mongrelkv_byte_limit(nullptr, "TEST", 1024u, 4096u, out, &from_env).ok() &&
+                  out == 1024u && !from_env,
+              "unset byte limit must return default with from_env=false");
+        CHECK(parse_mongrelkv_byte_limit("1", "TEST", 1024u, 4096u, out, &from_env).ok() &&
+                  out == 1u && from_env &&
+                  mk_parse_positive_size_limit("1", 4096u, &cout) == MK_OK && cout == 1u,
+              "byte limit '1' must succeed in C++ and C parsers");
+        CHECK(parse_mongrelkv_byte_limit("4096", "TEST", 1024u, 4096u, out, &from_env).ok() &&
+                  out == 4096u && from_env &&
+                  mk_parse_positive_size_limit("4096", 4096u, &cout) == MK_OK && cout == 4096u,
+              "byte limit at exact hard_max must succeed in C++ and C parsers");
+        for (const char * bad : {"", "0", "000", "-1", "+1024", " 1024", "1024 ", "\t512", "512\n",
+                                 "abc", "1024M", "4G", "1.5", "0x100", "4097",
+                                 "99999999999999999999999999999999"}) {
+            CHECK(!parse_mongrelkv_byte_limit(bad, "TEST", 1024u, 4096u, out).ok() &&
+                      mk_parse_positive_size_limit(bad, 4096u, &cout) != MK_OK,
+                  "both C++ and C strict parsers must reject '%s'", bad);
+        }
+        CHECK(!parse_mongrelkv_byte_limit("9", "TEST", 1u, 5u, out).ok() &&
+                  mk_parse_positive_size_limit("9", 5u, &cout) == MK_ERR_SIZE_LIMIT,
+              "single digit > hard_max must fail closed without underflow");
+
+        MongrelKvConfig cli_cfg;
+        tqserve::parse_mongrelkv_max_page_bytes_cli(std::to_string(kMongrelKvMaxPageBytes), cli_cfg);
+        CHECK(cli_cfg.max_page_bytes == kMongrelKvMaxPageBytes && cli_cfg.has_explicit_max_page_bytes,
+              "CLI parser must set has_explicit_max_page_bytes even when value equals compiled default");
+        const std::string over_cli = std::to_string(static_cast<uint64_t>(kMongrelKvHardMaxPageBytes) + 1ULL);
+        for (const char * bad : {"", "0", "-1", "+1024", " 1024", "1024x", "1G",
+                                 "18446744073709551616", over_cli.c_str()}) {
+            bool threw = false;
+            try { tqserve::parse_mongrelkv_max_page_bytes_cli(bad, cli_cfg); } catch (const std::invalid_argument &) { threw = true; }
+            CHECK(threw, "CLI --mongrel-kv-max-page-bytes must reject '%s'", bad);
+        }
+    }
+
+    // 2. Explicit-vs-env precedence (below, equal-to-default, above-default) & malformed env fail-closed.
+    {
+        ScopedEnvVar env_blob("MONGRELKV_MAX_BLOB_BYTES");
+        ScopedEnvVar env_dec("MONGRELKV_MAX_DECODED_BYTES");
+        env_blob.set("65536");
+        env_dec.set("131072");
+
+        MongrelKvResolvedLimits lims{};
+        CHECK(mongrelkv_resolve_effective_limits(MongrelKvConfig{}, lims).ok() &&
+                  lims.disk_bytes == 65536u && lims.disk_source == MongrelKvLimitSource::Env &&
+                  lims.inline_bytes == 65536u && lims.inline_source == MongrelKvLimitSource::Env &&
+                  lims.decoded_bytes == 131072u && lims.decoded_source == MongrelKvLimitSource::Env,
+              "default config must resolve from valid env vars with Env attribution");
+
+        MongrelKvConfig eq_cfg;
+        eq_cfg.has_explicit_max_page_bytes = true;
+        eq_cfg.has_explicit_max_inline_bytes = true;
+        eq_cfg.has_explicit_max_decoded_bytes = true;
+        CHECK(mongrelkv_resolve_effective_limits(eq_cfg, lims).ok() &&
+                  lims.disk_bytes == kMongrelKvMaxPageBytes && lims.disk_source == MongrelKvLimitSource::ConfigDisk &&
+                  lims.inline_bytes == kMongrelKvDefaultInlineBytes && lims.inline_source == MongrelKvLimitSource::ConfigInline &&
+                  lims.decoded_bytes == kMongrelKvDefaultDecodedBytes && lims.decoded_source == MongrelKvLimitSource::ConfigDecoded,
+              "explicit config equal to compiled defaults must override env vars");
+
+        MongrelKvConfig lo_cfg;
+        lo_cfg.max_page_bytes = 32768u;
+        lo_cfg.max_inline_bytes = 16384u;
+        lo_cfg.max_decoded_bytes = 65536u;
+        CHECK(mongrelkv_resolve_effective_limits(lo_cfg, lims).ok() &&
+                  lims.disk_bytes == 32768u && lims.disk_source == MongrelKvLimitSource::ConfigDisk &&
+                  lims.inline_bytes == 16384u && lims.inline_source == MongrelKvLimitSource::ConfigInline &&
+                  lims.decoded_bytes == 65536u && lims.decoded_source == MongrelKvLimitSource::ConfigDecoded,
+              "explicit config below defaults must override env vars");
+
+        if constexpr (kMongrelKvHardMaxPageBytes > kMongrelKvMaxPageBytes &&
+                      kMongrelKvHardMaxDecodedBytes > kMongrelKvDefaultDecodedBytes) {
+            MongrelKvConfig hi_cfg;
+            hi_cfg.max_page_bytes = kMongrelKvHardMaxPageBytes;
+            hi_cfg.max_inline_bytes = kMongrelKvHardMaxPageBytes;
+            hi_cfg.max_decoded_bytes = kMongrelKvHardMaxDecodedBytes;
+            CHECK(mongrelkv_resolve_effective_limits(hi_cfg, lims).ok() &&
+                      lims.disk_bytes == kMongrelKvHardMaxPageBytes && lims.disk_source == MongrelKvLimitSource::ConfigDisk &&
+                      lims.inline_bytes == kMongrelKvHardMaxPageBytes && lims.inline_source == MongrelKvLimitSource::ConfigInline &&
+                      lims.decoded_bytes == kMongrelKvHardMaxDecodedBytes && lims.decoded_source == MongrelKvLimitSource::ConfigDecoded,
+                  "explicit config above defaults must override env vars");
+        }
+
+        const std::string over_blob = std::to_string(static_cast<uint64_t>(kMongrelKvHardMaxPageBytes) + 1ULL);
+        const std::string over_dec = std::to_string(static_cast<uint64_t>(kMongrelKvHardMaxDecodedBytes) + 1ULL);
+        for (const char * bad : {"0", "-1", "+4096", " 4096", "4096 ", "abc", "4G",
+                                 "999999999999999999999999999999", over_blob.c_str()}) {
+            env_blob.set(bad);
+            size_t r = 0u;
+            CHECK(!mongrelkv_resolve_max_blob_bytes(r).ok() &&
+                      !mongrelkv_resolve_effective_limits(eq_cfg, lims).ok() &&
+                      !mongrelkv_resolve_effective_limits(lo_cfg, lims).ok(),
+                  "malformed MONGRELKV_MAX_BLOB_BYTES='%s' must fail closed even with explicit config", bad);
+        }
+#if !defined(_WIN32)
+        env_blob.set("");
+        CHECK(!mongrelkv_resolve_effective_limits(eq_cfg, lims).ok(),
+              "empty MONGRELKV_MAX_BLOB_BYTES must fail closed on POSIX");
+#endif
+        env_blob.set(nullptr);
+        for (const char * bad : {"0", "-1", "+4096", " 4096", "4096 ", "abc", "16G",
+                                 "999999999999999999999999999999", over_dec.c_str()}) {
+            env_dec.set(bad);
+            size_t r = 0u;
+            CHECK(!mongrelkv_resolve_max_decoded_bytes(r).ok() &&
+                      !mongrelkv_resolve_effective_limits(eq_cfg, lims).ok() &&
+                      !mongrelkv_resolve_effective_limits(lo_cfg, lims).ok(),
+                  "malformed MONGRELKV_MAX_DECODED_BYTES='%s' must fail closed even with explicit config", bad);
+        }
+#if !defined(_WIN32)
+        env_dec.set("");
+        CHECK(!mongrelkv_resolve_effective_limits(eq_cfg, lims).ok(),
+              "empty MONGRELKV_MAX_DECODED_BYTES must fail closed on POSIX");
+#endif
+        env_dec.set(nullptr);
+        CHECK(!eq_cfg.validate_startup_policy().ok(),
+              "explicit --mongrel-kv-max-page-bytes equal to default must require enabling MongrelKV");
+        CHECK(MongrelKvConfig::disabled().validate_startup_policy().ok(),
+              "disabled config validate_startup_policy must remain unaffected");
+    }
+
+    // 3. encode_mkkv_page v1 & v2 exact wire & decoded diagnostics + allocation-independent hard-max sizing.
+    {
+        ScopedEnvVar env_blob("MONGRELKV_MAX_BLOB_BYTES");
+        ScopedEnvVar env_dec("MONGRELKV_MAX_DECODED_BYTES");
+        env_blob.set(nullptr);
+        env_dec.set(nullptr);
+
+        std::vector<MkkvExportLayer> exp_layers(2);
+        for (size_t li = 0; li < 2u; ++li) {
+            exp_layers[li].layer_id = static_cast<uint16_t>(li == 0u ? 5u : 11u);
+            exp_layers[li].is_global = true;
+            exp_layers[li].head_dim = 64u;
+            exp_layers[li].quant = (li == 0u) ? MongrelKvQuant::Int4Group32 : MongrelKvQuant::Int8Group32;
+            exp_layers[li].k_f32.assign(16u * 2u * 64u, 0.25f);
+            exp_layers[li].v_f32.assign(16u * 2u * 64u, -0.25f);
+        }
+        for (bool v2 : {false, true}) {
+            std::vector<uint8_t> enc_out;
+            env_blob.set("64");
+            const auto ew = encode_mkkv_page(static_cast<uint8_t>(MK_SCOPE_GENERIC_GLOBAL), v2,
+                                             MongrelKvQuant::Int4Group32, 16u, 2u, exp_layers, false, enc_out);
+            const uint64_t wire_req = parse_hint_min(ew.message, "set MONGRELKV_MAX_BLOB_BYTES to at least ");
+            CHECK(!ew.ok() && wire_req > 64u, "encode_mkkv_page(v2=%d) wire hint missing: %s", int(v2), ew.message.c_str());
+            env_blob.set(std::to_string(wire_req - 1u).c_str());
+            CHECK(!encode_mkkv_page(static_cast<uint8_t>(MK_SCOPE_GENERIC_GLOBAL), v2,
+                                    MongrelKvQuant::Int4Group32, 16u, 2u, exp_layers, false, enc_out).ok(),
+                  "encode_mkkv_page wire_req - 1 must fail");
+            env_blob.set(std::to_string(wire_req).c_str());
+            CHECK(encode_mkkv_page(static_cast<uint8_t>(MK_SCOPE_GENERIC_GLOBAL), v2,
+                                   MongrelKvQuant::Int4Group32, 16u, 2u, exp_layers, false, enc_out).ok() &&
+                      enc_out.size() == wire_req,
+                  "encode_mkkv_page(v2=%d) exact wire hint must succeed", int(v2));
+            env_blob.set(nullptr);
+
+            env_dec.set("1024");
+            const auto ed = encode_mkkv_page(static_cast<uint8_t>(MK_SCOPE_GENERIC_GLOBAL), v2,
+                                             MongrelKvQuant::Int4Group32, 16u, 2u, exp_layers, false, enc_out);
+            const uint64_t dec_req = parse_hint_min(ed.message, "set MONGRELKV_MAX_DECODED_BYTES to at least ");
+            CHECK(!ed.ok() && dec_req == 2u * 16u * 2u * 64u * 8u,
+                  "encode_mkkv_page(v2=%d) decoded hint mismatch: %s", int(v2), ed.message.c_str());
+            env_dec.set(std::to_string(dec_req).c_str());
+            CHECK(encode_mkkv_page(static_cast<uint8_t>(MK_SCOPE_GENERIC_GLOBAL), v2,
+                                   MongrelKvQuant::Int4Group32, 16u, 2u, exp_layers, false, enc_out).ok(),
+                  "encode_mkkv_page(v2=%d) exact decoded hint must succeed", int(v2));
+            env_dec.set(nullptr);
+
+            // 3b. Explicit MongrelKvConfig precedence on export (both lower and higher than env/default,
+            //     for both disk and inline targets) + mk_mkkv_encode_v{1,2}_bounded parity.
+            MongrelKvConfig lo_disk = MongrelKvConfig::disabled();
+            lo_disk.max_page_bytes = static_cast<size_t>(wire_req - 1u);
+            lo_disk.has_explicit_max_page_bytes = true;
+            env_blob.set(std::to_string(wire_req * 4u).c_str());
+            const auto e_lo_disk = encode_mkkv_page(static_cast<uint8_t>(MK_SCOPE_GENERIC_GLOBAL), v2,
+                                                    MongrelKvQuant::Int4Group32, 16u, 2u, exp_layers, false,
+                                                    enc_out, &lo_disk, /*inline_target=*/false);
+            CHECK(!e_lo_disk.ok() &&
+                      parse_hint_min(e_lo_disk.message, "set --mongrel-kv-max-page-bytes to at least ") == wire_req,
+                  "explicit CLI disk cap lower than env must reject encode_mkkv_page(v2=%d): %s",
+                  int(v2), e_lo_disk.message.c_str());
+
+            MongrelKvConfig hi_disk = MongrelKvConfig::disabled();
+            hi_disk.max_page_bytes = static_cast<size_t>(wire_req);
+            hi_disk.has_explicit_max_page_bytes = true;
+            env_blob.set("64");
+            CHECK(encode_mkkv_page(static_cast<uint8_t>(MK_SCOPE_GENERIC_GLOBAL), v2,
+                                   MongrelKvQuant::Int4Group32, 16u, 2u, exp_layers, false,
+                                   enc_out, &hi_disk, /*inline_target=*/false).ok() &&
+                      enc_out.size() == wire_req,
+                  "explicit CLI disk cap higher than tight env must succeed in encode_mkkv_page(v2=%d)", int(v2));
+
+            MongrelKvConfig hi_inline = MongrelKvConfig::disabled();
+            hi_inline.max_page_bytes = 64u;
+            hi_inline.has_explicit_max_page_bytes = true;
+            hi_inline.max_inline_bytes = static_cast<size_t>(wire_req);
+            hi_inline.has_explicit_max_inline_bytes = true;
+            CHECK(encode_mkkv_page(static_cast<uint8_t>(MK_SCOPE_GENERIC_GLOBAL), v2,
+                                   MongrelKvQuant::Int4Group32, 16u, 2u, exp_layers, false,
+                                   enc_out, &hi_inline, /*inline_target=*/true).ok() &&
+                      enc_out.size() == wire_req,
+                  "inline export target must honor explicit max_inline_bytes above tight env/disk cap (v2=%d)", int(v2));
+            hi_inline.max_inline_bytes = static_cast<size_t>(wire_req - 1u);
+            const auto e_lo_inl = encode_mkkv_page(static_cast<uint8_t>(MK_SCOPE_GENERIC_GLOBAL), v2,
+                                                   MongrelKvQuant::Int4Group32, 16u, 2u, exp_layers, false,
+                                                   enc_out, &hi_inline, /*inline_target=*/true);
+            CHECK(!e_lo_inl.ok() &&
+                      parse_hint_min(e_lo_inl.message, "set max_inline_bytes to at least ") == wire_req,
+                  "inline export target lower than env must print max_inline_bytes hint (v2=%d): %s",
+                  int(v2), e_lo_inl.message.c_str());
+
+            MongrelKvConfig dec_cfg = MongrelKvConfig::disabled();
+            dec_cfg.max_decoded_bytes = static_cast<size_t>(dec_req);
+            dec_cfg.has_explicit_max_decoded_bytes = true;
+            env_blob.set(nullptr);
+            env_dec.set("1024");
+            CHECK(encode_mkkv_page(static_cast<uint8_t>(MK_SCOPE_GENERIC_GLOBAL), v2,
+                                   MongrelKvQuant::Int4Group32, 16u, 2u, exp_layers, false,
+                                   enc_out, &dec_cfg, /*inline_target=*/false).ok(),
+                  "explicit max_decoded_bytes higher than tight env must succeed in encode_mkkv_page(v2=%d)", int(v2));
+            dec_cfg.max_decoded_bytes = static_cast<size_t>(dec_req - 1u);
+            const auto e_lo_dec = encode_mkkv_page(static_cast<uint8_t>(MK_SCOPE_GENERIC_GLOBAL), v2,
+                                                   MongrelKvQuant::Int4Group32, 16u, 2u, exp_layers, false,
+                                                   enc_out, &dec_cfg, /*inline_target=*/false);
+            CHECK(!e_lo_dec.ok() &&
+                      parse_hint_min(e_lo_dec.message, "set max_decoded_bytes to at least ") == dec_req,
+                  "explicit max_decoded_bytes lower than env must print max_decoded_bytes hint (v2=%d): %s",
+                  int(v2), e_lo_dec.message.c_str());
+            env_dec.set("bad");
+            CHECK(!encode_mkkv_page(static_cast<uint8_t>(MK_SCOPE_GENERIC_GLOBAL), v2,
+                                    MongrelKvQuant::Int4Group32, 16u, 2u, exp_layers, false,
+                                    enc_out, &hi_disk, /*inline_target=*/false).ok(),
+                  "malformed env must still fail closed with explicit export config (v2=%d)", int(v2));
+            env_dec.set(nullptr);
+            env_blob.set(nullptr);
+
+            // Direct C API tests for mk_mkkv_encode_v1_bounded / mk_mkkv_encode_v2_bounded.
+            mk_mkkv_layer_input_t c_in[2]{};
+            for (size_t li = 0u; li < 2u; ++li) {
+                c_in[li].layer_id = exp_layers[li].layer_id;
+                c_in[li].is_global = 1u;
+                c_in[li].head_dim = static_cast<uint16_t>(exp_layers[li].head_dim);
+                c_in[li].quant = v2 ? (li == 0u ? MK_MKKV_QUANT_INT4_G32 : MK_MKKV_QUANT_INT8_G32)
+                                    : MK_MKKV_QUANT_INT4_G32;
+                c_in[li].k_f32 = exp_layers[li].k_f32.data();
+                c_in[li].v_f32 = exp_layers[li].v_f32.data();
+            }
+            auto call_c_enc = [&](size_t max_p, size_t max_d, uint8_t ** out_p, size_t * out_n) -> mk_status_t {
+                return v2 ? mk_mkkv_encode_v2_bounded(MK_SCOPE_GENERIC_GLOBAL, 16u, 2u, c_in, 2u, 0,
+                                                      max_p, max_d, out_p, out_n)
+                          : mk_mkkv_encode_v1_bounded(MK_SCOPE_GENERIC_GLOBAL, MK_MKKV_QUANT_INT4_G32,
+                                                      16u, 2u, c_in, 2u, 0, max_p, max_d, out_p, out_n);
+            };
+            uint8_t * raw_c = nullptr;
+            size_t len_c = 0u;
+            env_blob.set("64");
+            env_dec.set("1024");
+            CHECK(call_c_enc(static_cast<size_t>(wire_req), static_cast<size_t>(dec_req), &raw_c, &len_c) == MK_OK &&
+                      raw_c != nullptr && len_c == wire_req,
+                  "direct mk_mkkv_encode_v%d_bounded must honor exact explicit limits over tight env", v2 ? 2 : 1);
+            mk_free(raw_c);
+            raw_c = nullptr;
+            env_blob.set(nullptr);
+            env_dec.set(nullptr);
+            CHECK(call_c_enc(static_cast<size_t>(wire_req - 1u), static_cast<size_t>(dec_req), &raw_c, &len_c) ==
+                          MK_ERR_SIZE_LIMIT &&
+                      raw_c == nullptr,
+                  "direct mk_mkkv_encode_v%d_bounded must reject explicit wire cap - 1", v2 ? 2 : 1);
+            CHECK(call_c_enc(static_cast<size_t>(wire_req), static_cast<size_t>(dec_req - 1u), &raw_c, &len_c) ==
+                          MK_ERR_SIZE_LIMIT &&
+                      raw_c == nullptr,
+                  "direct mk_mkkv_encode_v%d_bounded must reject explicit decoded cap - 1", v2 ? 2 : 1);
+            CHECK(call_c_enc(MK_HARD_MAX_PAGE_BYTES + 1u, static_cast<size_t>(dec_req), &raw_c, &len_c) ==
+                          MK_ERR_SIZE_LIMIT &&
+                      raw_c == nullptr,
+                  "direct mk_mkkv_encode_v%d_bounded must reject wire cap > hard max", v2 ? 2 : 1);
+            CHECK(call_c_enc(static_cast<size_t>(wire_req), MK_HARD_MAX_DECODED_BYTES + 1u, &raw_c, &len_c) ==
+                          MK_ERR_SIZE_LIMIT &&
+                      raw_c == nullptr,
+                  "direct mk_mkkv_encode_v%d_bounded must reject decoded cap > hard max", v2 ? 2 : 1);
+            env_blob.set("bad");
+            CHECK(call_c_enc(static_cast<size_t>(wire_req), static_cast<size_t>(dec_req), &raw_c, &len_c) != MK_OK &&
+                      raw_c == nullptr,
+                  "direct mk_mkkv_encode_v%d_bounded must fail closed on malformed blob env", v2 ? 2 : 1);
+            env_blob.set(nullptr);
+            env_dec.set("bad");
+            CHECK(call_c_enc(static_cast<size_t>(wire_req), static_cast<size_t>(dec_req), &raw_c, &len_c) != MK_OK &&
+                      raw_c == nullptr,
+                  "direct mk_mkkv_encode_v%d_bounded must fail closed on malformed decoded env", v2 ? 2 : 1);
+            env_dec.set(nullptr);
+        }
+
+        // Export request parsing + confined disk write cap enforcement (lower & higher than env).
+        {
+            std::vector<uint8_t> enc_wire;
+            CHECK(encode_mkkv_page(static_cast<uint8_t>(MK_SCOPE_GENERIC_GLOBAL), true,
+                                   MongrelKvQuant::Int4Group32, 16u, 2u, exp_layers, false, enc_wire).ok(),
+                  "encode baseline export wire");
+            struct DummyTok {
+                std::vector<uint32_t> encode(const std::string &) const { return {1u, 2u}; }
+                bool add_bos() const { return false; }
+                uint32_t bos_id() const { return ~0u; }
+            } dtok;
+            auto no_render = [](const Json &, std::string &) { return std::vector<uint32_t>{}; };
+
+            const std::string dir_tag =
+#if !defined(_WIN32)
+                std::to_string(static_cast<long long>(::getpid()));
+#else
+                "win";
+#endif
+            const fs::path exp_dir = fs::temp_directory_path() / ("tqllm_mk_export_cap_" + dir_tag);
+            std::error_code ec;
+            fs::remove_all(exp_dir, ec);
+            fs::create_directories(exp_dir, ec);
+
+            MongrelKvConfig ecfg = MongrelKvConfig::disabled();
+            ecfg.allowed_page_dirs.push_back(exp_dir.string());
+            ecfg.allow_export = true;
+            ecfg.allow_inline_pages = true;
+            ecfg.max_page_bytes = enc_wire.size() - 1u;
+            ecfg.has_explicit_max_page_bytes = true;
+            ecfg.max_inline_bytes = enc_wire.size() + 64u;
+            ecfg.has_explicit_max_inline_bytes = true;
+            env_blob.set(std::to_string(enc_wire.size() * 4u).c_str());
+
+            tqserve::MongrelKvExportSpec dspec{};
+            const std::string perr_d = tqserve::mongrelkv_parse_export_request(
+                R"({"prompt_ids":[1,2],"output_path":"capped.mkkv"})", ecfg, "", dtok, no_render, dspec);
+            CHECK(perr_d.empty() && dspec.opts.limits.has_value() && !dspec.opts.inline_target &&
+                      dspec.opts.limits->disk_bytes == enc_wire.size() - 1u &&
+                      dspec.opts.limits->disk_source == MongrelKvLimitSource::ConfigDisk,
+                  "disk export request must capture explicit disk cap: %s", perr_d.c_str());
+
+            const std::string wfail = tqserve::mongrelkv_write_confined_page(
+                exp_dir.string(), dspec.output_path, enc_wire, nullptr,
+                dspec.opts.limits->disk_bytes, dspec.opts.limits->disk_source);
+            CHECK(!wfail.empty() &&
+                      parse_hint_min(wfail, "set --mongrel-kv-max-page-bytes to at least ") == enc_wire.size() &&
+                      !fs::exists(exp_dir / "capped.mkkv"),
+                  "mongrelkv_write_confined_page must reject wire above CLI disk cap without writing file: %s",
+                  wfail.c_str());
+
+            // Explicit CLI disk cap higher than tight env must allow write.
+            ecfg.max_page_bytes = enc_wire.size();
+            env_blob.set("64");
+            const std::string perr_hi = tqserve::mongrelkv_parse_export_request(
+                R"({"prompt_ids":[1,2],"output_path":"capped.mkkv"})", ecfg, "", dtok, no_render, dspec);
+            CHECK(perr_hi.empty() && dspec.opts.limits.has_value() && dspec.opts.limits->disk_bytes == enc_wire.size(),
+                  "disk export parse with explicit cap > env must succeed: %s", perr_hi.c_str());
+            const std::string wok = tqserve::mongrelkv_write_confined_page(
+                exp_dir.string(), dspec.output_path, enc_wire, nullptr,
+                dspec.opts.limits->disk_bytes, dspec.opts.limits->disk_source);
+            CHECK(wok.empty() && fs::exists(exp_dir / "capped.mkkv"),
+                  "mongrelkv_write_confined_page must allow wire <= explicit CLI cap > env: %s", wok.c_str());
+
+            // Handle export must bind inline target & inline cap independently of disk cap.
+            tqserve::MongrelKvExportSpec hspec{};
+            const std::string perr_h = tqserve::mongrelkv_parse_export_request(
+                R"({"prompt_ids":[1,2],"handle":"h_exp"})", ecfg, "", dtok, no_render, hspec);
+            CHECK(perr_h.empty() && hspec.opts.limits.has_value() && hspec.opts.inline_target &&
+                      hspec.opts.limits->inline_bytes == enc_wire.size() + 64u &&
+                      hspec.opts.limits->inline_source == MongrelKvLimitSource::ConfigInline,
+                  "handle export request must capture explicit inline cap: %s", perr_h.c_str());
+
+            env_blob.set(nullptr);
+            fs::remove_all(exp_dir, ec);
+        }
+
+        // 3c. Truncated and trailing-bytes MKKV pages whose parsed layer headers already exceed
+        //     max_decoded_bytes must return MK_ERR_SIZE_LIMIT (+ exact out_limit_info), not TRUNCATED/TRAILING.
+        {
+            std::vector<uint8_t> mkkv_wire;
+            CHECK(encode_mkkv_page(static_cast<uint8_t>(MK_SCOPE_GENERIC_GLOBAL), true,
+                                   MongrelKvQuant::Int4Group32, 16u, 2u, exp_layers, false, mkkv_wire).ok(),
+                  "encode 2-layer MKKV wire for truncated/trailing cap test");
+            constexpr uint64_t kLayerDec = 16ULL * 2ULL * 64ULL * 8ULL;  // 16,384 B per layer
+            constexpr uint64_t kFullDec = 2ULL * kLayerDec;              // 32,768 B full page
+
+            // (a) Trailing bytes with over-cap decoded geometry -> MK_ERR_SIZE_LIMIT + full-page limit info.
+            std::vector<uint8_t> trailing_wire = mkkv_wire;
+            trailing_wire.push_back(0xAAu);
+            mk_fast::MkkvParsedPage parsed;
+            mk_fast::MongrelKvLimitInfo lim{};
+            mk_mkkv_page_t c_page{};
+            CHECK(mk_fast::mkkv_parse_headers(trailing_wire.data(), trailing_wire.size(), 0, parsed,
+                                              0u, static_cast<size_t>(kFullDec - 1u), &lim) == MK_ERR_SIZE_LIMIT &&
+                      lim.decoded_exceeded && lim.required_bytes == kFullDec && lim.limit_bytes == kFullDec - 1u,
+                  "trailing-bytes over-cap MKKV must return MK_ERR_SIZE_LIMIT with full decoded info");
+            CHECK(mk_mkkv_parse_bounded(trailing_wire.data(), trailing_wire.size(), 0,
+                                        0u, static_cast<size_t>(kFullDec - 1u), &c_page) == MK_ERR_SIZE_LIMIT,
+                  "canonical mk_mkkv_parse_bounded must return MK_ERR_SIZE_LIMIT on trailing over-cap MKKV");
+            env_dec.set(std::to_string(kFullDec - 1u).c_str());
+            CHECK(mk_mkkv_parse(trailing_wire.data(), trailing_wire.size(), 0, &c_page) == MK_ERR_SIZE_LIMIT,
+                  "canonical mk_mkkv_parse (env) must return MK_ERR_SIZE_LIMIT on trailing over-cap MKKV");
+            env_dec.set(nullptr);
+            // Control: once within decoded cap, trailing bytes still returns MK_ERR_TRAILING_BYTES.
+            CHECK(mk_fast::mkkv_parse_headers(trailing_wire.data(), trailing_wire.size(), 0, parsed,
+                                              0u, static_cast<size_t>(kFullDec), &lim) == MK_ERR_TRAILING_BYTES &&
+                      mk_mkkv_parse_bounded(trailing_wire.data(), trailing_wire.size(), 0,
+                                            0u, static_cast<size_t>(kFullDec), &c_page) == MK_ERR_TRAILING_BYTES,
+                  "under-cap trailing MKKV must still return MK_ERR_TRAILING_BYTES");
+
+            // (b) Truncated inside final layer payload with over-cap decoded geometry -> MK_ERR_SIZE_LIMIT + full info.
+            std::vector<uint8_t> trunc_last(mkkv_wire.begin(), mkkv_wire.end() - 1);
+            CHECK(mk_fast::mkkv_parse_headers(trunc_last.data(), trunc_last.size(), 0, parsed,
+                                              0u, static_cast<size_t>(kFullDec - 1u), &lim) == MK_ERR_SIZE_LIMIT &&
+                      lim.decoded_exceeded && lim.required_bytes == kFullDec && lim.limit_bytes == kFullDec - 1u,
+                  "truncated-final-layer over-cap MKKV must return MK_ERR_SIZE_LIMIT with full decoded info");
+            CHECK(mk_mkkv_parse_bounded(trunc_last.data(), trunc_last.size(), 0,
+                                        0u, static_cast<size_t>(kFullDec - 1u), &c_page) == MK_ERR_SIZE_LIMIT,
+                  "canonical mk_mkkv_parse_bounded must return MK_ERR_SIZE_LIMIT on truncated over-cap MKKV");
+            env_dec.set(std::to_string(kFullDec - 1u).c_str());
+            CHECK(mk_mkkv_parse(trunc_last.data(), trunc_last.size(), 0, &c_page) == MK_ERR_SIZE_LIMIT,
+                  "canonical mk_mkkv_parse (env) must return MK_ERR_SIZE_LIMIT on truncated over-cap MKKV");
+            env_dec.set(nullptr);
+            // Control: once within decoded cap, truncated payload still returns MK_ERR_TRUNCATED.
+            CHECK(mk_fast::mkkv_parse_headers(trunc_last.data(), trunc_last.size(), 0, parsed,
+                                              0u, static_cast<size_t>(kFullDec), &lim) == MK_ERR_TRUNCATED &&
+                      mk_mkkv_parse_bounded(trunc_last.data(), trunc_last.size(), 0,
+                                            0u, static_cast<size_t>(kFullDec), &c_page) == MK_ERR_TRUNCATED,
+                  "under-cap truncated MKKV must still return MK_ERR_TRUNCATED");
+
+            // (c) Truncated right after layer-0 descriptor (before payload & layer-1 descriptor) when
+            //     layer 0 alone already exceeds max_decoded_bytes -> MK_ERR_SIZE_LIMIT + layer-0 cumulative info.
+            const size_t l0_desc_end = MK_MKKV_HEADER_BYTES + MK_MKKV_V2_LAYER_DESC_BYTES;
+            std::vector<uint8_t> trunc_l0(mkkv_wire.begin(), mkkv_wire.begin() + static_cast<std::ptrdiff_t>(l0_desc_end));
+            CHECK(mk_fast::mkkv_parse_headers(trunc_l0.data(), trunc_l0.size(), 0, parsed,
+                                              0u, static_cast<size_t>(kLayerDec - 1u), &lim) == MK_ERR_SIZE_LIMIT &&
+                      lim.decoded_exceeded && lim.required_bytes == kLayerDec && lim.limit_bytes == kLayerDec - 1u,
+                  "truncated-layer0 over-cap MKKV must return MK_ERR_SIZE_LIMIT with cumulative decoded info");
+            CHECK(mk_mkkv_parse_bounded(trunc_l0.data(), trunc_l0.size(), 0,
+                                        0u, static_cast<size_t>(kLayerDec - 1u), &c_page) == MK_ERR_SIZE_LIMIT,
+                  "canonical mk_mkkv_parse_bounded must return MK_ERR_SIZE_LIMIT on truncated layer-0 over-cap MKKV");
+            // Truncated mid-layer-1 descriptor after full layer 0 already exceeds max_decoded_bytes.
+            const size_t l0_payload_end = l0_desc_end + 2u * (16u * 2u * 64u / 2u) + 2u * ((16u * 2u * 64u / 32u) * 2u);
+            std::vector<uint8_t> trunc_l1_desc(mkkv_wire.begin(),
+                                               mkkv_wire.begin() + static_cast<std::ptrdiff_t>(l0_payload_end + 4u));
+            CHECK(mk_fast::mkkv_parse_headers(trunc_l1_desc.data(), trunc_l1_desc.size(), 0, parsed,
+                                              0u, static_cast<size_t>(kLayerDec - 1u), &lim) == MK_ERR_SIZE_LIMIT &&
+                      lim.decoded_exceeded && lim.required_bytes == kLayerDec &&
+                      mk_mkkv_parse_bounded(trunc_l1_desc.data(), trunc_l1_desc.size(), 0,
+                                            0u, static_cast<size_t>(kLayerDec - 1u), &c_page) == MK_ERR_SIZE_LIMIT,
+                  "truncated mid-layer-1 descriptor with over-cap layer 0 must return MK_ERR_SIZE_LIMIT");
+        }
+
+        // Allocation-independent canonical sizing + hard-max diagnostic (runs on ALL platforms & 32-bit!).
+        mk_mkkv_layer_input_t huge_layers[10]{};
+        for (size_t i = 0; i < 10u; ++i) {
+            huge_layers[i].layer_id = static_cast<uint16_t>(5u + 6u * i);
+            huge_layers[i].is_global = 1u;
+            huge_layers[i].head_dim = 512u;
+            huge_layers[i].quant = (i == 9u) ? MK_MKKV_QUANT_INT8_G32 : MK_MKKV_QUANT_INT4_G32;
+        }
+        uint64_t huge_wire = 0u, huge_dec = 0u;
+        CHECK(mk_mkkv_measure_encoded_sizes(MK_MKKV_VERSION_V2, MK_SCOPE_GENERIC_GLOBAL, MK_MKKV_QUANT_INT4_G32,
+                                            131072u, 4u, huge_layers, 10u, 0, &huge_wire, &huge_dec) == MK_OK &&
+                  huge_dec == 21474836480ULL,
+              "allocation-independent Gemma-4-31B 128K sizing must compute exact 20 GiB decoded bytes");
+        const auto hard_err = mk_fast::format_limit_error(
+            "MKKV", {huge_dec, static_cast<uint64_t>(kMongrelKvDefaultDecodedBytes), true, false,
+                     MongrelKvLimitSource::Default},
+            MK_ERR_SIZE_LIMIT, "MKKV encode failed");
+        CHECK(hard_err.message.find("exceeds hard maximum") != std::string::npos &&
+                  hard_err.message.find("increasing the configurable limit cannot help") != std::string::npos,
+              "hard-max exceedance must explain increasing limit cannot help: %s", hard_err.message.c_str());
+    }
+
+    // 4. 64-bit Gemma-4-31B 4,004-token (~95.8 MiB wire / 656,015,360 B decoded FP32) full integration
+    //    plus 24K (3.75 GiB FP32) and 64K (10 GiB FP32) anonymous-mmap header verification.
+    if constexpr (sizeof(size_t) > 4u) {
+        const uint16_t g31b_layers[10] = {5u, 11u, 17u, 23u, 29u, 35u, 41u, 47u, 53u, 59u};
+        auto g31b_wire_size = [](uint32_t n_tokens) -> size_t {
+            const size_t n_el = static_cast<size_t>(n_tokens) * 4u * 512u;
+            const size_t slen = (n_el / 32u) * 2u;
+            const size_t l_int4 = MK_MKKV_V2_LAYER_DESC_BYTES + 2u * (n_el / 2u) + 2u * slen;
+            const size_t l_int8 = MK_MKKV_V2_LAYER_DESC_BYTES + 2u * n_el + 2u * slen;
+            return MK_MKKV_HEADER_BYTES + 9u * l_int4 + l_int8;
+        };
+        auto populate_g31b_headers = [&](uint8_t * buf, uint32_t n_tokens, bool fill_scales) {
+            std::memcpy(buf, "MKKV", 4u);
+            write_u16_le(buf + 4u, MK_MKKV_VERSION_V2);
+            buf[6u] = static_cast<uint8_t>(MK_SCOPE_GENERIC_GLOBAL);
+            buf[7u] = MK_MKKV_QUANT_MIXED_V2;
+            write_u16_le(buf + 8u, 0u);
+            write_u16_le(buf + 10u, 4u);
+            write_u32_le(buf + 12u, n_tokens);
+            write_u16_le(buf + 16u, 10u);
+            write_u16_le(buf + 18u, 0u);
+            size_t pos = MK_MKKV_HEADER_BYTES;
+            const size_t n_el = static_cast<size_t>(n_tokens) * 4u * 512u;
+            const size_t slen = (n_el / 32u) * 2u;
+            for (size_t i = 0u; i < 10u; ++i) {
+                const bool is_q8 = (i == 9u);
+                const uint32_t dlen = static_cast<uint32_t>(is_q8 ? n_el : (n_el / 2u));
+                uint8_t * d = buf + pos;
+                write_u16_le(d + 0u, g31b_layers[i]);
+                write_u16_le(d + 2u, 512u);
+                d[4u] = is_q8 ? 2u : 3u;
+                d[5u] = 32u;
+                d[6u] = 0u;
+                d[7u] = 0u;
+                write_u32_le(d + 8u, dlen);
+                write_u32_le(d + 12u, dlen);
+                write_u32_le(d + 16u, static_cast<uint32_t>(slen));
+                write_u32_le(d + 20u, static_cast<uint32_t>(slen));
+                pos += MK_MKKV_V2_LAYER_DESC_BYTES + 2u * static_cast<size_t>(dlen);
+                if (fill_scales) {
+                    for (size_t s = 0u; s < 2u * slen; s += 2u) {
+                        buf[pos + s + 0u] = 0x00u;
+                        buf[pos + s + 1u] = 0x3Cu;
+                    }
+                }
+                pos += 2u * slen;
+            }
+        };
+
+        ScopedEnvVar env_blob("MONGRELKV_MAX_BLOB_BYTES");
+        ScopedEnvVar env_dec("MONGRELKV_MAX_DECODED_BYTES");
+        env_blob.set(nullptr);
+        env_dec.set(nullptr);
+
+        constexpr uint32_t kTok4k = 4004u;
+        constexpr uint64_t kExpectedDecoded4k = 10ULL * kTok4k * 4ULL * 512ULL * 8ULL;  // 656,015,360
+        const size_t wire_sz = g31b_wire_size(kTok4k);
+        CHECK(wire_sz == 100452612u && kExpectedDecoded4k == 656015360ULL,
+              "Gemma-4-31B 4004-tok wire/decoded size math mismatch");
+        auto shared_wire = std::make_shared<std::vector<uint8_t>>(wire_sz, 0u);
+        populate_g31b_headers(shared_wire->data(), kTok4k, /*fill_scales=*/true);
+
+        MkkvTargetContract g31b_contract;
+        g31b_contract.context_length = 8192u;
+        for (uint32_t l = 0u; l < 60u; ++l) {
+            const bool is_glob = ((l % 6u) == 5u);
+            MkkvTargetLayerContract lc;
+            lc.layer_id = static_cast<uint16_t>(l);
+            lc.is_global = is_glob;
+            lc.has_kv = true;
+            lc.n_kv_heads = is_glob ? 4u : 16u;
+            lc.head_dim = is_glob ? 512u : 256u;
+            lc.rope_style = is_glob ? MongrelKvRopeStyle::Gemma4Proportional : MongrelKvRopeStyle::NeoX;
+            lc.rope_dim = is_glob ? 128u : 256u;
+            lc.rope_base = is_glob ? 1000000.0 : 10000.0;
+            g31b_contract.layers.push_back(std::move(lc));
+        }
+
+        MongrelKvConfig cfg = MongrelKvConfig::disabled();
+        cfg.allow_inline_pages = true;
+        MongrelKvLoadRequest lr;
+        lr.has_inline_page = true;
+        lr.shared_inline_page_bytes = shared_wire;
+        lr.tenant_id = "gemma4-31b-4k";
+
+        MongrelKvHostCache host_cache;
+        MongrelKvVerifiedPage vp_ok;
+        CHECK(load_and_verify_mongrel_kv(cfg, lr, vp_ok, &host_cache).ok() && vp_ok.n_tokens == kTok4k,
+              "Gemma-4-31B 4004-tok page must pass out of the box");
+        MkkvHydrationPlan plan_ok;
+        CHECK(plan_mkkv_hydration(vp_ok, g31b_contract, plan_ok, MongrelKvStageMode::Bf16Direct).ok() &&
+                  plan_ok.layers.size() == 10u && plan_ok.skipped_swa_layers.size() == 50u,
+              "Gemma-4-31B 4004-tok Bf16Direct hydration must pass out of the box");
+        plan_ok = MkkvHydrationPlan{};
+
+        mk_mkkv_page_t c_page{};
+        CHECK(mk_mkkv_parse(shared_wire->data(), shared_wire->size(), 0, &c_page) == MK_OK &&
+                  c_page.n_tokens == kTok4k && c_page.n_layers == 10u,
+              "canonical mk_mkkv_parse must accept Gemma-4-31B 4004-tok page out of the box");
+        mk_mkkv_page_free(&c_page);
+
+        // Explicit 256 MiB config cap -> prints max_decoded_bytes hint (never partial 328007680),
+        // bypasses stale host_cache, and retrying with exact printed max_decoded_bytes succeeds.
+        MongrelKvConfig strict_cfg = cfg;
+        strict_cfg.max_decoded_bytes = 256u * 1024u * 1024u;
+        MongrelKvVerifiedPage vp_fail;
+        const auto err_strict = load_and_verify_mongrel_kv(strict_cfg, lr, vp_fail, &host_cache);
+        const uint64_t cfg_hint = parse_hint_min(err_strict.message, "set max_decoded_bytes to at least ");
+        CHECK(!err_strict.ok() && err_strict.kind == MongrelKvErrorKind::Security &&
+                  cfg_hint == kExpectedDecoded4k &&
+                  err_strict.message.find("328007680") == std::string::npos,
+              "explicit 256 MiB config cap must print max_decoded_bytes 656015360 hint, got: %s",
+              err_strict.message.c_str());
+        strict_cfg.max_decoded_bytes = static_cast<size_t>(cfg_hint - 1u);
+        CHECK(!load_and_verify_mongrel_kv(strict_cfg, lr, vp_fail, &host_cache).ok(), "cfg_hint - 1 must fail");
+        strict_cfg.max_decoded_bytes = static_cast<size_t>(cfg_hint);
+        MongrelKvVerifiedPage vp_exact;
+        CHECK(load_and_verify_mongrel_kv(strict_cfg, lr, vp_exact, &host_cache).ok() &&
+                  plan_mkkv_hydration(vp_exact, g31b_contract, plan_ok, MongrelKvStageMode::Bf16Direct).ok(),
+              "retrying with exact printed max_decoded_bytes must succeed");
+        plan_ok = MkkvHydrationPlan{};
+
+        // Env 256 MiB cap (default cfg) -> prints MONGRELKV_MAX_DECODED_BYTES hint -> retrying via env succeeds.
+        env_dec.set("268435456");
+        const auto err_env_low = load_and_verify_mongrel_kv(cfg, lr, vp_fail, &host_cache);
+        const uint64_t env_hint = parse_hint_min(err_env_low.message, "set MONGRELKV_MAX_DECODED_BYTES to at least ");
+        CHECK(!err_env_low.ok() && env_hint == kExpectedDecoded4k &&
+                  mk_mkkv_parse(shared_wire->data(), shared_wire->size(), 0, &c_page) == MK_ERR_SIZE_LIMIT,
+              "env 256 MiB cap must print exact MONGRELKV_MAX_DECODED_BYTES hint: %s", err_env_low.message.c_str());
+        env_dec.set(std::to_string(env_hint).c_str());
+        MongrelKvVerifiedPage vp_env_ok;
+        CHECK(load_and_verify_mongrel_kv(cfg, lr, vp_env_ok, &host_cache).ok() &&
+                  mk_mkkv_parse(shared_wire->data(), shared_wire->size(), 0, &c_page) == MK_OK,
+              "retrying with exact printed MONGRELKV_MAX_DECODED_BYTES must succeed");
+        mk_mkkv_page_free(&c_page);
+        env_dec.set(nullptr);
+
+#if !defined(_WIN32)
+        // Anonymous-mmap header checks (touches header/descriptor pages only; skips gracefully under tight RLIMIT_AS).
+        struct MmapGuard {
+            void * ptr = MAP_FAILED;
+            size_t len = 0u;
+            ~MmapGuard() { if (ptr != MAP_FAILED && len > 0u) ::munmap(ptr, len); }
+        };
+        int mmap_flags = MAP_PRIVATE | MAP_ANONYMOUS;
+#ifdef MAP_NORESERVE
+        mmap_flags |= MAP_NORESERVE;
+#endif
+        {
+            constexpr uint32_t kTok24k = 24576u;
+            const size_t sz24 = g31b_wire_size(kTok24k);
+            errno = 0;
+            MmapGuard mm{::mmap(nullptr, sz24, PROT_READ | PROT_WRITE, mmap_flags, -1, 0), sz24};
+            if (mm.ptr != MAP_FAILED) {
+                populate_g31b_headers(static_cast<uint8_t *>(mm.ptr), kTok24k, /*fill_scales=*/false);
+                mk_fast::MkkvParsedPage parsed;
+                mk_fast::MongrelKvLimitInfo lim{};
+                CHECK(mk_fast::mkkv_parse_headers(static_cast<const uint8_t *>(mm.ptr), sz24, 0, parsed, 0u, 0u, &lim) == MK_OK &&
+                          parsed.n_tokens == kTok24k && parsed.layers.size() == 10u,
+                      "24K Gemma-4-31B (3.75 GiB FP32) must pass mkkv_parse_headers out of the box");
+            } else {
+                const int err_no = errno;
+                CHECK(err_no == ENOMEM, "unexpected mmap failure for 24K Gemma-4-31B test (errno=%d)", err_no);
+                std::fprintf(stderr, "NOTE: skipped 24K mmap test due to ENOMEM\n");
+            }
+        }
+        {
+            constexpr uint32_t kTok64k = 65536u;
+            constexpr uint64_t kDec64k = 10ULL * kTok64k * 4ULL * 512ULL * 8ULL;  // 10,737,418,240
+            const size_t sz64 = g31b_wire_size(kTok64k);
+            errno = 0;
+            MmapGuard mm{::mmap(nullptr, sz64, PROT_READ | PROT_WRITE, mmap_flags, -1, 0), sz64};
+            if (mm.ptr != MAP_FAILED) {
+                populate_g31b_headers(static_cast<uint8_t *>(mm.ptr), kTok64k, /*fill_scales=*/false);
+                mk_fast::MkkvParsedPage parsed;
+                mk_fast::MongrelKvLimitInfo lim{};
+                const mk_status_t st_def = mk_fast::mkkv_parse_headers(static_cast<const uint8_t *>(mm.ptr), sz64, 0, parsed, 0u, 0u, &lim);
+                const auto err_def = mk_fast::format_limit_error("MKKV", lim, st_def, "MKKV parse failed");
+                const uint64_t hint64 = parse_hint_min(err_def.message, "set MONGRELKV_MAX_DECODED_BYTES to at least ");
+                CHECK(st_def == MK_ERR_SIZE_LIMIT && lim.decoded_exceeded && hint64 == kDec64k,
+                      "64K Gemma-4-31B must fail default 4 GiB cap with exact 10737418240 hint: %s",
+                      err_def.message.c_str());
+                env_dec.set(std::to_string(hint64).c_str());
+                CHECK(mk_fast::mkkv_parse_headers(static_cast<const uint8_t *>(mm.ptr), sz64, 0, parsed, 0u, 0u, &lim) == MK_OK &&
+                          parsed.n_tokens == kTok64k,
+                      "64K Gemma-4-31B must pass with exact printed MONGRELKV_MAX_DECODED_BYTES");
+            } else {
+                const int err_no = errno;
+                CHECK(err_no == ENOMEM, "unexpected mmap failure for 64K Gemma-4-31B test (errno=%d)", err_no);
+                std::fprintf(stderr, "NOTE: skipped 64K mmap test due to ENOMEM\n");
+            }
+        }
+#endif
     }
 }

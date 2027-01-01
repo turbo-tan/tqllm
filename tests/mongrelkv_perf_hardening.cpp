@@ -229,11 +229,11 @@ struct MmapGuard {
 void test_hybrid_decompression_bombs_and_refused_pages() {
     // A. Decompression bombs reaching MK_ERR_SIZE_LIMIT for BOTH MHSP and CHSP.
     {
-        // A1. MHSP portable geometry bomb: Q8_0 KV wire fits in MK_MAX_PAGE_BYTES while expanded FP32 KV exceeds it.
+        // A1. MHSP portable geometry bomb: Q8_0 KV wire fits in MK_MAX_PAGE_BYTES while expanded FP32 KV exceeds MK_MAX_DECODED_BYTES.
         auto mhsp_kv_bomb = make_test_mhsp_wire(/*kv_type=*/1u, /*rec_quant=*/1u, 8u);
         mhsp_kv_bomb.resize(MK_HYBRID_ENVELOPE_BYTES + MK_MHSP_FIXED_HEADER_BYTES);
         write_u32_le(mhsp_kv_bomb.data() + 12u, 0u);  // payload_bytes = 0
-        const uint32_t bomb_npos = static_cast<uint32_t>((MK_MAX_PAGE_BYTES / (4ULL * 2u * 256u * 128u)) + 1u);
+        const uint32_t bomb_npos = static_cast<uint32_t>((MK_MAX_DECODED_BYTES / (4ULL * 2u * 256u * 128u)) + 1u);
         write_u32_le(mhsp_kv_bomb.data() + 16u, bomb_npos);  // env.n_pos
         write_u32_le(mhsp_kv_bomb.data() + 20u, bomb_npos);  // env.tmax
         uint8_t * fh = mhsp_kv_bomb.data() + MK_HYBRID_ENVELOPE_BYTES;
@@ -242,7 +242,7 @@ void test_hybrid_decompression_bombs_and_refused_pages() {
         check_mhsp_rejected(mhsp_kv_bomb.data(), mhsp_kv_bomb.size(), MK_ERR_SIZE_LIMIT,
                             "KV FP32 expansion decompression bomb");
 
-        // A2. MHSP portable recurrent bomb: INT8_G32 GDN wire fits while expanded FP32 exceeds MK_MAX_PAGE_BYTES.
+        // A2. MHSP portable recurrent bomb: INT8_G32 GDN wire fits while expanded FP32 exceeds MK_MAX_DECODED_BYTES.
         auto mhsp_rec_bomb = make_test_mhsp_wire(/*kv_type=*/1u, /*rec_quant=*/1u, 8u);
         mhsp_rec_bomb.resize(MK_HYBRID_ENVELOPE_BYTES + MK_MHSP_FIXED_HEADER_BYTES + MK_MHSP_LAYER_ROW_BYTES);
         write_u32_le(mhsp_rec_bomb.data() + 12u, MK_MHSP_LAYER_ROW_BYTES);
@@ -251,8 +251,8 @@ void test_hybrid_decompression_bombs_and_refused_pages() {
         write_u32_le(rfh + 8u, 0u);   // n_qsa = 0
         write_u32_le(rfh + 12u, 1u);  // n_gdn = 1
         write_u32_le(rfh + 32u, 0u);  // ple_index = 0
-        // state_el = gdn_nv * gdn_dk * gdn_dv > MK_MAX_PAGE_BYTES / 4, while INT8_G32 wire < MK_MAX_PAGE_BYTES.
-        const uint32_t gdn_nv_bomb = static_cast<uint32_t>((MK_MAX_PAGE_BYTES / (4ULL * 1024ULL * 1024ULL)) + 1u);
+        // state_el = gdn_nv * gdn_dk * gdn_dv > MK_MAX_DECODED_BYTES / 4, while INT8_G32 wire < MK_MAX_PAGE_BYTES.
+        const uint32_t gdn_nv_bomb = static_cast<uint32_t>((MK_MAX_DECODED_BYTES / (4ULL * 1024ULL * 1024ULL)) + 1u);
         write_u32_le(rfh + 44u, gdn_nv_bomb);
         write_u32_le(rfh + 48u, 1024u);  // gdn_dk
         write_u32_le(rfh + 52u, 1024u);  // gdn_dv
@@ -266,7 +266,7 @@ void test_hybrid_decompression_bombs_and_refused_pages() {
         check_mhsp_rejected(mhsp_rec_bomb.data(), mhsp_rec_bomb.size(), MK_ERR_SIZE_LIMIT,
                             "GDN INT8_G32 single-layer FP32 expansion bomb");
 
-        // A3. CHSP portable geometry bomb: Q8_0 attn KV wire fits while expanded FP32 KV exceeds MK_MAX_PAGE_BYTES.
+        // A3. CHSP portable geometry bomb: Q8_0 attn KV wire fits while expanded FP32 KV exceeds MK_MAX_DECODED_BYTES.
         auto chsp_kv_bomb = make_test_chsp_wire(/*kv_type=*/1u, /*rec_quant=*/1u, 8u);
         const uint32_t chsp_hdr = read_u32_le_test(chsp_kv_bomb.data() + 8u);
         chsp_kv_bomb.resize(chsp_hdr);
@@ -280,16 +280,16 @@ void test_hybrid_decompression_bombs_and_refused_pages() {
                             "KV FP32 expansion decompression bomb");
 
 #if !defined(_WIN32)
-        // A4. Full-wire POSIX zero-RAM mmap decompression bombs: exact payload_bytes matches body, every
-        //     individual layer fits under MK_MAX_PAGE_BYTES, yet expanded_total > MK_MAX_PAGE_BYTES!
-        {
+        // A4. Full-wire POSIX anonymous-mmap decompression bombs (touches only header/row pages): exact payload_bytes
+        //     matches body, every individual layer fits under MK_MAX_DECODED_BYTES, yet expanded_total > MK_MAX_DECODED_BYTES!
+        if constexpr (sizeof(size_t) > 4u) {
             const uint32_t nv_per_layer =
-                static_cast<uint32_t>((MK_MAX_PAGE_BYTES / (4ULL * 1024ULL * 1024ULL)) / 3u + 1u);
+                static_cast<uint32_t>((MK_MAX_DECODED_BYTES / (4ULL * 1024ULL * 1024ULL)) / 3u + 1u);
             const size_t state_el = size_t(nv_per_layer) * 1024u * 1024u;
             size_t wire_sb = 0u;
             CHECK(mk_hybrid_recurrent_encoded_len(state_el, MK_RECURRENT_INT8_G32, &wire_sb) == MK_OK,
                   "recurrent encoded len failed");
-            // 4 GDN layers (no conv/ple) + 1 token + nextn(64) -> wire < MK_MAX_PAGE_BYTES, expanded > MK_MAX_PAGE_BYTES.
+            // 4 GDN layers (no conv/ple) + 1 token + nextn(64) -> wire < MK_MAX_PAGE_BYTES, expanded > MK_MAX_DECODED_BYTES.
             constexpr uint32_t kBombLayers = 4u;
             const size_t hdr_b = MK_HYBRID_ENVELOPE_BYTES + MK_MHSP_FIXED_HEADER_BYTES;
             const size_t payload_b = kBombLayers * MK_MHSP_LAYER_ROW_BYTES + kBombLayers * wire_sb + 4u + 64u * 4u;
@@ -331,17 +331,17 @@ void test_hybrid_decompression_bombs_and_refused_pages() {
                                     "full-wire multi-layer expanded_total decompression bomb");
             }
         }
-        {
+        if constexpr (sizeof(size_t) > 4u) {
             // CHSP full-wire bomb: 2 Mamba layers + 1 Attn layer -> both exp_total_mamba and exp_total_attn
-            // are individually < MK_MAX_PAGE_BYTES, wire payload == exp_payload < MK_MAX_PAGE_BYTES,
-            // and final exp_total > MK_MAX_PAGE_BYTES!
+            // are individually < MK_MAX_DECODED_BYTES, wire payload == exp_payload < MK_MAX_PAGE_BYTES,
+            // and final exp_total > MK_MAX_DECODED_BYTES!
             const uint32_t ssm_heads =
-                static_cast<uint32_t>((MK_MAX_PAGE_BYTES / (4ULL * 1024ULL * 1024ULL)) / 3u + 1u);
+                static_cast<uint32_t>((MK_MAX_DECODED_BYTES / (4ULL * 1024ULL * 1024ULL)) / 3u + 1u);
             const size_t ssm_el = size_t(ssm_heads) * 1024u * 1024u;
             size_t ssm_wire = 0u;
             CHECK(mk_hybrid_recurrent_encoded_len(ssm_el, MK_RECURRENT_INT8_G32, &ssm_wire) == MK_OK,
                   "CHSP recurrent encoded len failed");
-            const uint32_t attn_npos = static_cast<uint32_t>((MK_MAX_PAGE_BYTES / 2u) / (2u * 32u * 128u * 4u));
+            const uint32_t attn_npos = static_cast<uint32_t>((MK_MAX_DECODED_BYTES / 2u) / (2u * 32u * 128u * 4u));
             const size_t attn_wire_one = size_t(attn_npos) * 32u * (128u / 32u) * 34u;
             const size_t hdr_b = MK_HYBRID_ENVELOPE_BYTES + MK_CHSP_FIXED_HEADER_BYTES + 9u + 3u;
             const size_t payload_b = 2u * ssm_wire + 2u * attn_wire_one + 64u * 4u;
@@ -1373,5 +1373,286 @@ void test_mongrelkv_perf_hardening() {
         CHECK(reply_grow_rows(3010u, 4u, 2000u, 3072u, mtp_limit) > 3072u &&
                   reply_grow_rows(3010u, 4u, 2000u, 3072u, mtp_limit) <= 3010u + 2000u + 68u,
               "MHSP reply_grow_rows must grow bounded MTP cap on demand without full-context allocation");
+    }
+
+    // 9. Portable small-fixture full-page diagnostics + exact-recommendation retries (ALL platforms):
+    //    MHSP/CHSP single-component exceeds cap, inline/base64/page-store/props, and confined disk load.
+    {
+        struct ScopedEnvVar {
+            std::string name;
+            bool had_old = false;
+            std::string old_val;
+            explicit ScopedEnvVar(const char * n) : name(n) {
+                if (const char * v = std::getenv(n)) {
+                    had_old = true;
+                    old_val = v;
+                }
+            }
+            void set(const char * v) const {
+#if defined(_WIN32)
+                const int rc = _putenv_s(name.c_str(), v ? v : "");
+                CHECK(rc == 0, "_putenv_s(%s) failed: %d", name.c_str(), rc);
+#else
+                const int rc = v ? ::setenv(name.c_str(), v, 1) : ::unsetenv(name.c_str());
+                CHECK(rc == 0, "setenv/unsetenv(%s) failed", name.c_str());
+#endif
+            }
+            ~ScopedEnvVar() {
+#if defined(_WIN32)
+                (void) _putenv_s(name.c_str(), had_old ? old_val.c_str() : "");
+#else
+                if (had_old) (void) ::setenv(name.c_str(), old_val.c_str(), 1);
+                else (void) ::unsetenv(name.c_str());
+#endif
+            }
+        };
+
+        auto parse_hint_min = [](const std::string & msg, const std::string & needle) -> uint64_t {
+            const size_t pos = msg.find(needle);
+            if (pos == std::string::npos) return 0u;
+            const size_t beg = pos + needle.size();
+            size_t end = beg;
+            while (end < msg.size() && msg[end] >= '0' && msg[end] <= '9') ++end;
+            return (end > beg) ? std::stoull(msg.substr(beg, end - beg)) : 0u;
+        };
+
+        auto b64_encode = [](const std::vector<uint8_t> & in) -> std::string {
+            static constexpr char kTab[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            std::string out;
+            out.reserve(((in.size() + 2u) / 3u) * 4u);
+            for (size_t i = 0; i < in.size(); i += 3u) {
+                const uint32_t b0 = in[i];
+                const uint32_t b1 = (i + 1u < in.size()) ? in[i + 1u] : 0u;
+                const uint32_t b2 = (i + 2u < in.size()) ? in[i + 2u] : 0u;
+                const uint32_t v = (b0 << 16) | (b1 << 8) | b2;
+                out.push_back(kTab[(v >> 18) & 63u]);
+                out.push_back(kTab[(v >> 12) & 63u]);
+                out.push_back((i + 1u < in.size()) ? kTab[(v >> 6) & 63u] : '=');
+                out.push_back((i + 2u < in.size()) ? kTab[v & 63u] : '=');
+            }
+            return out;
+        };
+
+        ScopedEnvVar env_blob("MONGRELKV_MAX_BLOB_BYTES");
+        ScopedEnvVar env_dec("MONGRELKV_MAX_DECODED_BYTES");
+        env_blob.set(nullptr);
+        env_dec.set(nullptr);
+
+        MongrelKvConfig icfg = MongrelKvConfig::disabled();
+        icfg.allow_inline_pages = true;
+        MongrelKvHostCache cache;
+
+        // (1) MHSP: cap smaller than a single component -> prints FULL-PAGE decoded total & exact knob!
+        const auto mhsp_wire = make_test_mhsp_wire(/*kv_type=*/1u, /*rec_quant=*/1u, 8u);
+        MongrelKvLoadRequest mlr;
+        mlr.has_inline_page = true;
+        mlr.inline_page_bytes = mhsp_wire;
+        mlr.tenant_id = "mhsp-cap-test";
+        MongrelKvConfig m_strict = icfg;
+        m_strict.max_decoded_bytes = 512u;
+        MongrelKvVerifiedPage mvp;
+        const auto merr_cfg = load_and_verify_mongrel_kv(m_strict, mlr, mvp, &cache);
+        const uint64_t mhsp_req = parse_hint_min(merr_cfg.message, "set max_decoded_bytes to at least ");
+        CHECK(!merr_cfg.ok() && mhsp_req > mhsp_wire.size(),
+              "MHSP tight config cap must print exact full-page max_decoded_bytes hint: %s", merr_cfg.message.c_str());
+        m_strict.max_decoded_bytes = static_cast<size_t>(mhsp_req - 1u);
+        CHECK(!load_and_verify_mongrel_kv(m_strict, mlr, mvp, &cache).ok(), "MHSP req - 1 must fail");
+        m_strict.max_decoded_bytes = static_cast<size_t>(mhsp_req);
+        CHECK(load_and_verify_mongrel_kv(m_strict, mlr, mvp, &cache).ok(),
+              "MHSP retry with exact printed max_decoded_bytes must succeed");
+
+        env_dec.set("512");
+        const auto merr_env = load_and_verify_mongrel_kv(icfg, mlr, mvp, &cache);
+        const uint64_t mhsp_env_req = parse_hint_min(merr_env.message, "set MONGRELKV_MAX_DECODED_BYTES to at least ");
+        CHECK(!merr_env.ok() && mhsp_env_req == mhsp_req,
+              "MHSP tight env cap must print exact MONGRELKV_MAX_DECODED_BYTES hint: %s", merr_env.message.c_str());
+        env_dec.set(std::to_string(mhsp_env_req).c_str());
+        CHECK(load_and_verify_mongrel_kv(icfg, mlr, mvp, &cache).ok(),
+              "MHSP retry with exact printed MONGRELKV_MAX_DECODED_BYTES must succeed");
+        env_dec.set(nullptr);
+
+        // (2) CHSP: cap smaller than a single Mamba/Attn component -> prints FULL-PAGE total & retry succeeds!
+        const auto chsp_wire = make_test_chsp_wire(/*kv_type=*/1u, /*rec_quant=*/1u, 8u);
+        MongrelKvLoadRequest clr;
+        clr.has_inline_page = true;
+        clr.inline_page_bytes = chsp_wire;
+        clr.tenant_id = "chsp-cap-test";
+        MongrelKvConfig c_strict = icfg;
+        c_strict.max_decoded_bytes = 512u;
+        MongrelKvVerifiedPage cvp;
+        const auto cerr_cfg = load_and_verify_mongrel_kv(c_strict, clr, cvp, &cache);
+        const uint64_t chsp_req = parse_hint_min(cerr_cfg.message, "set max_decoded_bytes to at least ");
+        CHECK(!cerr_cfg.ok() && chsp_req > chsp_wire.size(),
+              "CHSP tight config cap must print exact full-page max_decoded_bytes hint: %s", cerr_cfg.message.c_str());
+        c_strict.max_decoded_bytes = static_cast<size_t>(chsp_req - 1u);
+        CHECK(!load_and_verify_mongrel_kv(c_strict, clr, cvp, &cache).ok(), "CHSP req - 1 must fail");
+        c_strict.max_decoded_bytes = static_cast<size_t>(chsp_req);
+        CHECK(load_and_verify_mongrel_kv(c_strict, clr, cvp, &cache).ok(),
+              "CHSP retry with exact printed max_decoded_bytes must succeed");
+
+        // (2b) Hybrid bundle verification must honor explicit effective blob limit over env/default
+        //      for BOTH MHSP and CHSP (mk_verify_manifest_bundle -> mk_hybrid_envelope_decode_bounded).
+        {
+            const size_t tight_env = std::min(mhsp_wire.size(), chsp_wire.size()) / 2u;
+            env_blob.set(std::to_string(tight_env).c_str());
+            MongrelKvConfig hi_hyb = icfg;
+            hi_hyb.max_inline_bytes = std::max(mhsp_wire.size(), chsp_wire.size()) + 64u;
+            hi_hyb.has_explicit_max_inline_bytes = true;
+            CHECK(load_and_verify_mongrel_kv(hi_hyb, mlr, mvp, &cache).ok(),
+                  "MHSP load_and_verify_mongrel_kv must succeed when explicit inline cap exceeds tight env");
+            CHECK(load_and_verify_mongrel_kv(hi_hyb, clr, cvp, &cache).ok(),
+                  "CHSP load_and_verify_mongrel_kv must succeed when explicit inline cap exceeds tight env");
+
+            mk_bundle_policy_t pol{};
+            pol.is_hybrid_page = 1;
+            CHECK(mk_verify_manifest_bundle(chsp_wire.data(), chsp_wire.size(), nullptr, 0u, nullptr, 0u, 0,
+                                            &pol, nullptr) == MK_ERR_SIZE_LIMIT,
+                  "mk_verify_manifest_bundle with max_page_bytes=0 must enforce tight env on hybrid page");
+            pol.max_page_bytes = chsp_wire.size();
+            CHECK(mk_verify_manifest_bundle(chsp_wire.data(), chsp_wire.size(), nullptr, 0u, nullptr, 0u, 0,
+                                            &pol, nullptr) == MK_OK,
+                  "mk_verify_manifest_bundle with explicit max_page_bytes must override tight env on CHSP");
+            pol.max_page_bytes = mhsp_wire.size();
+            CHECK(mk_verify_manifest_bundle(mhsp_wire.data(), mhsp_wire.size(), nullptr, 0u, nullptr, 0u, 0,
+                                            &pol, nullptr) == MK_OK,
+                  "mk_verify_manifest_bundle with explicit max_page_bytes must override tight env on MHSP");
+            env_blob.set(nullptr);
+            pol.max_page_bytes = chsp_wire.size() - 1u;
+            CHECK(mk_verify_manifest_bundle(chsp_wire.data(), chsp_wire.size(), nullptr, 0u, nullptr, 0u, 0,
+                                            &pol, nullptr) == MK_ERR_SIZE_LIMIT,
+                  "mk_verify_manifest_bundle with explicit max_page_bytes < page_len must fail closed");
+            pol.max_page_bytes = kMongrelKvHardMaxPageBytes + 1u;
+            CHECK(mk_verify_manifest_bundle(chsp_wire.data(), chsp_wire.size(), nullptr, 0u, nullptr, 0u, 0,
+                                            &pol, nullptr) == MK_ERR_SIZE_LIMIT,
+                  "mk_verify_manifest_bundle with max_page_bytes > hard max must fail closed");
+        }
+
+        // (3) Inline wire + page-store + base64 + /props JSON.
+        MongrelKvConfig inl_strict = icfg;
+        inl_strict.max_inline_bytes = chsp_wire.size() - 1u;
+        const auto ierr_cfg = load_and_verify_mongrel_kv(inl_strict, clr, cvp, &cache);
+        const uint64_t inl_req = parse_hint_min(ierr_cfg.message, "set max_inline_bytes to at least ");
+        CHECK(!ierr_cfg.ok() && inl_req == chsp_wire.size(),
+              "inline tight config cap must print exact max_inline_bytes hint: %s", ierr_cfg.message.c_str());
+        inl_strict.max_inline_bytes = static_cast<size_t>(inl_req);
+        CHECK(load_and_verify_mongrel_kv(inl_strict, clr, cvp, &cache).ok(),
+              "inline retry with exact printed max_inline_bytes must succeed");
+        {
+            tqserve::MongrelKvPageStore store;
+            tqserve::MongrelKvPageStore::Entry pe;
+            const std::string reg_err = store.register_page(inl_strict, "chsp", "t1", "h1", chsp_wire, pe, &cache);
+            CHECK(reg_err.empty(), "register_page at exact inline cap must succeed: %s", reg_err.c_str());
+            inl_strict.max_inline_bytes = chsp_wire.size() - 1u;
+            const std::string reg_fail = store.register_page(inl_strict, "chsp", "t1", "h2", chsp_wire, pe, &cache);
+            CHECK(parse_hint_min(reg_fail, "set max_inline_bytes to at least ") == chsp_wire.size(),
+                  "register_page tight inline cap must print exact minimum hint: %s", reg_fail.c_str());
+            // Preverified handle warmed under looser cap MUST NOT bypass tighter decoded cap.
+            MongrelKvLoadRequest prev_lr;
+            prev_lr.has_inline_page = true;
+            prev_lr.shared_inline_page_bytes = pe.wire_bytes.ptr;
+            prev_lr.tenant_id = "t1";
+            prev_lr.preverified_page_meta = MongrelKvLoadRequest::PreverifiedPageMeta{
+                pe.fmt_enum, pe.n_tokens, pe.crc32, pe.sha256};
+            MongrelKvConfig prev_tight = icfg;
+            prev_tight.max_decoded_bytes = static_cast<size_t>(chsp_req - 1u);
+            const auto prev_err = load_and_verify_mongrel_kv(prev_tight, prev_lr, cvp, &cache);
+            CHECK(!prev_err.ok() && parse_hint_min(prev_err.message, "set max_decoded_bytes to at least ") == chsp_req,
+                  "preverified handle must not bypass tighter max_decoded_bytes: %s", prev_err.message.c_str());
+            inl_strict.max_inline_bytes = chsp_wire.size();
+        }
+        // Bounded C entry points must also fail closed when env is malformed even with explicit bounds.
+        env_dec.set("bad");
+        mk_chsp_page_t c_bad{};
+        CHECK(mk_chsp_decode_bounded(chsp_wire.data(), chsp_wire.size(),
+                                     kMongrelKvMaxPageBytes, kMongrelKvDefaultDecodedBytes, &c_bad) != MK_OK,
+              "mk_chsp_decode_bounded with explicit bounds must still fail closed on malformed env");
+        mk_chsp_page_free(&c_bad);
+        env_dec.set(nullptr);
+        const std::string chsp_b64 = b64_encode(chsp_wire);
+        std::vector<uint8_t> b64_out;
+        const auto b64_err = mongrelkv_base64_decode_bounded(
+            chsp_b64, chsp_wire.size() - 1u, b64_out, MongrelKvLimitSource::ConfigInline);
+        const uint64_t b64_req = parse_hint_min(b64_err.message, "set max_inline_bytes to at least ");
+        CHECK(!b64_err.ok() && b64_req == chsp_wire.size(),
+              "base64 decode must print exact decoded wire minimum: %s", b64_err.message.c_str());
+        CHECK(mongrelkv_base64_decode_bounded(chsp_b64, static_cast<size_t>(b64_req), b64_out,
+                                              MongrelKvLimitSource::ConfigInline).ok() && b64_out == chsp_wire,
+              "base64 retry with exact printed minimum must succeed");
+
+        env_blob.set(std::to_string(chsp_wire.size() - 1u).c_str());
+        const auto ierr_env = load_and_verify_mongrel_kv(icfg, clr, cvp, &cache);
+        const uint64_t inl_env_req = parse_hint_min(ierr_env.message, "set MONGRELKV_MAX_BLOB_BYTES to at least ");
+        CHECK(!ierr_env.ok() && inl_env_req == chsp_wire.size(),
+              "inline tight env cap must print exact MONGRELKV_MAX_BLOB_BYTES hint: %s", ierr_env.message.c_str());
+        env_blob.set(std::to_string(inl_env_req).c_str());
+        CHECK(load_and_verify_mongrel_kv(icfg, clr, cvp, &cache).ok(),
+              "inline retry with exact printed MONGRELKV_MAX_BLOB_BYTES must succeed");
+
+        struct DummyModel {
+            struct Caps { bool supported = true; bool hybrid = false; std::string format = "mkkv";
+                          std::vector<uint32_t> attn_layers = {5}; std::vector<uint32_t> recr_layers; };
+            Caps mongrel_kv_capabilities() const { return {}; }
+        } dummy_model;
+        const std::string props = tqserve::mongrelkv_props_json(dummy_model, icfg);
+        CHECK(props.find("\"mongrel_kv_max_page_bytes\":") != std::string::npos &&
+                  props.find("\"mongrel_kv_max_inline_bytes\":" + std::to_string(chsp_wire.size())) != std::string::npos &&
+                  props.find("\"mongrel_kv_max_decoded_bytes\":") != std::string::npos,
+              "/props JSON must expose page, inline, and decoded ceilings: %s", props.c_str());
+        env_blob.set(nullptr);
+
+        // (4) Confined disk size-limit diagnostic + exact retry (POSIX).
+#if !defined(_WIN32)
+        {
+            const fs::path tmp_dir = fs::temp_directory_path() /
+                ("tqllm_mk_disk_cap_" + std::to_string(static_cast<long long>(::getpid())));
+            std::error_code ec;
+            fs::remove_all(tmp_dir, ec);
+            fs::create_directories(tmp_dir, ec);
+            const fs::path pfile = tmp_dir / "small.chsp";
+            write_bytes_file(pfile, chsp_wire);
+            MongrelKvConfig dcfg = MongrelKvConfig::disabled();
+            dcfg.allowed_page_dirs.push_back(tmp_dir.string());
+            dcfg.max_page_bytes = chsp_wire.size() - 1u;
+            dcfg.has_explicit_max_page_bytes = true;
+            MongrelKvLoadRequest dlr;
+            dlr.page_path = "small.chsp";
+            dlr.tenant_id = "disk-cap-test";
+            MongrelKvVerifiedPage dvp;
+            const auto derr_cfg = load_and_verify_mongrel_kv(dcfg, dlr, dvp, &cache);
+            const uint64_t disk_req = parse_hint_min(derr_cfg.message, "set --mongrel-kv-max-page-bytes to at least ");
+            CHECK(!derr_cfg.ok() && disk_req == chsp_wire.size(),
+                  "disk tight CLI cap must print exact --mongrel-kv-max-page-bytes hint: %s", derr_cfg.message.c_str());
+            dcfg.max_page_bytes = static_cast<size_t>(disk_req);
+            dcfg.immutable_path_cache = true;
+            CHECK(load_and_verify_mongrel_kv(dcfg, dlr, dvp, &cache).ok(),
+                  "disk retry with exact printed --mongrel-kv-max-page-bytes must succeed");
+            // Warmed immutable_path_cache entry MUST NOT bypass a subsequent tighter decoded cap!
+            dcfg.max_decoded_bytes = static_cast<size_t>(chsp_req - 1u);
+            const auto imm_err = load_and_verify_mongrel_kv(dcfg, dlr, dvp, &cache);
+            CHECK(!imm_err.ok() && parse_hint_min(imm_err.message, "set max_decoded_bytes to at least ") == chsp_req,
+                  "warmed immutable_path_cache must not bypass tighter max_decoded_bytes: %s", imm_err.message.c_str());
+
+            MongrelKvConfig dcfg_def = MongrelKvConfig::disabled();
+            dcfg_def.allowed_page_dirs.push_back(tmp_dir.string());
+            env_blob.set(std::to_string(chsp_wire.size() - 1u).c_str());
+            const auto derr_env = load_and_verify_mongrel_kv(dcfg_def, dlr, dvp, &cache);
+            const uint64_t disk_env_req = parse_hint_min(derr_env.message, "set MONGRELKV_MAX_BLOB_BYTES to at least ");
+            CHECK(!derr_env.ok() && disk_env_req == chsp_wire.size(),
+                  "disk tight env cap must print exact MONGRELKV_MAX_BLOB_BYTES hint: %s", derr_env.message.c_str());
+            env_blob.set(std::to_string(disk_env_req).c_str());
+            CHECK(load_and_verify_mongrel_kv(dcfg_def, dlr, dvp, &cache).ok(),
+                  "disk retry with exact printed MONGRELKV_MAX_BLOB_BYTES must succeed");
+            // Explicit CLI disk cap higher than tight env must also pass hybrid bundle verification on disk.
+            env_blob.set("256");
+            MongrelKvConfig dcfg_hi = MongrelKvConfig::disabled();
+            dcfg_hi.allowed_page_dirs.push_back(tmp_dir.string());
+            dcfg_hi.max_page_bytes = chsp_wire.size() + 64u;
+            dcfg_hi.has_explicit_max_page_bytes = true;
+            CHECK(load_and_verify_mongrel_kv(dcfg_hi, dlr, dvp, &cache).ok(),
+                  "disk CHSP load must succeed when explicit --mongrel-kv-max-page-bytes exceeds tight env");
+            env_blob.set(nullptr);
+            fs::remove_all(tmp_dir, ec);
+        }
+#endif
     }
 }

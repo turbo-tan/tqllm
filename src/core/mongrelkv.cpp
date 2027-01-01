@@ -30,6 +30,11 @@ namespace tqllm {
 
 static_assert(kMongrelKvSha256Bytes == MK_SHA256_BYTES,
               "kMongrelKvSha256Bytes must match MK_SHA256_BYTES");
+static_assert(kMongrelKvMaxPageBytes == MK_MAX_PAGE_BYTES &&
+              kMongrelKvDefaultDecodedBytes == MK_MAX_DECODED_BYTES &&
+              kMongrelKvHardMaxPageBytes == MK_HARD_MAX_PAGE_BYTES &&
+              kMongrelKvHardMaxDecodedBytes == MK_HARD_MAX_DECODED_BYTES,
+              "MongrelKV C++ byte-limit constants must match <mongrelkv.h>");
 
 namespace {
 
@@ -175,6 +180,7 @@ template <typename TryDirFn>
 MongrelKvError try_confined_dirs(
     const std::vector<std::string> & allowed_dirs,
     const std::string & req_path,
+    MongrelKvLimitSource limit_source,
     TryDirFn && try_dir) {
     if (allowed_dirs.empty()) {
         return MongrelKvError::make(MongrelKvErrorKind::Disabled, "mongrel_kv_disabled",
@@ -188,34 +194,48 @@ MongrelKvError try_confined_dirs(
         return MongrelKvError::make(MongrelKvErrorKind::Security, "mongrel_kv_security_error",
                                     "page path must be non-empty without NUL bytes");
     }
-    bool saw_security = false;
+    bool saw_non_size_security = false;
+    mk_fast::MongrelKvLimitInfo size_limit_info{};
     mk_status_t last_err = MK_ERR_IO;
     for (size_t dir_idx = 0; dir_idx < allowed_dirs.size(); ++dir_idx) {
         const auto & dir = allowed_dirs[dir_idx];
         if (dir.empty()) continue;
-        const mk_status_t st = try_dir(dir_idx, dir);
+        mk_fast::MongrelKvLimitInfo dir_lim{};
+        const mk_status_t st = try_dir(dir_idx, dir, dir_lim);
         if (st == MK_OK) return MongrelKvError::success();
         last_err = st;
-        if (st == MK_ERR_SECURITY || st == MK_ERR_SIZE_LIMIT || st == MK_ERR_OVERFLOW) saw_security = true;
+        if (st == MK_ERR_SIZE_LIMIT && dir_lim.blob_exceeded) {
+            if (!size_limit_info.blob_exceeded) size_limit_info = dir_lim;
+        } else if (st == MK_ERR_SECURITY || st == MK_ERR_SIZE_LIMIT || st == MK_ERR_OVERFLOW) {
+            saw_non_size_security = true;
+        }
     }
-    if (saw_security) {
+    if (saw_non_size_security) {
         return MongrelKvError::make(MongrelKvErrorKind::Security, "mongrel_kv_security_error",
                                     "confined disk load rejected (path escape, symlink, FIFO, or size limit)");
+    }
+    if (size_limit_info.blob_exceeded) {
+        size_limit_info.source = limit_source;
+        return mk_fast::format_limit_error("MongrelKV disk", size_limit_info, MK_ERR_SIZE_LIMIT,
+                                           "confined disk load failed");
     }
     return map_mk_error(last_err, "confined disk load failed");
 }
 
 MongrelKvError read_confined_across_dirs(
     const std::vector<std::string> & allowed_dirs, const std::string & req_path,
-    size_t max_bytes, std::vector<uint8_t> & out_bytes,
+    size_t max_bytes, bool report_blob_limit, MongrelKvLimitSource limit_source,
+    std::vector<uint8_t> & out_bytes,
     size_t * out_dir_index, MongrelKvFileIdentity * out_id, bool * out_id_stable) {
     out_bytes.clear();
     if (out_dir_index != nullptr) *out_dir_index = MongrelKvBundleFileIdentity::kNoDirIndex;
     if (out_id != nullptr) *out_id = MongrelKvFileIdentity{};
     if (out_id_stable != nullptr) *out_id_stable = false;
-    return try_confined_dirs(allowed_dirs, req_path, [&](size_t dir_idx, const std::string & dir) {
+    return try_confined_dirs(allowed_dirs, req_path, limit_source,
+                             [&](size_t dir_idx, const std::string & dir, mk_fast::MongrelKvLimitInfo & lim) {
         const mk_status_t st = mk_fast::read_confined_file_with_id(
-            dir.c_str(), req_path.c_str(), max_bytes, out_bytes, out_id, out_id_stable);
+            dir.c_str(), req_path.c_str(), max_bytes, out_bytes, out_id, out_id_stable,
+            report_blob_limit ? &lim : nullptr);
         if (st == MK_OK && out_dir_index != nullptr) {
             *out_dir_index = dir_idx;
         }
@@ -224,7 +244,8 @@ MongrelKvError read_confined_across_dirs(
 }
 
 MongrelKvError read_confined_bundle_across_dirs(
-    const std::vector<std::string> & allowed_dirs, const std::string & req_path, size_t max_page_bytes,
+    const std::vector<std::string> & allowed_dirs, const std::string & req_path,
+    size_t max_page_bytes, MongrelKvLimitSource limit_source,
     std::vector<uint8_t> & out_page, uint32_t & out_page_crc32, uint8_t out_page_sha256[MK_SHA256_BYTES],
     bool & out_has_manifest, std::vector<uint8_t> & out_manifest,
     bool & out_has_raw, std::vector<uint8_t> & out_raw,
@@ -238,12 +259,13 @@ MongrelKvError read_confined_bundle_across_dirs(
     out_raw.clear();
     if (out_id != nullptr) *out_id = MongrelKvBundleFileIdentity{};
     if (out_id_stable != nullptr) *out_id_stable = false;
-    return try_confined_dirs(allowed_dirs, req_path, [&](size_t dir_idx, const std::string & dir) {
+    return try_confined_dirs(allowed_dirs, req_path, limit_source,
+                             [&](size_t dir_idx, const std::string & dir, mk_fast::MongrelKvLimitInfo & lim) {
         return mk_fast::read_confined_bundle_streaming_with_id(
             dir.c_str(), dir_idx, req_path.c_str(), max_page_bytes,
             out_page, out_page_crc32, out_page_sha256,
             out_has_manifest, out_manifest, out_has_raw, out_raw,
-            out_id, out_id_stable);
+            out_id, out_id_stable, &lim);
     });
 }
 
@@ -378,84 +400,6 @@ MongrelKvError mongrelkv_derive_cache_salt(
     return MongrelKvError::success();
 }
 
-MongrelKvError mongrelkv_base64_decode_bounded(
-    const std::string & b64,
-    size_t max_decoded_bytes,
-    std::vector<uint8_t> & out) {
-    out.clear();
-    if (b64.empty()) {
-        return MongrelKvError::make(MongrelKvErrorKind::Validation, "mongrel_kv_invalid",
-                                    "base64 payload must not be empty");
-    }
-    // Bound encoded length before allocating output vector.
-    const size_t max_b64_len = ((max_decoded_bytes + 2u) / 3u) * 4u + 4u;
-    if (b64.size() > max_b64_len) {
-        return MongrelKvError::make(MongrelKvErrorKind::Security, "mongrel_kv_security_error",
-                                    "base64 payload exceeds configured inline byte ceiling");
-    }
-    static constexpr int8_t kDec[256] = {
-        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
-        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
-        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,62,-1,-1,-1,63,
-        52,53,54,55,56,57,58,59,60,61,-1,-1,-1,-2,-1,-1,
-        -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14,
-        15,16,17,18,19,20,21,22,23,24,25,-1,-1,-1,-1,-1,
-        -1,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,
-        41,42,43,44,45,46,47,48,49,50,51,-1,-1,-1,-1,-1,
-        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
-        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
-        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
-        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
-        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
-        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
-        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
-        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
-    };
-    if ((b64.size() & 3u) != 0) {
-        return MongrelKvError::make(MongrelKvErrorKind::Validation, "mongrel_kv_invalid",
-                                    "invalid base64 length (must be multiple of 4)");
-    }
-    out.reserve((b64.size() / 4u) * 3u);
-    for (size_t i = 0; i < b64.size(); i += 4) {
-        const int8_t a = kDec[static_cast<unsigned char>(b64[i])];
-        const int8_t b = kDec[static_cast<unsigned char>(b64[i + 1])];
-        const int8_t c = kDec[static_cast<unsigned char>(b64[i + 2])];
-        const int8_t d = kDec[static_cast<unsigned char>(b64[i + 3])];
-        if (a < 0 || b < 0 || c == -1 || d == -1) {
-            out.clear();
-            return MongrelKvError::make(MongrelKvErrorKind::Validation, "mongrel_kv_invalid",
-                                        "invalid base64 character");
-        }
-        if (c == -2 && d != -2) {
-            out.clear();
-            return MongrelKvError::make(MongrelKvErrorKind::Validation, "mongrel_kv_invalid",
-                                        "invalid base64 padding");
-        }
-        if ((c == -2 || d == -2) && i + 4 != b64.size()) {
-            out.clear();
-            return MongrelKvError::make(MongrelKvErrorKind::Validation, "mongrel_kv_invalid",
-                                        "base64 padding in non-final quantum");
-        }
-        const uint32_t v0 = static_cast<uint32_t>(a);
-        const uint32_t v1 = static_cast<uint32_t>(b);
-        out.push_back(static_cast<uint8_t>((v0 << 2) | (v1 >> 4)));
-        if (c != -2) {
-            const uint32_t v2 = static_cast<uint32_t>(c);
-            out.push_back(static_cast<uint8_t>(((v1 & 0x0Fu) << 4) | (v2 >> 2)));
-            if (d != -2) {
-                const uint32_t v3 = static_cast<uint32_t>(d);
-                out.push_back(static_cast<uint8_t>(((v2 & 0x03u) << 6) | v3));
-            }
-        }
-        if (out.size() > max_decoded_bytes) {
-            out.clear();
-            return MongrelKvError::make(MongrelKvErrorKind::Security, "mongrel_kv_security_error",
-                                        "decoded inline payload exceeds max_inline_bytes");
-        }
-    }
-    return MongrelKvError::success();
-}
-
 MongrelKvError MongrelKvConfig::load_base_fingerprint_file(const std::string & path) {
     std::string target = path;
     std::error_code ec;
@@ -508,7 +452,12 @@ MongrelKvError MongrelKvConfig::validate_startup_policy() const {
                             require_manifest || require_checksum ||
                             require_system_prompt_sha256 || require_base_fingerprint ||
                             allow_export || immutable_path_cache ||
-                            max_page_bytes != kMongrelKvMaxPageBytes;
+                            has_explicit_max_page_bytes ||
+                            has_explicit_max_inline_bytes ||
+                            has_explicit_max_decoded_bytes ||
+                            max_page_bytes != kMongrelKvMaxPageBytes ||
+                            max_inline_bytes != kMongrelKvDefaultInlineBytes ||
+                            max_decoded_bytes != kMongrelKvDefaultDecodedBytes;
     if (has_policy && !is_enabled()) {
         return MongrelKvError::make(
             MongrelKvErrorKind::Disabled, "mongrel_kv_disabled",
@@ -519,10 +468,14 @@ MongrelKvError MongrelKvConfig::validate_startup_policy() const {
             MongrelKvErrorKind::Validation, "mongrel_kv_invalid",
             "--allow-mongrel-kv-export requires at least one --enable-mongrel-kv-dir");
     }
-    if (max_page_bytes == 0 || max_page_bytes > kMongrelKvMaxPageBytes) {
+    if (is_enabled()) {
+        MongrelKvResolvedLimits limits{};
+        return mongrelkv_resolve_effective_limits(*this, limits);
+    }
+    if (max_page_bytes == 0 || max_page_bytes > kMongrelKvHardMaxPageBytes) {
         return MongrelKvError::make(
             MongrelKvErrorKind::Validation, "mongrel_kv_invalid",
-            "--mongrel-kv-max-page-bytes must be between 1 and " + std::to_string(kMongrelKvMaxPageBytes));
+            "--mongrel-kv-max-page-bytes must be between 1 and " + std::to_string(kMongrelKvHardMaxPageBytes));
     }
     return MongrelKvError::success();
 }
@@ -591,6 +544,20 @@ MongrelKvError load_and_verify_mongrel_kv(
         effective_req_sys = obs_sha;
     }
 
+    MongrelKvResolvedLimits limits{};
+    if (auto lerr = mongrelkv_resolve_effective_limits(config, limits); !lerr.ok()) {
+        return lerr;
+    }
+    const size_t disk_limit = limits.disk_bytes;
+    const size_t inline_limit = limits.inline_bytes;
+    const size_t decoded_limit = limits.decoded_bytes;
+    const size_t eff_blob_limit = has_disk ? disk_limit : inline_limit;
+    const MongrelKvLimitSource eff_blob_source = has_disk ? limits.disk_source : limits.inline_source;
+    const MongrelKvLimitSource eff_decoded_source = limits.decoded_source;
+    auto with_limit_source = [&](mk_fast::MongrelKvLimitInfo & lim) {
+        lim.source = lim.decoded_exceeded ? eff_decoded_source : eff_blob_source;
+    };
+
     std::vector<uint8_t> page_bytes;
     std::shared_ptr<const std::vector<uint8_t>> shared_page;
     uint32_t pinned_crc = 0u;
@@ -605,7 +572,7 @@ MongrelKvError load_and_verify_mongrel_kv(
     std::vector<uint8_t> raw_bytes;
     bool from_path_cache = false;
     MongrelKvVerifiedMetaEntry cached_meta{};
-    const auto policy_sha = mongrelkv_policy_digest(config);
+    const auto policy_sha = mongrelkv_policy_digest(config, limits);
     MongrelKvImmutablePathKey path_cache_key{};
     MongrelKvBundleFileIdentity disk_file_id{};
     bool disk_file_id_stable = false;
@@ -616,11 +583,6 @@ MongrelKvError load_and_verify_mongrel_kv(
         if (req.has_inline_manifest || req.has_inline_raw) {
             return MongrelKvError::make(MongrelKvErrorKind::Validation, "mongrel_kv_invalid",
                                         "inline manifest_json/raw_base64 cannot be combined with disk page_path");
-        }
-        const size_t disk_limit = std::min(config.max_page_bytes, kMongrelKvMaxPageBytes);
-        if (disk_limit == 0) {
-            return MongrelKvError::make(MongrelKvErrorKind::Validation, "mongrel_kv_invalid",
-                                        "max_page_bytes must be positive");
         }
         if (config.immutable_path_cache && host_cache != nullptr) {
             path_cache_key.allowed_dirs_sha256 = mongrelkv_allowed_dirs_digest(config.allowed_page_dirs);
@@ -653,7 +615,7 @@ MongrelKvError load_and_verify_mongrel_kv(
             out_cache_generation = disk_read_generation;
             const bool want_file_id = (config.immutable_path_cache && host_cache != nullptr);
             auto err = read_confined_bundle_across_dirs(
-                config.allowed_page_dirs, req.page_path, disk_limit,
+                config.allowed_page_dirs, req.page_path, disk_limit, limits.disk_source,
                 page_bytes, pinned_crc, pinned_sha_bytes,
                 has_manifest, manifest_bytes, has_raw, raw_bytes,
                 want_file_id ? &disk_file_id : nullptr,
@@ -667,6 +629,7 @@ MongrelKvError load_and_verify_mongrel_kv(
                 bool man_stable = false;
                 err = read_confined_across_dirs(
                     config.allowed_page_dirs, req.manifest_path, kMongrelKvMaxManifestBytes,
+                    /*report_blob_limit=*/false, limits.disk_source,
                     manifest_bytes,
                     want_file_id ? &man_dir_idx : nullptr,
                     want_file_id ? &man_id : nullptr,
@@ -685,6 +648,7 @@ MongrelKvError load_and_verify_mongrel_kv(
                 bool raw_stable = false;
                 err = read_confined_across_dirs(
                     config.allowed_page_dirs, req.raw_path, disk_limit,
+                    /*report_blob_limit=*/true, limits.disk_source,
                     raw_bytes,
                     want_file_id ? &raw_dir_idx : nullptr,
                     want_file_id ? &raw_id : nullptr,
@@ -707,11 +671,25 @@ MongrelKvError load_and_verify_mongrel_kv(
             return MongrelKvError::make(MongrelKvErrorKind::Disabled, "mongrel_kv_disabled",
                                         "inline MongrelKV payloads are disabled by policy");
         }
-        const size_t limit = std::min(config.max_inline_bytes, kMongrelKvMaxPageBytes);
-        if (req.shared_inline_page_bytes) {
-            if (req.shared_inline_page_bytes->empty() || req.shared_inline_page_bytes->size() > limit) {
+        const size_t limit = inline_limit;
+        auto check_inline_wire_size = [&](size_t actual_bytes, const char * label) -> MongrelKvError {
+            if (actual_bytes == 0u) {
                 return MongrelKvError::make(MongrelKvErrorKind::Security, "mongrel_kv_security_error",
                                             "inline page size out of bounds");
+            }
+            if (actual_bytes > limit) {
+                mk_fast::MongrelKvLimitInfo lim{};
+                lim.required_bytes = static_cast<uint64_t>(actual_bytes);
+                lim.limit_bytes = static_cast<uint64_t>(limit);
+                lim.blob_exceeded = true;
+                lim.source = limits.inline_source;
+                return mk_fast::format_limit_error(label, lim, MK_ERR_SIZE_LIMIT, "inline page size out of bounds");
+            }
+            return MongrelKvError::success();
+        };
+        if (req.shared_inline_page_bytes) {
+            if (auto serr = check_inline_wire_size(req.shared_inline_page_bytes->size(), "MongrelKV inline"); !serr.ok()) {
+                return serr;
             }
             shared_page = req.shared_inline_page_bytes;
             if (req.preverified_page_meta.has_value() &&
@@ -725,9 +703,8 @@ MongrelKvError load_and_verify_mongrel_kv(
                 // so verify_pinned_integrity() must still verify the raw bytes before mutation.
             }
         } else {
-            if (req.inline_page_bytes.empty() || req.inline_page_bytes.size() > limit) {
-                return MongrelKvError::make(MongrelKvErrorKind::Security, "mongrel_kv_security_error",
-                                            "inline page size out of bounds");
+            if (auto serr = check_inline_wire_size(req.inline_page_bytes.size(), "MongrelKV inline"); !serr.ok()) {
+                return serr;
             }
             page_bytes = req.inline_page_bytes;
         }
@@ -746,8 +723,13 @@ MongrelKvError load_and_verify_mongrel_kv(
         }
         if (req.has_inline_raw) {
             if (req.inline_raw_bytes.size() > limit) {
-                return MongrelKvError::make(MongrelKvErrorKind::Security, "mongrel_kv_security_error",
-                                            "inline raw sidecar exceeds inline byte ceiling");
+                mk_fast::MongrelKvLimitInfo lim{};
+                lim.required_bytes = static_cast<uint64_t>(req.inline_raw_bytes.size());
+                lim.limit_bytes = static_cast<uint64_t>(limit);
+                lim.blob_exceeded = true;
+                lim.source = limits.inline_source;
+                return mk_fast::format_limit_error("MongrelKV inline raw", lim, MK_ERR_SIZE_LIMIT,
+                                                   "inline raw sidecar exceeds inline byte ceiling");
             }
             has_raw = true;
             raw_bytes = req.inline_raw_bytes;
@@ -843,22 +825,58 @@ MongrelKvError load_and_verify_mongrel_kv(
                 cpp_fmt = req.preverified_page_meta->format;
                 n_tokens = req.preverified_page_meta->n_tokens;
                 is_hybrid = (cpp_fmt == MongrelKvFormat::Mhsp || cpp_fmt == MongrelKvFormat::Chsp);
-                if (is_hybrid) {
+                if (cpp_fmt == MongrelKvFormat::Mkkv) {
+                    mk_fast::MkkvParsedPage hdr_only;
+                    mk_fast::MongrelKvLimitInfo lim{};
+                    const mk_status_t hst = mk_fast::mkkv_parse_headers(
+                        raw_page_ptr, raw_page_len, /*strict_bolt_geometry=*/0, hdr_only,
+                        eff_blob_limit, decoded_limit, &lim);
+                    if (hst != MK_OK) {
+                        with_limit_source(lim);
+                        return mk_fast::format_limit_error("MKKV", lim, hst, "MKKV decode failed");
+                    }
+                } else if (cpp_fmt == MongrelKvFormat::Mhsp) {
                     if (req.pos_offset != 0) {
                         return MongrelKvError::make(MongrelKvErrorKind::Validation, "mongrel_kv_invalid",
-                                                    "hybrid MHSP/CHSP pages require pos_offset=0");
+                                                    "MHSP hybrid state pages require pos_offset=0");
                     }
-                    const mk_status_t env_st = mk_hybrid_envelope_decode(raw_page_ptr, raw_page_len, &hybrid_env);
-                    if (env_st != MK_OK) return map_mk_error(env_st, "hybrid envelope decode failed");
+                    mk_fast::MongrelKvLimitInfo lim{};
+                    uint32_t meta_tokens = 0u;
+                    const mk_status_t st = mk_fast::mhsp_validate_metadata_only(
+                        raw_page_ptr, raw_page_len, hybrid_env, meta_tokens,
+                        eff_blob_limit, decoded_limit, &lim);
+                    if (st != MK_OK) {
+                        with_limit_source(lim);
+                        return mk_fast::format_limit_error("MHSP", lim, st, "MHSP decode failed");
+                    }
+                } else if (cpp_fmt == MongrelKvFormat::Chsp) {
+                    if (req.pos_offset != 0) {
+                        return MongrelKvError::make(MongrelKvErrorKind::Validation, "mongrel_kv_invalid",
+                                                    "CHSP hybrid state pages require pos_offset=0");
+                    }
+                    mk_fast::MongrelKvLimitInfo lim{};
+                    uint32_t meta_tokens = 0u;
+                    const mk_status_t st = mk_fast::chsp_validate_metadata_only(
+                        raw_page_ptr, raw_page_len, hybrid_env, meta_tokens,
+                        eff_blob_limit, decoded_limit, &lim);
+                    if (st != MK_OK) {
+                        with_limit_source(lim);
+                        return mk_fast::format_limit_error("CHSP", lim, st, "CHSP decode failed");
+                    }
                 }
             } else {
                 const mk_format_t fmt = mk_detect_format(raw_page_ptr, raw_page_len);
+                mk_fast::MongrelKvLimitInfo lim{};
                 if (fmt == MK_FORMAT_MKKV) {
                     cpp_fmt = MongrelKvFormat::Mkkv;
                     mk_fast::MkkvParsedPage parsed;
                     const mk_status_t st = mk_fast::mkkv_parse_and_validate(
-                        raw_page_ptr, raw_page_len, /*strict_bolt_geometry=*/0, parsed);
-                    if (st != MK_OK) return map_mk_error(st, "MKKV decode failed");
+                        raw_page_ptr, raw_page_len, /*strict_bolt_geometry=*/0, parsed,
+                        eff_blob_limit, decoded_limit, &lim);
+                    if (st != MK_OK) {
+                        with_limit_source(lim);
+                        return mk_fast::format_limit_error("MKKV", lim, st, "MKKV decode failed");
+                    }
                     n_tokens = parsed.n_tokens;
                 } else if (fmt == MK_FORMAT_MHSP) {
                     if (req.pos_offset != 0) {
@@ -868,8 +886,12 @@ MongrelKvError load_and_verify_mongrel_kv(
                     cpp_fmt = MongrelKvFormat::Mhsp;
                     is_hybrid = true;
                     const mk_status_t st = mk_fast::mhsp_validate_metadata_only(
-                        raw_page_ptr, raw_page_len, hybrid_env, n_tokens);
-                    if (st != MK_OK) return map_mk_error(st, "MHSP decode failed");
+                        raw_page_ptr, raw_page_len, hybrid_env, n_tokens,
+                        eff_blob_limit, decoded_limit, &lim);
+                    if (st != MK_OK) {
+                        with_limit_source(lim);
+                        return mk_fast::format_limit_error("MHSP", lim, st, "MHSP decode failed");
+                    }
                 } else if (fmt == MK_FORMAT_CHSP) {
                     if (req.pos_offset != 0) {
                         return MongrelKvError::make(MongrelKvErrorKind::Validation, "mongrel_kv_invalid",
@@ -878,8 +900,12 @@ MongrelKvError load_and_verify_mongrel_kv(
                     cpp_fmt = MongrelKvFormat::Chsp;
                     is_hybrid = true;
                     const mk_status_t st = mk_fast::chsp_validate_metadata_only(
-                        raw_page_ptr, raw_page_len, hybrid_env, n_tokens);
-                    if (st != MK_OK) return map_mk_error(st, "CHSP decode failed");
+                        raw_page_ptr, raw_page_len, hybrid_env, n_tokens,
+                        eff_blob_limit, decoded_limit, &lim);
+                    if (st != MK_OK) {
+                        with_limit_source(lim);
+                        return mk_fast::format_limit_error("CHSP", lim, st, "CHSP decode failed");
+                    }
                 } else {
                     return MongrelKvError::make(MongrelKvErrorKind::Validation, "mongrel_kv_invalid",
                                                 "unknown or truncated MongrelKV magic (expected MKKV, MHSP, or CHSP)");
@@ -917,6 +943,7 @@ MongrelKvError load_and_verify_mongrel_kv(
                 pol.expected_prefix_token_sha256 = config.expected_prefix_token_sha256.c_str();
             }
             pol.is_hybrid_page = is_hybrid ? 1 : 0;
+            pol.max_page_bytes = eff_blob_limit;
 
             MkManifestGuard mguard;
             const mk_status_t bundle_st = mk_verify_manifest_bundle(
@@ -1097,6 +1124,10 @@ MongrelKvError load_and_verify_mongrel_kv(
     out_page.effective_base_fingerprint = eff_bfp;
     out_page.immutable_verified = immutable_verified && out_page.page_bytes.empty() && out_page.shared_page_bytes != nullptr;
     out_page.cache_generation = out_cache_generation;
+    out_page.effective_max_blob_bytes = eff_blob_limit;
+    out_page.effective_max_decoded_bytes = decoded_limit;
+    out_page.effective_blob_source = eff_blob_source;
+    out_page.effective_decoded_source = eff_decoded_source;
     return MongrelKvError::success();
 }
 
@@ -1164,8 +1195,14 @@ MongrelKvError plan_mkkv_hydration(
     auto fail_with = [&](MongrelKvError local_err) -> MongrelKvError { auto verr = finish_verify(); return verr.ok() ? local_err : verr; };
 
     mk_fast::MkkvParsedPage parsed;
-    const mk_status_t st = mk_fast::mkkv_parse_headers(wire_data, wire_len, /*strict_bolt_geometry=*/0, parsed);
-    if (st != MK_OK) return fail_with(map_mk_error(st, "MKKV Phase-1 parse failed"));
+    mk_fast::MongrelKvLimitInfo lim{};
+    const mk_status_t st = mk_fast::mkkv_parse_headers(
+        wire_data, wire_len, /*strict_bolt_geometry=*/0, parsed,
+        verified.effective_max_blob_bytes, verified.effective_max_decoded_bytes, &lim);
+    if (st != MK_OK) {
+        lim.source = lim.decoded_exceeded ? verified.effective_decoded_source : verified.effective_blob_source;
+        return fail_with(mk_fast::format_limit_error("MKKV", lim, st, "MKKV Phase-1 parse failed"));
+    }
 
     const uint64_t end_pos = static_cast<uint64_t>(verified.pos_offset) + static_cast<uint64_t>(parsed.n_tokens);
     if (end_pos > static_cast<uint64_t>(target.context_length)) {
@@ -1330,18 +1367,48 @@ MongrelKvError encode_mkkv_page(
     uint16_t n_kv_heads,
     const std::vector<MkkvExportLayer> & layers,
     bool strict_bolt_geometry,
-    std::vector<uint8_t> & out_bytes) {
+    std::vector<uint8_t> & out_bytes,
+    const MongrelKvResolvedLimits & limits,
+    bool inline_target) {
     out_bytes.clear();
     if (layers.empty()) {
         return MongrelKvError::make(MongrelKvErrorKind::Validation, "mongrel_kv_invalid",
                                     "encode_mkkv_page requires at least one layer");
     }
 
+    if (scope_id > static_cast<uint8_t>(MK_SCOPE_GENERIC_GLOBAL)) {
+        return map_mk_error(MK_ERR_BAD_HEADER, "MKKV encode failed");
+    }
+    const size_t target_blob_bytes = inline_target ? limits.inline_bytes : limits.disk_bytes;
+    const MongrelKvLimitSource target_blob_source = inline_target ? limits.inline_source : limits.disk_source;
+    if (target_blob_bytes == 0u || target_blob_bytes > kMongrelKvHardMaxPageBytes) {
+        return MongrelKvError::make(MongrelKvErrorKind::Validation, "mongrel_kv_invalid",
+                                    std::string(inline_target ? "max_inline_bytes" : "--mongrel-kv-max-page-bytes") +
+                                        " must be between 1 and " + std::to_string(kMongrelKvHardMaxPageBytes));
+    }
+    if (limits.decoded_bytes == 0u || limits.decoded_bytes > kMongrelKvHardMaxDecodedBytes) {
+        return MongrelKvError::make(MongrelKvErrorKind::Validation, "mongrel_kv_invalid",
+                                    "max_decoded_bytes must be between 1 and " +
+                                        std::to_string(kMongrelKvHardMaxDecodedBytes));
+    }
+    size_t unused_env_blob = 0u, unused_env_dec = 0u;
+    if (auto lerr = mongrelkv_resolve_max_blob_bytes(unused_env_blob); !lerr.ok()) return lerr;
+    if (auto lerr = mongrelkv_resolve_max_decoded_bytes(unused_env_dec); !lerr.ok()) return lerr;
+
     std::vector<mk_mkkv_layer_input_t> inputs(layers.size());
     for (size_t i = 0; i < layers.size(); ++i) {
         const auto & l = layers[i];
-        const size_t expected = static_cast<size_t>(n_tokens) * n_kv_heads * l.head_dim;
-        if (l.k_f32.size() != expected || l.v_f32.size() != expected) {
+        if (l.head_dim == 0u || l.head_dim > 0xFFFFu) {
+            return map_mk_error(MK_ERR_BAD_HEADER, "MKKV encode failed");
+        }
+        const uint64_t tok_heads = static_cast<uint64_t>(n_tokens) * static_cast<uint64_t>(n_kv_heads);
+        if (tok_heads > std::numeric_limits<uint64_t>::max() / static_cast<uint64_t>(l.head_dim)) {
+            return map_mk_error(MK_ERR_OVERFLOW, "MKKV encode failed");
+        }
+        const uint64_t expected_u64 = tok_heads * static_cast<uint64_t>(l.head_dim);
+        if (expected_u64 > static_cast<uint64_t>(std::numeric_limits<size_t>::max()) ||
+            l.k_f32.size() != static_cast<size_t>(expected_u64) ||
+            l.v_f32.size() != static_cast<size_t>(expected_u64)) {
             return MongrelKvError::make(MongrelKvErrorKind::Validation, "mongrel_kv_invalid",
                                         "export layer K/V buffer length mismatch");
         }
@@ -1352,22 +1419,58 @@ MongrelKvError encode_mkkv_page(
         inputs[i].k_f32 = l.k_f32.data();
         inputs[i].v_f32 = l.v_f32.data();
     }
+    const auto scope = static_cast<mk_mkkv_scope_t>(scope_id);
+    const uint16_t version = version2_mixed ? MK_MKKV_VERSION_V2 : MK_MKKV_VERSION_V1;
+    uint64_t total_wire_bytes = 0u, total_decoded_fp32 = 0u;
+    const mk_status_t mst = mk_mkkv_measure_encoded_sizes(
+        version, scope, to_c_quant(v1_quant), n_tokens, n_kv_heads,
+        inputs.data(), inputs.size(), strict_bolt_geometry ? 1 : 0,
+        &total_wire_bytes, &total_decoded_fp32);
+    if (mst != MK_OK) return map_mk_error(mst, "MKKV encode failed");
+    if (total_wire_bytes > static_cast<uint64_t>(target_blob_bytes)) {
+        mk_fast::MongrelKvLimitInfo lim{total_wire_bytes, static_cast<uint64_t>(target_blob_bytes),
+                                        false, true, target_blob_source};
+        return mk_fast::format_limit_error("MKKV", lim, MK_ERR_SIZE_LIMIT, "MKKV encode failed");
+    }
+    if (total_decoded_fp32 > static_cast<uint64_t>(limits.decoded_bytes)) {
+        mk_fast::MongrelKvLimitInfo lim{total_decoded_fp32, static_cast<uint64_t>(limits.decoded_bytes),
+                                        true, false, limits.decoded_source};
+        return mk_fast::format_limit_error("MKKV", lim, MK_ERR_SIZE_LIMIT, "MKKV encode failed");
+    }
 
     uint8_t * raw = nullptr;
     size_t len = 0;
-    if (scope_id > static_cast<uint8_t>(MK_SCOPE_GENERIC_GLOBAL)) {
-        return map_mk_error(MK_ERR_BAD_HEADER, "MKKV encode failed");
-    }
-    const auto scope = static_cast<mk_mkkv_scope_t>(scope_id);
     const mk_status_t st = version2_mixed
-                               ? mk_mkkv_encode_v2(scope, n_tokens, n_kv_heads, inputs.data(), inputs.size(),
-                                                   strict_bolt_geometry ? 1 : 0, &raw, &len)
-                               : mk_mkkv_encode_v1(scope, to_c_quant(v1_quant), n_tokens, n_kv_heads, inputs.data(),
-                                                   inputs.size(), strict_bolt_geometry ? 1 : 0, &raw, &len);
+                               ? mk_mkkv_encode_v2_bounded(
+                                     scope, n_tokens, n_kv_heads, inputs.data(), inputs.size(),
+                                     strict_bolt_geometry ? 1 : 0, target_blob_bytes, limits.decoded_bytes, &raw, &len)
+                               : mk_mkkv_encode_v1_bounded(
+                                     scope, to_c_quant(v1_quant), n_tokens, n_kv_heads, inputs.data(), inputs.size(),
+                                     strict_bolt_geometry ? 1 : 0, target_blob_bytes, limits.decoded_bytes, &raw, &len);
     std::unique_ptr<void, MkFreeDeleter> guard(raw);
     if (st != MK_OK) return map_mk_error(st, "MKKV encode failed");
     out_bytes.assign(raw, raw + len);
     return MongrelKvError::success();
+}
+
+MongrelKvError encode_mkkv_page(
+    uint8_t scope_id,
+    bool version2_mixed,
+    MongrelKvQuant v1_quant,
+    uint32_t n_tokens,
+    uint16_t n_kv_heads,
+    const std::vector<MkkvExportLayer> & layers,
+    bool strict_bolt_geometry,
+    std::vector<uint8_t> & out_bytes,
+    const MongrelKvConfig * config,
+    bool inline_target) {
+    out_bytes.clear();
+    MongrelKvResolvedLimits limits{};
+    if (auto lerr = mongrelkv_resolve_effective_limits(config ? *config : MongrelKvConfig{}, limits); !lerr.ok()) {
+        return lerr;
+    }
+    return encode_mkkv_page(scope_id, version2_mixed, v1_quant, n_tokens, n_kv_heads,
+                            layers, strict_bolt_geometry, out_bytes, limits, inline_target);
 }
 
 MongrelKvError plan_mhsp_hydration(
@@ -1385,7 +1488,9 @@ MongrelKvError plan_mhsp_hydration(
 
     // Decode & validate wire payload BEFORE checking architecture support (fail-closed validation).
     MkMhspGuard mhsp;
-    const mk_status_t st = mk_mhsp_decode(verified.page_data(), verified.page_size(), &mhsp.page);
+    const mk_status_t st = mk_mhsp_decode_bounded(
+        verified.page_data(), verified.page_size(),
+        verified.effective_max_blob_bytes, verified.effective_max_decoded_bytes, &mhsp.page);
     if (st != MK_OK) return map_mk_error(st, "MHSP Phase-1 decode failed");
 
     if (!target.supports_mhsp) {
@@ -1603,7 +1708,9 @@ MongrelKvError plan_chsp_hydration(
 
     // Decode & validate wire payload BEFORE checking architecture support (fail-closed validation).
     MkChspGuard chsp;
-    const mk_status_t st = mk_chsp_decode(verified.page_data(), verified.page_size(), &chsp.page);
+    const mk_status_t st = mk_chsp_decode_bounded(
+        verified.page_data(), verified.page_size(),
+        verified.effective_max_blob_bytes, verified.effective_max_decoded_bytes, &chsp.page);
     if (st != MK_OK) return map_mk_error(st, "CHSP Phase-1 decode failed");
 
     if (!target.supports_chsp) {

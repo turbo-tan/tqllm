@@ -325,11 +325,13 @@ mk_status_t open_confined_leaf_fd(
     bool optional,
     ScopedFd & out_fd,
     struct stat & out_st,
-    bool & out_found) noexcept {
+    bool & out_found,
+    uint64_t * out_oversized_bytes = nullptr) noexcept {
     out_fd.reset();
     std::memset(&out_st, 0, sizeof(out_st));
     out_found = false;
-    if (dir_fd < 0 || !leaf_name || leaf_name[0] == '\0' || max_bytes == 0u || max_bytes > MK_MAX_PAGE_BYTES) {
+    if (out_oversized_bytes != nullptr) *out_oversized_bytes = 0u;
+    if (dir_fd < 0 || !leaf_name || leaf_name[0] == '\0' || max_bytes == 0u || max_bytes > MK_HARD_MAX_PAGE_BYTES) {
         return MK_ERR_INVALID_ARG;
     }
 
@@ -349,7 +351,9 @@ mk_status_t open_confined_leaf_fd(
     struct stat st_buf{};
     if (::fstat(leaf_fd.get(), &st_buf) != 0) return MK_ERR_IO;
     if (!S_ISREG(st_buf.st_mode)) return MK_ERR_SECURITY;
-    if (st_buf.st_size < 0 || static_cast<uint64_t>(st_buf.st_size) > static_cast<uint64_t>(max_bytes)) {
+    if (st_buf.st_size < 0) return MK_ERR_SIZE_LIMIT;
+    if (static_cast<uint64_t>(st_buf.st_size) > static_cast<uint64_t>(max_bytes)) {
+        if (out_oversized_bytes != nullptr) *out_oversized_bytes = static_cast<uint64_t>(st_buf.st_size);
         return MK_ERR_SIZE_LIMIT;
     }
     out_fd = std::move(leaf_fd);
@@ -369,7 +373,8 @@ mk_status_t read_confined_leaf_direct(
     uint32_t & out_crc32,
     uint8_t out_sha256[MK_SHA256_BYTES],
     MongrelKvFileIdentity * out_id,
-    bool * out_id_stable) noexcept {
+    bool * out_id_stable,
+    uint64_t * out_oversized_bytes = nullptr) noexcept {
     auto reset_outputs = [&]() noexcept {
         out_data.clear();
         out_found = false;
@@ -381,11 +386,13 @@ mk_status_t read_confined_leaf_direct(
         if (out_id_stable != nullptr) *out_id_stable = false;
     };
     reset_outputs();
+    if (out_oversized_bytes != nullptr) *out_oversized_bytes = 0u;
 
     ScopedFd leaf_fd;
     struct stat st_before{};
     bool found = false;
-    const mk_status_t ost = open_confined_leaf_fd(dir_fd, leaf_name, max_bytes, optional, leaf_fd, st_before, found);
+    const mk_status_t ost = open_confined_leaf_fd(
+        dir_fd, leaf_name, max_bytes, optional, leaf_fd, st_before, found, out_oversized_bytes);
     if (ost != MK_OK) return ost;
     if (!found) {
         if (out_id_stable != nullptr) *out_id_stable = true;
@@ -415,6 +422,15 @@ mk_status_t read_confined_leaf_direct(
                 }
                 if (n == 0) break;
                 if (static_cast<size_t>(n) > max_bytes - total) {
+                    if (out_oversized_bytes != nullptr) {
+                        struct stat st_grow{};
+                        if (::fstat(leaf_fd.get(), &st_grow) == 0 && S_ISREG(st_grow.st_mode) &&
+                            st_grow.st_size > 0 && static_cast<uint64_t>(st_grow.st_size) > static_cast<uint64_t>(max_bytes)) {
+                            *out_oversized_bytes = static_cast<uint64_t>(st_grow.st_size);
+                        } else {
+                            *out_oversized_bytes = static_cast<uint64_t>(total) + static_cast<uint64_t>(n);
+                        }
+                    }
                     reset_outputs();
                     return MK_ERR_SIZE_LIMIT;
                 }
@@ -743,7 +759,7 @@ bool mongrelkv_stat_confined_bundle_identity(
     MongrelKvBundleFileIdentity & out_id) {
     out_id = MongrelKvBundleFileIdentity{};
     if (allowed_dirs.empty() || page_path.empty() || page_path.find('\0') != std::string::npos ||
-        max_page_bytes == 0u || max_page_bytes > MK_MAX_PAGE_BYTES) {
+        max_page_bytes == 0u || max_page_bytes > MK_HARD_MAX_PAGE_BYTES) {
         return false;
     }
 #if !defined(_WIN32)
@@ -866,12 +882,15 @@ bool mongrelkv_stat_confined_bundle_identity(
 #endif
 }
 
-std::array<uint8_t, kMongrelKvSha256Bytes> mongrelkv_policy_digest(const MongrelKvConfig & cfg) {
+std::array<uint8_t, kMongrelKvSha256Bytes> mongrelkv_policy_digest(
+    const MongrelKvConfig & cfg, const MongrelKvResolvedLimits & limits) {
     mk_fast::Sha256 h;
     static constexpr char kDomain[] = "tqllm.mongrelkv.policy.v1";
     h.update(reinterpret_cast<const uint8_t *>(kDomain), sizeof(kDomain) - 1u);
     hash_len_bytes(h, cfg.hmac_key.data(), cfg.hmac_key.size());
-    hash_u64(h, cfg.max_page_bytes);
+    hash_u64(h, limits.disk_bytes);
+    hash_u64(h, limits.inline_bytes);
+    hash_u64(h, limits.decoded_bytes);
     hash_u8(h, cfg.require_manifest ? 1u : 0u);
     hash_u8(h, cfg.require_checksum ? 1u : 0u);
     hash_u8(h, cfg.require_system_prompt_sha256 ? 1u : 0u);
@@ -887,6 +906,12 @@ std::array<uint8_t, kMongrelKvSha256Bytes> mongrelkv_policy_digest(const Mongrel
     std::array<uint8_t, kMongrelKvSha256Bytes> out{};
     h.final(out.data());
     return out;
+}
+
+std::array<uint8_t, kMongrelKvSha256Bytes> mongrelkv_policy_digest(const MongrelKvConfig & cfg) {
+    return mongrelkv_policy_digest(
+        cfg, {cfg.max_page_bytes, cfg.max_inline_bytes, cfg.max_decoded_bytes,
+              MongrelKvLimitSource::Default, MongrelKvLimitSource::Default, MongrelKvLimitSource::Default});
 }
 
 std::array<uint8_t, kMongrelKvSha256Bytes> mongrelkv_allowed_dirs_digest(const std::vector<std::string> & dirs) {
@@ -908,16 +933,18 @@ mk_status_t read_confined_file_with_id(
     size_t max_bytes,
     std::vector<uint8_t> & out_bytes,
     MongrelKvFileIdentity * out_id,
-    bool * out_id_stable) {
+    bool * out_id_stable,
+    MongrelKvLimitInfo * out_limit_info) {
     out_bytes.clear();
     if (out_id != nullptr) *out_id = MongrelKvFileIdentity{};
     if (out_id_stable != nullptr) *out_id_stable = false;
+    if (out_limit_info != nullptr) *out_limit_info = MongrelKvLimitInfo{};
 #if defined(_WIN32)
     (void) allowed_dir; (void) req_path; (void) max_bytes;
     return MK_ERR_UNSUPPORTED;
 #else
     if (!mk_has_confined_posix_loader()) return MK_ERR_UNSUPPORTED;
-    if (max_bytes == 0u || max_bytes > MK_MAX_PAGE_BYTES) return MK_ERR_INVALID_ARG;
+    if (max_bytes == 0u || max_bytes > MK_HARD_MAX_PAGE_BYTES) return MK_ERR_INVALID_ARG;
     try {
         ScopedFd dir_fd;
         char leaf[256];
@@ -926,10 +953,17 @@ mk_status_t read_confined_file_with_id(
         bool found = false;
         uint32_t ignored_crc = 0u;
         uint8_t ignored_sha[MK_SHA256_BYTES];
-        return read_confined_leaf_direct(
+        uint64_t oversized_bytes = 0u;
+        st = read_confined_leaf_direct(
             dir_fd.get(), leaf, max_bytes, /*optional=*/false,
             out_bytes, found, /*compute_digests=*/false, ignored_crc, ignored_sha,
-            out_id, out_id_stable);
+            out_id, out_id_stable, &oversized_bytes);
+        if (st == MK_ERR_SIZE_LIMIT && oversized_bytes > 0u && out_limit_info != nullptr) {
+            out_limit_info->required_bytes = oversized_bytes;
+            out_limit_info->limit_bytes = static_cast<uint64_t>(max_bytes);
+            out_limit_info->blob_exceeded = true;
+        }
+        return st;
     } catch (const std::bad_alloc &) {
         out_bytes.clear();
         return MK_ERR_ALLOC;
@@ -953,7 +987,8 @@ mk_status_t read_confined_bundle_streaming_with_id(
     bool & out_has_raw,
     std::vector<uint8_t> & out_raw,
     MongrelKvBundleFileIdentity * out_id,
-    bool * out_id_stable) {
+    bool * out_id_stable,
+    MongrelKvLimitInfo * out_limit_info) {
     auto clear_outputs = [&]() noexcept {
         out_page.clear();
         out_page_crc32 = 0u;
@@ -966,13 +1001,14 @@ mk_status_t read_confined_bundle_streaming_with_id(
         if (out_id_stable != nullptr) *out_id_stable = false;
     };
     clear_outputs();
+    if (out_limit_info != nullptr) *out_limit_info = MongrelKvLimitInfo{};
 
 #if defined(_WIN32)
     (void) allowed_dir; (void) dir_index; (void) req_path; (void) max_page_bytes;
     return MK_ERR_UNSUPPORTED;
 #else
     if (!mk_has_confined_posix_loader()) return MK_ERR_UNSUPPORTED;
-    if (max_page_bytes == 0u || max_page_bytes > MK_MAX_PAGE_BYTES) return MK_ERR_INVALID_ARG;
+    if (max_page_bytes == 0u || max_page_bytes > MK_HARD_MAX_PAGE_BYTES) return MK_ERR_INVALID_ARG;
 
     try {
         ScopedFd dir_fd;
@@ -983,11 +1019,17 @@ mk_status_t read_confined_bundle_streaming_with_id(
         MongrelKvBundleFileIdentity id{};
         bool page_found = false;
         bool page_stable = false;
+        uint64_t oversized_bytes = 0u;
         st = read_confined_leaf_direct(
             dir_fd.get(), leaf, max_page_bytes, /*optional=*/false,
             out_page, page_found, /*compute_digests=*/true, out_page_crc32, out_page_sha256,
-            &id.page, &page_stable);
+            &id.page, &page_stable, &oversized_bytes);
         if (st != MK_OK) {
+            if (st == MK_ERR_SIZE_LIMIT && oversized_bytes > 0u && out_limit_info != nullptr) {
+                out_limit_info->required_bytes = oversized_bytes;
+                out_limit_info->limit_bytes = static_cast<uint64_t>(max_page_bytes);
+                out_limit_info->blob_exceeded = true;
+            }
             clear_outputs();
             return st;
         }
@@ -1001,7 +1043,8 @@ mk_status_t read_confined_bundle_streaming_with_id(
         uint8_t ignored_sha[MK_SHA256_BYTES];
         auto try_sidecar = [&](size_t prefix_len, const char * suffix, size_t max_b,
                                std::vector<uint8_t> & dst, bool & found,
-                               MongrelKvFileIdentity & fid, bool & stable) noexcept -> mk_status_t {
+                               MongrelKvFileIdentity & fid, bool & stable,
+                               uint64_t * sidecar_oversized) noexcept -> mk_status_t {
             fid = MongrelKvFileIdentity{};
             stable = true;
             const size_t suf_len = std::strlen(suffix);
@@ -1011,12 +1054,18 @@ mk_status_t read_confined_bundle_streaming_with_id(
             std::memcpy(sidecar + prefix_len, suffix, suf_len + 1u);
             return read_confined_leaf_direct(dir_fd.get(), sidecar, max_b, /*optional=*/true,
                                              dst, found, /*compute_digests=*/false, ignored_crc, ignored_sha,
-                                             &fid, &stable);
+                                             &fid, &stable, sidecar_oversized);
         };
 
         bool raw_found = false;
         bool raw_stable = true;
-        st = try_sidecar(stem_len, ".raw", max_page_bytes, out_raw, raw_found, id.raw, raw_stable);
+        uint64_t raw_oversized = 0u;
+        st = try_sidecar(stem_len, ".raw", max_page_bytes, out_raw, raw_found, id.raw, raw_stable, &raw_oversized);
+        if (st == MK_ERR_SIZE_LIMIT && raw_oversized > 0u && out_limit_info != nullptr) {
+            out_limit_info->required_bytes = raw_oversized;
+            out_limit_info->limit_bytes = static_cast<uint64_t>(max_page_bytes);
+            out_limit_info->blob_exceeded = true;
+        }
         if (st == MK_OK) {
             all_stable = all_stable && raw_stable;
             id.raw_dir_index = raw_found ? dir_index : MongrelKvBundleFileIdentity::kNoDirIndex;
@@ -1032,11 +1081,11 @@ mk_status_t read_confined_bundle_streaming_with_id(
         bool manifest_stable = true;
         if (st == MK_OK) {
             st = try_sidecar(stem_len, ".manifest.json", MK_MAX_MANIFEST_BYTES,
-                             out_manifest, manifest_found, id.manifest, manifest_stable);
+                             out_manifest, manifest_found, id.manifest, manifest_stable, nullptr);
         }
         if (st == MK_OK && !manifest_found) {
             st = try_sidecar(leaf_len, ".manifest.json", MK_MAX_MANIFEST_BYTES,
-                             out_manifest, manifest_found, id.manifest, manifest_stable);
+                             out_manifest, manifest_found, id.manifest, manifest_stable, nullptr);
         }
         if (st == MK_OK) {
             all_stable = all_stable && manifest_stable;
@@ -1083,39 +1132,83 @@ mk_status_t read_confined_bundle_streaming(
         nullptr, nullptr);
 }
 
+bool mul_arr_u64(const uint64_t * vals, size_t n, uint64_t & out_v) noexcept {
+    uint64_t acc = 1u;
+    for (size_t k = 0; k < n; ++k) {
+        if (!mul_u64(acc, vals[k], acc)) return false;
+    }
+    out_v = acc;
+    return true;
+}
+
+mk_status_t resolve_fast_limits(
+    size_t max_blob_bytes, size_t max_decoded_bytes,
+    size_t & out_blob, size_t & out_decoded) noexcept {
+    if (max_blob_bytes > 0u) {
+        if (max_blob_bytes > MK_HARD_MAX_PAGE_BYTES) return MK_ERR_SIZE_LIMIT;
+        out_blob = max_blob_bytes;
+    } else if (const mk_status_t st = mk_resolve_max_page_bytes(&out_blob); st != MK_OK) {
+        return st;
+    }
+    if (max_decoded_bytes > 0u) {
+        if (max_decoded_bytes > MK_HARD_MAX_DECODED_BYTES) return MK_ERR_SIZE_LIMIT;
+        out_decoded = max_decoded_bytes;
+    } else if (const mk_status_t st = mk_resolve_max_decoded_bytes(&out_decoded); st != MK_OK) {
+        return st;
+    }
+    return MK_OK;
+}
+
 mk_status_t hybrid_kv_tensor_bytes(
-    uint8_t kv_type, uint32_t n_pos, uint32_t n_kv_heads, uint32_t head_dim, size_t & out) {
+    uint8_t kv_type, uint32_t n_pos, uint32_t n_kv_heads, uint32_t head_dim,
+    size_t max_blob_bytes, size_t & out) {
     if (head_dim == 0u) return MK_ERR_BAD_HEADER;
     size_t hb = 0u;
     if (kv_type == MK_HYBRID_KV_F16) {
         uint64_t f2[2] = {head_dim, 2u};
-        const mk_status_t st = checked_byte_len(f2, 2u, MK_MAX_PAGE_BYTES, hb);
+        const mk_status_t st = checked_byte_len(f2, 2u, MK_HARD_MAX_PAGE_BYTES, hb);
         if (st != MK_OK) return st;
     } else if (kv_type == MK_HYBRID_KV_Q8_0) {
         if ((head_dim % 32u) != 0u) return MK_ERR_BAD_HEADER;
         uint64_t f2[2] = {head_dim / 32u, 34u};
-        const mk_status_t st = checked_byte_len(f2, 2u, MK_MAX_PAGE_BYTES, hb);
+        const mk_status_t st = checked_byte_len(f2, 2u, MK_HARD_MAX_PAGE_BYTES, hb);
         if (st != MK_OK) return st;
     } else {
         return MK_ERR_BAD_QUANT;
     }
     uint64_t f3[3] = {n_pos, n_kv_heads, hb};
-    return checked_byte_len(f3, 3u, MK_MAX_PAGE_BYTES, out);
+    return checked_byte_len(f3, 3u, max_blob_bytes, out);
 }
 
 mk_status_t mhsp_validate_metadata_only(
     const uint8_t * data,
     size_t len,
     mk_hybrid_envelope_t & out_env,
-    uint32_t & out_n_pos) {
+    uint32_t & out_n_pos,
+    size_t max_blob_bytes,
+    size_t max_decoded_bytes,
+    MongrelKvLimitInfo * out_limit_info) {
     std::memset(&out_env, 0, sizeof(out_env));
     out_n_pos = 0u;
+    if (out_limit_info) *out_limit_info = MongrelKvLimitInfo{};
     if (!data) return MK_ERR_INVALID_ARG;
+
+    size_t eff_blob = 0u, eff_decoded = 0u;
+    mk_status_t st = resolve_fast_limits(max_blob_bytes, max_decoded_bytes, eff_blob, eff_decoded);
+    if (st != MK_OK) return st;
+    if (len > eff_blob) {
+        if (out_limit_info) {
+            out_limit_info->required_bytes = static_cast<uint64_t>(len);
+            out_limit_info->limit_bytes = static_cast<uint64_t>(eff_blob);
+            out_limit_info->blob_exceeded = true;
+        }
+        return MK_ERR_SIZE_LIMIT;
+    }
     if (len < 4u) return MK_ERR_TRUNCATED;
     if (std::memcmp(data, "MHSP", 4u) != 0) return MK_ERR_BAD_MAGIC;
 
     mk_hybrid_envelope_t env{};
-    mk_status_t st = mk_hybrid_envelope_decode(data, len, &env);
+    st = mk_hybrid_envelope_decode_bounded(data, len, eff_blob, &env);
     if (st != MK_OK) return st;
 
     const size_t fh_len = static_cast<size_t>(env.header_bytes) - MK_HYBRID_ENVELOPE_BYTES;
@@ -1162,13 +1255,14 @@ mk_status_t mhsp_validate_metadata_only(
     if ((h.n_layers > 0u && h.ple_index >= h.n_layers) || h.ple_ngram > 64u) return MK_ERR_BAD_HEADER;
     if (h.kv_type != MK_HYBRID_KV_F16 && h.kv_type != MK_HYBRID_KV_Q8_0) return MK_ERR_BAD_QUANT;
 
-    size_t kv_bytes = 0u, kv_el_pair = 0u, conv_el = 0u, state_el = 0u, ple_el = 0u, nextn_el = 0u, ring_el = 0u;
-    st = hybrid_kv_tensor_bytes(h.kv_type, env.n_pos, h.n_kv_heads, h.head_dim, kv_bytes);
+    size_t kv_bytes = 0u;
+    st = hybrid_kv_tensor_bytes(h.kv_type, env.n_pos, h.n_kv_heads, h.head_dim, eff_blob, kv_bytes);
     if (st != MK_OK) return st;
-    uint64_t f4[4] = {2u, env.n_pos, h.n_kv_heads, h.head_dim};
-    st = checked_byte_len(f4, 4u, MK_MAX_PAGE_BYTES / 4u, kv_el_pair);
-    if (st != MK_OK) return st;
-    const size_t kv_fp32_pair_bytes = kv_el_pair * 4u;
+
+    uint64_t kv_fp32_pair_bytes = 0u, conv_el_u64 = 0u, state_el_u64 = 0u;
+    uint64_t ple_el_u64 = 0u, nextn_el_u64 = 0u, ring_el_u64 = 0u;
+    uint64_t f4[4] = {8u, env.n_pos, h.n_kv_heads, h.head_dim};
+    if (!mul_arr_u64(f4, 4u, kv_fp32_pair_bytes)) return MK_ERR_OVERFLOW;
 
     uint64_t gdn_keys = 0u, gdn_vals = 0u, gdn_c = 0u;
     if (!mul_u64(h.gdn_nk, h.gdn_dk, gdn_keys) || !mul_u64(gdn_keys, 2u, gdn_keys) ||
@@ -1176,19 +1270,40 @@ mk_status_t mhsp_validate_metadata_only(
         return MK_ERR_OVERFLOW;
     }
     f4[0] = static_cast<uint64_t>(h.gdn_dconv - 1u); f4[1] = gdn_c;
-    if ((st = checked_byte_len(f4, 2u, MK_MAX_PAGE_BYTES, conv_el)) != MK_OK) return st;
+    if (!mul_arr_u64(f4, 2u, conv_el_u64)) return MK_ERR_OVERFLOW;
     f4[0] = h.gdn_nv; f4[1] = h.gdn_dk; f4[2] = h.gdn_dv;
-    if ((st = checked_byte_len(f4, 3u, MK_MAX_PAGE_BYTES, state_el)) != MK_OK) return st;
+    if (!mul_arr_u64(f4, 3u, state_el_u64)) return MK_ERR_OVERFLOW;
     f4[0] = static_cast<uint64_t>(h.ple_conv_k - 1u); f4[1] = h.ple_ngram; f4[2] = h.hc; f4[3] = h.hidden;
-    if ((st = checked_byte_len(f4, 4u, MK_MAX_PAGE_BYTES, ple_el)) != MK_OK) return st;
+    if (!mul_arr_u64(f4, 4u, ple_el_u64)) return MK_ERR_OVERFLOW;
     f4[0] = h.hc; f4[1] = h.hidden;
-    if ((st = checked_byte_len(f4, 2u, MK_MAX_PAGE_BYTES, nextn_el)) != MK_OK) return st;
+    if (!mul_arr_u64(f4, 2u, nextn_el_u64)) return MK_ERR_OVERFLOW;
     f4[0] = MK_MHSP_INDEXER_RING_ENTRIES; f4[1] = h.idx_hd;
-    if ((st = checked_byte_len(f4, 2u, MK_MAX_PAGE_BYTES, ring_el)) != MK_OK) return st;
+    if (!mul_arr_u64(f4, 2u, ring_el_u64)) return MK_ERR_OVERFLOW;
+
+    uint64_t ple_bytes_u64 = 0u, tok_hist_bytes_u64 = 0u, nextn_bytes_u64 = 0u;
+    if (!mul_u64(ple_el_u64, 4u, ple_bytes_u64) ||
+        !mul_u64(env.n_pos, 4u, tok_hist_bytes_u64) ||
+        !mul_u64(nextn_el_u64, 4u, nextn_bytes_u64)) {
+        return MK_ERR_OVERFLOW;
+    }
 
     uint64_t expected_rows_u64 = 0u;
-    if (!add_u64(h.n_layers, h.has_mtp, expected_rows_u64) ||
-        expected_rows_u64 > static_cast<uint64_t>(payload_len / MK_MHSP_LAYER_ROW_BYTES)) {
+    if (!add_u64(h.n_layers, h.has_mtp, expected_rows_u64)) return MK_ERR_OVERFLOW;
+    if (expected_rows_u64 > static_cast<uint64_t>(payload_len / MK_MHSP_LAYER_ROW_BYTES)) {
+        uint64_t min_dec = static_cast<uint64_t>(env.header_bytes);
+        const uint64_t kv_layers = static_cast<uint64_t>(h.n_qsa) + static_cast<uint64_t>(h.has_mtp);
+        uint64_t kv_min = 0u;
+        if ((kv_layers > 0u && !mul_u64(kv_layers, kv_fp32_pair_bytes, kv_min)) ||
+            !add_u64(min_dec, kv_min, min_dec) ||
+            !add_u64(min_dec, ple_bytes_u64, min_dec) ||
+            !add_u64(min_dec, tok_hist_bytes_u64, min_dec) ||
+            !add_u64(min_dec, nextn_bytes_u64, min_dec)) {
+            return MK_ERR_OVERFLOW;
+        }
+        if (min_dec > static_cast<uint64_t>(eff_decoded)) {
+            // Do not populate out_limit_info: row table is truncated so min_dec is only a lower bound.
+            return MK_ERR_SIZE_LIMIT;
+        }
         return MK_ERR_TRUNCATED;
     }
     const size_t expected_rows = static_cast<size_t>(expected_rows_u64);
@@ -1238,75 +1353,97 @@ mk_status_t mhsp_validate_metadata_only(
         return MK_ERR_BAD_HEADER;
     }
 
-    size_t ple_bytes = 0u, tok_hist_bytes = 0u, nextn_bytes = 0u;
-    f4[0] = ple_el; f4[1] = 4u;
-    if ((st = checked_byte_len(f4, 2u, MK_MAX_PAGE_BYTES, ple_bytes)) != MK_OK) return st;
-    f4[0] = env.n_pos; f4[1] = 4u;
-    if ((st = checked_byte_len(f4, 2u, MK_MAX_PAGE_BYTES, tok_hist_bytes)) != MK_OK) return st;
-    f4[0] = nextn_el; f4[1] = 4u;
-    if ((st = checked_byte_len(f4, 2u, MK_MAX_PAGE_BYTES, nextn_bytes)) != MK_OK) return st;
-
-    size_t wire_sb = 0u, fp32_sb = 0u, conv_b = 0u, ring_b = 0u;
+    size_t wire_sb = 0u, conv_b = 0u, ring_b = 0u;
+    uint64_t fp32_sb = 0u, conv_b_u64 = 0u, ring_b_u64 = 0u;
     bool have_gdn_sizes = false, have_conv_size = false, have_ring_size = false;
+    bool gdn_wire_overflow = false;
 
-    size_t expected_body = 0u, expanded_body = 0u, expanded_total = 0u;
+    uint64_t expected_body = 0u, expanded_body = 0u, expanded_total = 0u;
     for (size_t i = 0; i < expected_rows; ++i) {
         const uint8_t p = rows[i].presence;
         if ((p & MK_MHSP_PRESENCE_KV) != 0u) {
-            size_t kv_pair = 0u;
-            f4[0] = 2u; f4[1] = kv_bytes;
-            if ((st = checked_byte_len(f4, 2u, MK_MAX_PAGE_BYTES, kv_pair)) != MK_OK) return st;
-            if (!add_size(expected_body, kv_pair, expected_body) ||
-                !add_size(expanded_body, kv_fp32_pair_bytes, expanded_body)) return MK_ERR_OVERFLOW;
+            uint64_t kv_pair = 0u;
+            if (!mul_u64(2u, kv_bytes, kv_pair) ||
+                !add_u64(expected_body, kv_pair, expected_body) ||
+                !add_u64(expanded_body, kv_fp32_pair_bytes, expanded_body)) return MK_ERR_OVERFLOW;
         }
         if ((p & MK_MHSP_PRESENCE_INDEXER) != 0u) {
             if (!have_ring_size) {
-                f4[0] = ring_el; f4[1] = 4u;
-                if ((st = checked_byte_len(f4, 2u, MK_MAX_PAGE_BYTES, ring_b)) != MK_OK) return st;
+                if (!mul_u64(ring_el_u64, 4u, ring_b_u64)) return MK_ERR_OVERFLOW;
                 have_ring_size = true;
             }
-            size_t pooled_b = 0u;
+            uint64_t pooled_b = 0u;
             f4[0] = rows[i].n_pool; f4[1] = h.idx_hd; f4[2] = 4u;
-            if ((st = checked_byte_len(f4, 3u, MK_MAX_PAGE_BYTES, pooled_b)) != MK_OK) return st;
-            if (!add_size(expected_body, ring_b, expected_body) ||
-                !add_size(expected_body, pooled_b, expected_body) ||
-                !add_size(expanded_body, ring_b, expanded_body) ||
-                !add_size(expanded_body, pooled_b, expanded_body)) return MK_ERR_OVERFLOW;
+            if (!mul_arr_u64(f4, 3u, pooled_b)) return MK_ERR_OVERFLOW;
+            if (!add_u64(expected_body, ring_b_u64, expected_body) ||
+                !add_u64(expected_body, pooled_b, expected_body) ||
+                !add_u64(expanded_body, ring_b_u64, expanded_body) ||
+                !add_u64(expanded_body, pooled_b, expanded_body)) return MK_ERR_OVERFLOW;
         }
         if ((p & MK_MHSP_PRESENCE_CONV) != 0u) {
             if (!have_conv_size) {
-                f4[0] = conv_el; f4[1] = 4u;
-                if ((st = checked_byte_len(f4, 2u, MK_MAX_PAGE_BYTES, conv_b)) != MK_OK) return st;
+                if (!mul_u64(conv_el_u64, 4u, conv_b_u64)) return MK_ERR_OVERFLOW;
                 have_conv_size = true;
             }
-            if (!add_size(expected_body, conv_b, expected_body) ||
-                !add_size(expanded_body, conv_b, expanded_body)) return MK_ERR_OVERFLOW;
+            if (!add_u64(expected_body, conv_b_u64, expected_body) ||
+                !add_u64(expanded_body, conv_b_u64, expanded_body)) return MK_ERR_OVERFLOW;
         }
         if ((p & MK_MHSP_PRESENCE_GDN) != 0u) {
             if (!have_gdn_sizes) {
-                if ((st = mk_hybrid_recurrent_encoded_len(state_el, env.recurrent_quant, &wire_sb)) != MK_OK) {
-                    return st;
+                if (!mul_u64(state_el_u64, 4u, fp32_sb)) return MK_ERR_OVERFLOW;
+                if (state_el_u64 <= static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+                    const mk_status_t wst = mk_hybrid_recurrent_encoded_len(
+                        static_cast<size_t>(state_el_u64), env.recurrent_quant, &wire_sb);
+                    if (wst == MK_ERR_SIZE_LIMIT) {
+                        gdn_wire_overflow = true;
+                    } else if (wst != MK_OK) {
+                        return wst;
+                    }
+                } else {
+                    gdn_wire_overflow = true;
                 }
-                f4[0] = state_el; f4[1] = 4u;
-                if ((st = checked_byte_len(f4, 2u, MK_MAX_PAGE_BYTES, fp32_sb)) != MK_OK) return st;
                 have_gdn_sizes = true;
             }
-            if (!add_size(expected_body, wire_sb, expected_body) ||
-                !add_size(expanded_body, fp32_sb, expanded_body)) return MK_ERR_OVERFLOW;
+            if (!add_u64(expanded_body, fp32_sb, expanded_body)) return MK_ERR_OVERFLOW;
+            if (!gdn_wire_overflow && !add_u64(expected_body, wire_sb, expected_body)) return MK_ERR_OVERFLOW;
         }
     }
-    if (!add_size(expected_body, ple_bytes, expected_body) ||
-        !add_size(expected_body, tok_hist_bytes, expected_body) ||
-        !add_size(expected_body, nextn_bytes, expected_body)) return MK_ERR_OVERFLOW;
-    if (expected_body != (payload_len - pos)) {
-        return (expected_body > (payload_len - pos)) ? MK_ERR_TRUNCATED : MK_ERR_TRAILING_BYTES;
+    uint64_t row_table_b = 0u;
+    if (!mul_u64(static_cast<uint64_t>(expected_rows), MK_MHSP_LAYER_ROW_BYTES, row_table_b) ||
+        !add_u64(static_cast<uint64_t>(env.header_bytes), row_table_b, expanded_total) ||
+        !add_u64(expanded_total, expanded_body, expanded_total) ||
+        !add_u64(expanded_total, ple_bytes_u64, expanded_total) ||
+        !add_u64(expanded_total, tok_hist_bytes_u64, expanded_total) ||
+        !add_u64(expanded_total, nextn_bytes_u64, expanded_total)) return MK_ERR_OVERFLOW;
+    if (expanded_total > static_cast<uint64_t>(eff_decoded)) {
+        if (out_limit_info) {
+            out_limit_info->required_bytes = expanded_total;
+            out_limit_info->limit_bytes = static_cast<uint64_t>(eff_decoded);
+            out_limit_info->decoded_exceeded = true;
+        }
+        return MK_ERR_SIZE_LIMIT;
     }
-    if (!add_size(static_cast<size_t>(env.header_bytes), expected_rows * MK_MHSP_LAYER_ROW_BYTES, expanded_total) ||
-        !add_size(expanded_total, expanded_body, expanded_total) ||
-        !add_size(expanded_total, ple_bytes, expanded_total) ||
-        !add_size(expanded_total, tok_hist_bytes, expanded_total) ||
-        !add_size(expanded_total, nextn_bytes, expanded_total)) return MK_ERR_OVERFLOW;
-    if (expanded_total > MK_MAX_PAGE_BYTES) return MK_ERR_SIZE_LIMIT;
+    if (gdn_wire_overflow) return MK_ERR_SIZE_LIMIT;
+    if (!add_u64(expected_body, ple_bytes_u64, expected_body) ||
+        !add_u64(expected_body, tok_hist_bytes_u64, expected_body) ||
+        !add_u64(expected_body, nextn_bytes_u64, expected_body)) return MK_ERR_OVERFLOW;
+    if (expected_body != static_cast<uint64_t>(payload_len - pos)) {
+        return (expected_body > static_cast<uint64_t>(payload_len - pos)) ? MK_ERR_TRUNCATED : MK_ERR_TRAILING_BYTES;
+    }
+    const size_t max_sz = std::numeric_limits<size_t>::max();
+    if (ring_el_u64 > max_sz || conv_el_u64 > max_sz || state_el_u64 > max_sz ||
+        ple_el_u64 > max_sz || nextn_el_u64 > max_sz ||
+        ring_b_u64 > max_sz || conv_b_u64 > max_sz ||
+        ple_bytes_u64 > max_sz || tok_hist_bytes_u64 > max_sz || nextn_bytes_u64 > max_sz) {
+        return MK_ERR_OVERFLOW;
+    }
+    const size_t ring_el = static_cast<size_t>(ring_el_u64), conv_el = static_cast<size_t>(conv_el_u64);
+    const size_t state_el = static_cast<size_t>(state_el_u64), ple_el = static_cast<size_t>(ple_el_u64);
+    const size_t nextn_el = static_cast<size_t>(nextn_el_u64);
+    ring_b = static_cast<size_t>(ring_b_u64);
+    conv_b = static_cast<size_t>(conv_b_u64);
+    const size_t ple_bytes = static_cast<size_t>(ple_bytes_u64), tok_hist_bytes = static_cast<size_t>(tok_hist_bytes_u64);
+    const size_t nextn_bytes = static_cast<size_t>(nextn_bytes_u64);
 
     // Section 1: QSA / MTP KV in-place finiteness check (delegated to canonical <mongrelkv.h>, zero copies).
     for (size_t i = 0; i < expected_rows; ++i) {
@@ -1370,15 +1507,31 @@ mk_status_t chsp_validate_metadata_only(
     const uint8_t * data,
     size_t len,
     mk_hybrid_envelope_t & out_env,
-    uint32_t & out_n_pos) {
+    uint32_t & out_n_pos,
+    size_t max_blob_bytes,
+    size_t max_decoded_bytes,
+    MongrelKvLimitInfo * out_limit_info) {
     std::memset(&out_env, 0, sizeof(out_env));
     out_n_pos = 0u;
+    if (out_limit_info) *out_limit_info = MongrelKvLimitInfo{};
     if (!data) return MK_ERR_INVALID_ARG;
+
+    size_t eff_blob = 0u, eff_decoded = 0u;
+    mk_status_t st = resolve_fast_limits(max_blob_bytes, max_decoded_bytes, eff_blob, eff_decoded);
+    if (st != MK_OK) return st;
+    if (len > eff_blob) {
+        if (out_limit_info) {
+            out_limit_info->required_bytes = static_cast<uint64_t>(len);
+            out_limit_info->limit_bytes = static_cast<uint64_t>(eff_blob);
+            out_limit_info->blob_exceeded = true;
+        }
+        return MK_ERR_SIZE_LIMIT;
+    }
     if (len < 4u) return MK_ERR_TRUNCATED;
     if (std::memcmp(data, "CHSP", 4u) != 0) return MK_ERR_BAD_MAGIC;
 
     mk_hybrid_envelope_t env{};
-    mk_status_t st = mk_hybrid_envelope_decode(data, len, &env);
+    st = mk_hybrid_envelope_decode_bounded(data, len, eff_blob, &env);
     if (st != MK_OK) return st;
 
     const size_t fh_len = static_cast<size_t>(env.header_bytes) - MK_HYBRID_ENVELOPE_BYTES;
@@ -1441,48 +1594,61 @@ mk_status_t chsp_validate_metadata_only(
     }
     if (h.kv_type != MK_HYBRID_KV_F16 && h.kv_type != MK_HYBRID_KV_Q8_0) return MK_ERR_BAD_QUANT;
 
-    size_t attn_bytes = 0u, attn_el_pair = 0u, conv_el = 0u, ssm_el = 0u;
-    if ((st = hybrid_kv_tensor_bytes(h.kv_type, env.n_pos, h.n_kv_heads, h.head_dim, attn_bytes)) != MK_OK) return st;
-    uint64_t f4[4] = {2u, env.n_pos, h.n_kv_heads, h.head_dim};
-    if ((st = checked_byte_len(f4, 4u, MK_MAX_PAGE_BYTES / 4u, attn_el_pair)) != MK_OK) return st;
-    const size_t attn_fp32_pair_bytes = attn_el_pair * 4u;
+    size_t attn_bytes = 0u;
+    if ((st = hybrid_kv_tensor_bytes(h.kv_type, env.n_pos, h.n_kv_heads, h.head_dim, eff_blob, attn_bytes)) != MK_OK) return st;
+
+    uint64_t attn_fp32_pair_bytes = 0u, conv_el_u64 = 0u, ssm_el_u64 = 0u;
+    uint64_t f4[4] = {8u, env.n_pos, h.n_kv_heads, h.head_dim};
+    if (!mul_arr_u64(f4, 4u, attn_fp32_pair_bytes)) return MK_ERR_OVERFLOW;
 
     uint64_t groups = 0u, conv_dim = 0u;
     if (!mul_u64(h.ssm_n_groups, h.ssm_state_size, groups) || !mul_u64(groups, 2u, groups) ||
         !add_u64(h.ssm_inner_size, groups, conv_dim)) return MK_ERR_OVERFLOW;
     f4[0] = static_cast<uint64_t>(h.ssm_conv_kernel - 1u); f4[1] = conv_dim;
-    if ((st = checked_byte_len(f4, 2u, MK_MAX_PAGE_BYTES, conv_el)) != MK_OK) return st;
+    if (!mul_arr_u64(f4, 2u, conv_el_u64)) return MK_ERR_OVERFLOW;
     f4[0] = h.ssm_n_heads; f4[1] = h.ssm_head_dim; f4[2] = h.ssm_state_size;
-    if ((st = checked_byte_len(f4, 3u, MK_MAX_PAGE_BYTES, ssm_el)) != MK_OK) return st;
+    if (!mul_arr_u64(f4, 3u, ssm_el_u64)) return MK_ERR_OVERFLOW;
+
+    // Full-page expanded FP32 accounting BEFORE policy rejection or wire-truncation short-circuit.
+    uint64_t exp_mamba_el = 0u, exp_mamba_layer = 0u, exp_total_mamba = 0u;
+    uint64_t exp_total_attn = 0u, last_hidden_u64 = 0u, exp_total = 0u;
+    if (!add_u64(conv_el_u64, ssm_el_u64, exp_mamba_el) ||
+        !mul_u64(exp_mamba_el, 4u, exp_mamba_layer) ||
+        !mul_u64(h.n_mamba, exp_mamba_layer, exp_total_mamba) ||
+        !mul_u64(h.n_attn, attn_fp32_pair_bytes, exp_total_attn) ||
+        !mul_u64(h.hidden, 4u, last_hidden_u64) ||
+        !add_u64(static_cast<uint64_t>(env.header_bytes), exp_total_mamba, exp_total) ||
+        !add_u64(exp_total, exp_total_attn, exp_total) ||
+        !add_u64(exp_total, last_hidden_u64, exp_total)) return MK_ERR_OVERFLOW;
+    if (exp_total > static_cast<uint64_t>(eff_decoded)) {
+        if (out_limit_info) {
+            out_limit_info->required_bytes = exp_total;
+            out_limit_info->limit_bytes = static_cast<uint64_t>(eff_decoded);
+            out_limit_info->decoded_exceeded = true;
+        }
+        return MK_ERR_SIZE_LIMIT;
+    }
+    const size_t max_sz = std::numeric_limits<size_t>::max();
+    if (conv_el_u64 > max_sz || ssm_el_u64 > max_sz) return MK_ERR_OVERFLOW;
+    const size_t conv_el = static_cast<size_t>(conv_el_u64);
+    const size_t ssm_el = static_cast<size_t>(ssm_el_u64);
 
     size_t conv_bytes = 0u, ssm_bytes = 0u, mamba_layer_b = 0u;
     size_t total_mamba = 0u, total_attn = 0u, last_hidden_b = 0u, exp_payload = 0u;
     f4[0] = conv_el; f4[1] = 4u;
-    if ((st = checked_byte_len(f4, 2u, MK_MAX_PAGE_BYTES, conv_bytes)) != MK_OK) return st;
+    if ((st = checked_byte_len(f4, 2u, eff_blob, conv_bytes)) != MK_OK) return st;
     if ((st = mk_hybrid_recurrent_encoded_len(ssm_el, env.recurrent_quant, &ssm_bytes)) != MK_OK) return st;
+    if (ssm_bytes > eff_blob) return MK_ERR_SIZE_LIMIT;
     if (!add_size(conv_bytes, ssm_bytes, mamba_layer_b)) return MK_ERR_OVERFLOW;
     f4[0] = h.n_mamba; f4[1] = mamba_layer_b;
-    if ((st = checked_byte_len(f4, 2u, MK_MAX_PAGE_BYTES, total_mamba)) != MK_OK) return st;
+    if ((st = checked_byte_len(f4, 2u, eff_blob, total_mamba)) != MK_OK) return st;
     f4[0] = h.n_attn; f4[1] = 2u; f4[2] = attn_bytes;
-    if ((st = checked_byte_len(f4, 3u, MK_MAX_PAGE_BYTES, total_attn)) != MK_OK) return st;
+    if ((st = checked_byte_len(f4, 3u, eff_blob, total_attn)) != MK_OK) return st;
     f4[0] = h.hidden; f4[1] = 4u;
-    if ((st = checked_byte_len(f4, 2u, MK_MAX_PAGE_BYTES, last_hidden_b)) != MK_OK) return st;
+    if ((st = checked_byte_len(f4, 2u, eff_blob, last_hidden_b)) != MK_OK) return st;
     if (!add_size(total_mamba, total_attn, exp_payload) ||
         !add_size(exp_payload, last_hidden_b, exp_payload)) return MK_ERR_OVERFLOW;
     if (exp_payload != payload_len) return (exp_payload > payload_len) ? MK_ERR_TRUNCATED : MK_ERR_TRAILING_BYTES;
-
-    size_t exp_mamba_el = 0u, exp_mamba_layer = 0u, exp_total_mamba = 0u, exp_total_attn = 0u, exp_total = 0u;
-    if (!add_size(conv_el, ssm_el, exp_mamba_el)) return MK_ERR_OVERFLOW;
-    f4[0] = exp_mamba_el; f4[1] = 4u;
-    if ((st = checked_byte_len(f4, 2u, MK_MAX_PAGE_BYTES, exp_mamba_layer)) != MK_OK) return st;
-    f4[0] = h.n_mamba; f4[1] = exp_mamba_layer;
-    if ((st = checked_byte_len(f4, 2u, MK_MAX_PAGE_BYTES, exp_total_mamba)) != MK_OK) return st;
-    f4[0] = h.n_attn; f4[1] = attn_fp32_pair_bytes;
-    if ((st = checked_byte_len(f4, 2u, MK_MAX_PAGE_BYTES, exp_total_attn)) != MK_OK) return st;
-    if (!add_size(static_cast<size_t>(env.header_bytes), exp_total_mamba, exp_total) ||
-        !add_size(exp_total, exp_total_attn, exp_total) ||
-        !add_size(exp_total, last_hidden_b, exp_total)) return MK_ERR_OVERFLOW;
-    if (exp_total > MK_MAX_PAGE_BYTES) return MK_ERR_SIZE_LIMIT;
 
     // Validate all wire sections in-place with zero FP32 dequant/alloc.
     size_t pos = 0u;

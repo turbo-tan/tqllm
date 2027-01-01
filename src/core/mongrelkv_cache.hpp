@@ -221,6 +221,8 @@ bool mongrelkv_stat_confined_bundle_identity(
     MongrelKvBundleFileIdentity & out_id);
 
 // Compute canonical SHA-256 digests of MongrelKvConfig security policy and allowlist dirs.
+std::array<uint8_t, kMongrelKvSha256Bytes> mongrelkv_policy_digest(
+    const MongrelKvConfig & cfg, const MongrelKvResolvedLimits & limits);
 std::array<uint8_t, kMongrelKvSha256Bytes> mongrelkv_policy_digest(const MongrelKvConfig & cfg);
 std::array<uint8_t, kMongrelKvSha256Bytes> mongrelkv_allowed_dirs_digest(const std::vector<std::string> & dirs);
 

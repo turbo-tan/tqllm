@@ -21,6 +21,7 @@
 #include <mutex>
 #include <optional>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -232,6 +233,16 @@ inline bool mongrelkv_prepare_single_slot(
 #endif
 }
 
+inline void parse_mongrelkv_max_page_bytes_cli(const std::string & raw, tqllm::MongrelKvConfig & mk) {
+    size_t parsed = 0u;
+    const auto err = tqllm::parse_mongrelkv_byte_limit(
+        raw.c_str(), "--mongrel-kv-max-page-bytes",
+        tqllm::kMongrelKvMaxPageBytes, tqllm::kMongrelKvHardMaxPageBytes, parsed);
+    if (!err.ok()) throw std::invalid_argument(err.message);
+    mk.max_page_bytes = parsed;
+    mk.has_explicit_max_page_bytes = true;
+}
+
 // Bounded, tenant-isolated in-memory resident page cache for /v1/mongrelkv/pages.
 class MongrelKvPageStore {
 public:
@@ -295,11 +306,21 @@ public:
         if (!valid_tenant(tenant_id)) {
             return "mongrel_kv_invalid: invalid tenant_id";
         }
-        if (wire_bytes.empty() || wire_bytes.size() > kMaxTotalBytes) {
-            return "mongrel_kv_invalid: page payload empty or exceeds 256 MiB ceiling";
+        if (wire_bytes.empty()) {
+            return "mongrel_kv_invalid: page payload must not be empty";
+        }
+        tqllm::MongrelKvResolvedLimits limits{};
+        if (const auto lerr = tqllm::mongrelkv_resolve_effective_limits(cfg, limits); !lerr.ok()) {
+            return lerr.code + ": " + lerr.message;
+        }
+        // Fail in O(1) before hashing/verifying when payload fits inline limit yet exceeds the
+        // fixed resident store budget (preserving exact inline-cap hints when > limits.inline_bytes).
+        if (wire_bytes.size() <= limits.inline_bytes && wire_bytes.size() > kMaxTotalBytes) {
+            return "mongrel_kv_invalid: page payload exceeds " +
+                   std::to_string(kMaxTotalBytes) + "-byte resident store budget";
         }
 
-        // Verify page magic & format compatibility using canonical load_and_verify_mongrel_kv (zero copy).
+        // Verify page magic, limits, & format compatibility using canonical load_and_verify_mongrel_kv (zero copy).
         auto shared_wire = std::make_shared<const std::vector<uint8_t>>(std::move(wire_bytes));
         tqllm::MongrelKvLoadRequest vreq;
         vreq.has_inline_page = true;
@@ -415,7 +436,20 @@ inline std::string mongrelkv_props_json(const ModelT & model, const tqllm::Mongr
     out += ",\"mongrel_kv_enabled\":"; out += enabled ? "true" : "false";
     out += ",\"mongrel_kv_page_cache\":"; out += (active && cfg.allow_inline_pages) ? "true" : "false";
     out += ",\"mongrel_kv_export\":"; out += (active && cfg.allow_export) ? "true" : "false";
-    out += ",\"mongrel_kv_max_page_bytes\":" + std::to_string(std::min(cfg.max_page_bytes, tqllm::kMongrelKvMaxPageBytes));
+    size_t eff_disk = std::min(cfg.max_page_bytes, tqllm::kMongrelKvHardMaxPageBytes);
+    size_t eff_inline = std::min(cfg.max_inline_bytes, tqllm::kMongrelKvHardMaxPageBytes);
+    size_t eff_decoded = std::min(cfg.max_decoded_bytes, tqllm::kMongrelKvHardMaxDecodedBytes);
+    if (enabled) {
+        tqllm::MongrelKvResolvedLimits limits{};
+        if (tqllm::mongrelkv_resolve_effective_limits(cfg, limits).ok()) {
+            eff_disk = limits.disk_bytes;
+            eff_inline = limits.inline_bytes;
+            eff_decoded = limits.decoded_bytes;
+        }
+    }
+    out += ",\"mongrel_kv_max_page_bytes\":" + std::to_string(eff_disk);
+    out += ",\"mongrel_kv_max_inline_bytes\":" + std::to_string(eff_inline);
+    out += ",\"mongrel_kv_max_decoded_bytes\":" + std::to_string(eff_decoded);
     out += ",\"mongrel_kv_format\":\""; out += active ? caps.format : ""; out += "\"";
     out += ",\"mongrel_kv_attn_layers\":[";
     if (active) {
@@ -599,9 +633,14 @@ inline bool mongrelkv_finalize_request(
             req.error = "mongrel_kv_disabled: inline MongrelKV payloads are disabled by policy";
             return false;
         }
-        const size_t limit = std::min(mk_cfg.max_inline_bytes, tqllm::kMongrelKvMaxPageBytes);
+        tqllm::MongrelKvResolvedLimits limits{};
+        if (const auto lerr = tqllm::mongrelkv_resolve_effective_limits(mk_cfg, limits); !lerr.ok()) {
+            req.error = lerr.code + ": " + lerr.message;
+            return false;
+        }
         auto decoded = std::make_shared<std::vector<uint8_t>>();
-        const auto derr = tqllm::mongrelkv_base64_decode_bounded(pb->str, limit, *decoded);
+        const auto derr = tqllm::mongrelkv_base64_decode_bounded(
+            pb->str, limits.inline_bytes, *decoded, limits.inline_source);
         if (!derr.ok()) {
             req.error = derr.code + ": " + derr.message;
             return false;
@@ -643,8 +682,13 @@ inline bool mongrelkv_finalize_request(
             req.error = "mongrel_kv_invalid: mongrel_kv.raw_base64 must be a string";
             return false;
         }
+        tqllm::MongrelKvResolvedLimits limits{};
+        if (const auto lerr = tqllm::mongrelkv_resolve_effective_limits(mk_cfg, limits); !lerr.ok()) {
+            req.error = lerr.code + ": " + lerr.message;
+            return false;
+        }
         const auto derr = tqllm::mongrelkv_base64_decode_bounded(
-            rb->str, tqllm::kMongrelKvMaxPageBytes, mk_req.inline_raw_bytes);
+            rb->str, limits.inline_bytes, mk_req.inline_raw_bytes, limits.inline_source);
         if (!derr.ok()) {
             req.error = derr.code + ": " + derr.message;
             return false;
@@ -728,11 +772,46 @@ inline std::string mongrelkv_write_confined_page(
     const std::string & allowed_dir,
     const std::string & filename,
     const std::vector<uint8_t> & bytes,
-    tqllm::MongrelKvHostCache * host_cache = nullptr) {
+    tqllm::MongrelKvHostCache * host_cache = nullptr,
+    size_t max_bytes = 0u,
+    tqllm::MongrelKvLimitSource limit_source = tqllm::MongrelKvLimitSource::ConfigDisk) {
     if (!mongrelkv_valid_export_filename(filename)) {
         return "mongrel_kv_invalid: output_path must be a simple filename (alphanumeric, '_', '-', '.')";
     }
     if (bytes.empty()) return "mongrel_kv_invalid: exported page is empty";
+    size_t eff_max = 0u;
+    bool env_used = false;
+    if (const auto lerr = tqllm::mongrelkv_resolve_max_blob_bytes(eff_max, &env_used); !lerr.ok()) {
+        return lerr.code + ": " + lerr.message;
+    }
+    tqllm::MongrelKvLimitSource eff_source = env_used ? tqllm::MongrelKvLimitSource::Env
+                                                      : tqllm::MongrelKvLimitSource::Default;
+    if (max_bytes > 0u) {
+        if (max_bytes > tqllm::kMongrelKvHardMaxPageBytes) {
+            return "mongrel_kv_invalid: --mongrel-kv-max-page-bytes must be between 1 and " +
+                   std::to_string(tqllm::kMongrelKvHardMaxPageBytes);
+        }
+        eff_max = max_bytes;
+        eff_source = limit_source;
+    }
+    if (bytes.size() > eff_max) {
+        std::string msg = "mongrel_kv_security_error: MongrelKV disk wire blob size " +
+                          std::to_string(bytes.size()) + " exceeds " + std::to_string(eff_max) + " bytes";
+        if (bytes.size() > tqllm::kMongrelKvHardMaxPageBytes) {
+            msg += " (exceeds hard maximum " + std::to_string(tqllm::kMongrelKvHardMaxPageBytes) +
+                   " bytes; increasing the configurable limit cannot help)";
+        } else if (eff_source == tqllm::MongrelKvLimitSource::ConfigDisk) {
+            msg += " (set --mongrel-kv-max-page-bytes to at least " + std::to_string(bytes.size()) + ")";
+        } else if (eff_source == tqllm::MongrelKvLimitSource::ConfigInline) {
+            msg += " (set max_inline_bytes to at least " + std::to_string(bytes.size()) + ")";
+        } else if (eff_source == tqllm::MongrelKvLimitSource::Env ||
+                   eff_source == tqllm::MongrelKvLimitSource::Default) {
+            msg += " (set MONGRELKV_MAX_BLOB_BYTES to at least " + std::to_string(bytes.size()) + ")";
+        } else {
+            msg += " (raise the configured blob ceiling to at least " + std::to_string(bytes.size()) + ")";
+        }
+        return msg;
+    }
 #if !defined(_WIN32)
     struct stat st_root{};
     if (::lstat(allowed_dir.c_str(), &st_root) != 0 || !S_ISDIR(st_root.st_mode)) {
@@ -876,6 +955,12 @@ inline std::string mongrelkv_parse_export_request(
     } else if (!mk_cfg.allow_inline_pages) {
         return "mongrel_kv_disabled: handle export requires --allow-mongrel-kv-inline";
     }
+    tqllm::MongrelKvResolvedLimits resolved_limits{};
+    if (const auto lerr = tqllm::mongrelkv_resolve_effective_limits(mk_cfg, resolved_limits); !lerr.ok()) {
+        return lerr.code + ": " + lerr.message;
+    }
+    out.opts.inline_target = !to_disk;
+    out.opts.limits = resolved_limits;
 
     const auto * pids = root.get("prompt_ids");
     const auto * ptxt = root.get("prompt");

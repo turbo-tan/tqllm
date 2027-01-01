@@ -246,9 +246,9 @@ Opt-in fail-closed hydration and export of Mindfall MongrelKV pages (`MKKV` v1/v
 | Option | Default | What it does |
 |---|---|---|
 | `--enable-mongrel-kv-dir DIR` | off | allow confined disk loading of `.mkkv`/`.mhsp`/`.chsp` pages and sidecars under `DIR` (`openat(O_NOFOLLOW \| O_DIRECTORY \| O_CLOEXEC)`); repeatable |
-| `--allow-mongrel-kv-inline` | off | opt-in support for inline base64 `page_base64` payloads and `/v1/mongrelkv/pages` handles (unsigned client `manifest_json` still rejected without an HMAC key) |
+| `--allow-mongrel-kv-inline` | off | opt-in support for inline base64 `page_base64` payloads (default 1 GiB on 64-bit / 256 MiB on 32-bit) and `/v1/mongrelkv/pages` resident handles (1 GiB total resident store budget on 64-bit / 256 MiB on 32-bit; unsigned client `manifest_json` still rejected without an HMAC key) |
 | `--allow-mongrel-kv-export` | off | opt-in support for `POST /v1/mongrelkv/export` writing confined page files into the first `--enable-mongrel-kv-dir` |
-| `--mongrel-kv-max-page-bytes N` | `2147483648` (2 GiB on 64-bit) | maximum byte ceiling for disk pages loaded from `--enable-mongrel-kv-dir` (allows long documents up to 64K global-only tokens on Gemma 4 E4B) |
+| `--mongrel-kv-max-page-bytes N` | `2147483648` (2 GiB disk / 1 GiB inline on 64-bit; 256 MiB on 32-bit; hard max 4 GiB / 256 MiB) | strict base-10 maximum wire byte ceiling for disk pages loaded from `--enable-mongrel-kv-dir` (takes precedence over `MONGRELKV_MAX_BLOB_BYTES`, even when set equal to the default). Expanded FP32 accounting uses a separate 4 GiB default / 16 GiB hard max on 64-bit (1 GiB on 32-bit) overridable via `MONGRELKV_MAX_DECODED_BYTES`; malformed or out-of-range env values always fail closed |
 | `--mongrel-kv-hmac-key-file FILE` | | read the manifest HMAC-SHA256 key from a `0600`/`0400` regular file opened with `O_NOFOLLOW` (mutually exclusive with `TQLLM_MONGREL_KV_HMAC_KEY`) |
 | `--mongrel-kv-base-fingerprint PATH` | | pin `vo_basis_sha256` and `is_oscar_rv_folded` from `mindfall_base_fingerprint.json` |
 | `--mongrel-kv-system-prompt-sha256 HEX` | | pin the expected lowercase 64-hex SHA-256 of the effective system prompt |

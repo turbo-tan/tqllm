@@ -3,6 +3,7 @@
 #endif
 
 #include "mongrelkv_fast.hpp"
+#include "env_flags.hpp"
 
 #include <algorithm>
 #include <array>
@@ -447,6 +448,7 @@ mk_status_t mkkv_quant_from_v2_u8(uint8_t v, mk_mkkv_quant_t & out) noexcept {
 
 mk_status_t mkkv_expected_layer_lens(
     mk_mkkv_quant_t quant, uint32_t n_tokens, uint16_t n_kv_heads, uint16_t head_dim,
+    size_t max_blob_bytes,
     size_t & out_n_el, size_t & out_data_len, size_t & out_scales_len) noexcept {
     uint64_t tmp = 0u, n_el = 0u;
     if (n_tokens == 0u || n_kv_heads == 0u || head_dim == 0u) {
@@ -460,7 +462,7 @@ mk_status_t mkkv_expected_layer_lens(
     out_n_el = static_cast<size_t>(n_el);
     if (quant == MK_MKKV_QUANT_BF16) {
         uint64_t dlen = 0u;
-        if (!mul_u64(n_el, 2u, dlen) || dlen > static_cast<uint64_t>(MK_MAX_PAGE_BYTES)) {
+        if (!mul_u64(n_el, 2u, dlen) || dlen > static_cast<uint64_t>(max_blob_bytes)) {
             return MK_ERR_SIZE_LIMIT;
         }
         out_data_len = static_cast<size_t>(dlen);
@@ -473,8 +475,8 @@ mk_status_t mkkv_expected_layer_lens(
     if (quant == MK_MKKV_QUANT_INT8_G32) {
         uint64_t slen = 0u;
         if (!mul_u64(n_el / 32u, 2u, slen) ||
-            n_el > static_cast<uint64_t>(MK_MAX_PAGE_BYTES) ||
-            slen > static_cast<uint64_t>(MK_MAX_PAGE_BYTES)) {
+            n_el > static_cast<uint64_t>(max_blob_bytes) ||
+            slen > static_cast<uint64_t>(max_blob_bytes)) {
             return MK_ERR_SIZE_LIMIT;
         }
         out_data_len = static_cast<size_t>(n_el);
@@ -488,8 +490,8 @@ mk_status_t mkkv_expected_layer_lens(
             return MK_ERR_BAD_HEADER;
         }
         if (!mul_u64(n_el / 32u, 2u, slen) ||
-            dlen > static_cast<uint64_t>(MK_MAX_PAGE_BYTES) ||
-            slen > static_cast<uint64_t>(MK_MAX_PAGE_BYTES)) {
+            dlen > static_cast<uint64_t>(max_blob_bytes) ||
+            slen > static_cast<uint64_t>(max_blob_bytes)) {
             return MK_ERR_SIZE_LIMIT;
         }
         out_data_len = static_cast<size_t>(dlen);
@@ -1111,10 +1113,33 @@ void crc32_and_sha256(
 }
 
 mk_status_t mkkv_parse_headers(
-    const uint8_t * data, size_t len, int strict_bolt_geometry, MkkvParsedPage & out) {
+    const uint8_t * data, size_t len, int strict_bolt_geometry, MkkvParsedPage & out,
+    size_t max_blob_bytes, size_t max_decoded_bytes, MongrelKvLimitInfo * out_limit_info) {
     out = MkkvParsedPage{};
+    if (out_limit_info) *out_limit_info = MongrelKvLimitInfo{};
     if (!data) return MK_ERR_INVALID_ARG;
-    if (len > MK_MAX_PAGE_BYTES) return MK_ERR_SIZE_LIMIT;
+
+    size_t eff_blob = 0u;
+    size_t eff_decoded = 0u;
+    if (const mk_status_t lst = mk_resolve_max_page_bytes(&eff_blob); lst != MK_OK) return lst;
+    if (const mk_status_t lst = mk_resolve_max_decoded_bytes(&eff_decoded); lst != MK_OK) return lst;
+    if (max_blob_bytes > 0u) {
+        if (max_blob_bytes > MK_HARD_MAX_PAGE_BYTES) return MK_ERR_SIZE_LIMIT;
+        eff_blob = max_blob_bytes;
+    }
+    if (max_decoded_bytes > 0u) {
+        if (max_decoded_bytes > MK_HARD_MAX_DECODED_BYTES) return MK_ERR_SIZE_LIMIT;
+        eff_decoded = max_decoded_bytes;
+    }
+
+    if (len > eff_blob) {
+        if (out_limit_info) {
+            out_limit_info->required_bytes = static_cast<uint64_t>(len);
+            out_limit_info->limit_bytes = static_cast<uint64_t>(eff_blob);
+            out_limit_info->blob_exceeded = true;
+        }
+        return MK_ERR_SIZE_LIMIT;
+    }
     if (len < MK_MKKV_HEADER_BYTES) return MK_ERR_TRUNCATED;
     if (std::memcmp(data, "MKKV", 4u) != 0) return MK_ERR_BAD_MAGIC;
 
@@ -1177,10 +1202,22 @@ mk_status_t mkkv_parse_headers(
                                   ? MK_MKKV_V1_LAYER_DESC_BYTES
                                   : MK_MKKV_V2_LAYER_DESC_BYTES;
 
+    auto fail_truncated_or_limit = [&]() -> mk_status_t {
+        if (expanded_fp32_bytes > static_cast<uint64_t>(eff_decoded)) {
+            if (out_limit_info) {
+                out_limit_info->required_bytes = expanded_fp32_bytes;
+                out_limit_info->limit_bytes = static_cast<uint64_t>(eff_decoded);
+                out_limit_info->decoded_exceeded = true;
+            }
+            return MK_ERR_SIZE_LIMIT;
+        }
+        return MK_ERR_TRUNCATED;
+    };
+
     uint16_t prev_lid = 0u;
     for (size_t i = 0; i < exp_count; ++i) {
         size_t desc_end = 0u;
-        if (!add_size(pos, desc_bytes, desc_end) || desc_end > len) return MK_ERR_TRUNCATED;
+        if (!add_size(pos, desc_bytes, desc_end) || desc_end > len) return fail_truncated_or_limit();
         const uint8_t * d = data + pos;
         pos = desc_end;
 
@@ -1223,7 +1260,7 @@ mk_status_t mkkv_parse_headers(
         }
 
         size_t n_el = 0u, exp_dlen = 0u, exp_slen = 0u;
-        st = mkkv_expected_layer_lens(lq, n_tokens, n_kv_heads, head_dim, n_el, exp_dlen, exp_slen);
+        st = mkkv_expected_layer_lens(lq, n_tokens, n_kv_heads, head_dim, eff_blob, n_el, exp_dlen, exp_slen);
         if (st != MK_OK) return st;
         if (static_cast<size_t>(k_len) != exp_dlen || static_cast<size_t>(v_len) != exp_dlen ||
             static_cast<size_t>(ks_len) != exp_slen || static_cast<size_t>(vs_len) != exp_slen) {
@@ -1232,9 +1269,8 @@ mk_status_t mkkv_parse_headers(
 
         uint64_t layer_fp32 = 0u;
         if (!mul_u64(static_cast<uint64_t>(n_el), 8u, layer_fp32) ||
-            !add_u64(expanded_fp32_bytes, layer_fp32, expanded_fp32_bytes) ||
-            expanded_fp32_bytes > static_cast<uint64_t>(MK_MAX_PAGE_BYTES)) {
-            return MK_ERR_SIZE_LIMIT;
+            !add_u64(expanded_fp32_bytes, layer_fp32, expanded_fp32_bytes)) {
+            return MK_ERR_OVERFLOW;
         }
 
         auto & lv = layers[i];
@@ -1245,27 +1281,35 @@ mk_status_t mkkv_parse_headers(
         lv.n_elems = n_el;
 
         size_t end_off = 0u;
-        if (!add_size(pos, exp_dlen, end_off) || end_off > len) return MK_ERR_TRUNCATED;
+        if (!add_size(pos, exp_dlen, end_off) || end_off > len) return fail_truncated_or_limit();
         lv.k_data = data + pos;
         lv.k_data_len = exp_dlen;
         pos = end_off;
 
-        if (!add_size(pos, exp_dlen, end_off) || end_off > len) return MK_ERR_TRUNCATED;
+        if (!add_size(pos, exp_dlen, end_off) || end_off > len) return fail_truncated_or_limit();
         lv.v_data = data + pos;
         lv.v_data_len = exp_dlen;
         pos = end_off;
 
-        if (!add_size(pos, exp_slen, end_off) || end_off > len) return MK_ERR_TRUNCATED;
+        if (!add_size(pos, exp_slen, end_off) || end_off > len) return fail_truncated_or_limit();
         lv.k_scales_f16 = (exp_slen > 0u) ? (data + pos) : nullptr;
         lv.k_scales_len = exp_slen;
         pos = end_off;
 
-        if (!add_size(pos, exp_slen, end_off) || end_off > len) return MK_ERR_TRUNCATED;
+        if (!add_size(pos, exp_slen, end_off) || end_off > len) return fail_truncated_or_limit();
         lv.v_scales_f16 = (exp_slen > 0u) ? (data + pos) : nullptr;
         lv.v_scales_len = exp_slen;
         pos = end_off;
     }
 
+    if (expanded_fp32_bytes > static_cast<uint64_t>(eff_decoded)) {
+        if (out_limit_info) {
+            out_limit_info->required_bytes = expanded_fp32_bytes;
+            out_limit_info->limit_bytes = static_cast<uint64_t>(eff_decoded);
+            out_limit_info->decoded_exceeded = true;
+        }
+        return MK_ERR_SIZE_LIMIT;
+    }
     if (pos != len) return MK_ERR_TRAILING_BYTES;
 
     out.version = version;
@@ -1314,8 +1358,10 @@ mk_status_t mkkv_validate_finite_tensor(
 }
 
 mk_status_t mkkv_parse_and_validate(
-    const uint8_t * data, size_t len, int strict_bolt_geometry, MkkvParsedPage & out) {
-    mk_status_t st = mkkv_parse_headers(data, len, strict_bolt_geometry, out);
+    const uint8_t * data, size_t len, int strict_bolt_geometry, MkkvParsedPage & out,
+    size_t max_blob_bytes, size_t max_decoded_bytes, MongrelKvLimitInfo * out_limit_info) {
+    mk_status_t st = mkkv_parse_headers(
+        data, len, strict_bolt_geometry, out, max_blob_bytes, max_decoded_bytes, out_limit_info);
     if (st != MK_OK) return st;
 
     const size_t n_planes = out.layers.size() * 2u;
@@ -1600,7 +1646,7 @@ mk_status_t hybrid_kv_dequant_to_bf16(
     if (n_elems > 0u && !out_bf16) return MK_ERR_INVALID_ARG;
     if (kv_type == MK_HYBRID_KV_F16) {
         uint64_t exp_bytes = 0u;
-        if (!mul_u64(n_el64, 2u, exp_bytes) || exp_bytes > static_cast<uint64_t>(MK_MAX_PAGE_BYTES)) {
+        if (!mul_u64(n_el64, 2u, exp_bytes) || exp_bytes > static_cast<uint64_t>(MK_HARD_MAX_PAGE_BYTES)) {
             return MK_ERR_SIZE_LIMIT;
         }
         if (data_len != static_cast<size_t>(exp_bytes)) return MK_ERR_BAD_HEADER;
@@ -1619,7 +1665,7 @@ mk_status_t hybrid_kv_dequant_to_bf16(
         const size_t n_blocks = n_elems / 32u;
         uint64_t exp_bytes = 0u;
         if (!mul_u64(static_cast<uint64_t>(n_blocks), 34u, exp_bytes) ||
-            exp_bytes > static_cast<uint64_t>(MK_MAX_PAGE_BYTES)) {
+            exp_bytes > static_cast<uint64_t>(MK_HARD_MAX_PAGE_BYTES)) {
             return MK_ERR_SIZE_LIMIT;
         }
         if (data_len != static_cast<size_t>(exp_bytes)) return MK_ERR_BAD_HEADER;
@@ -1636,4 +1682,235 @@ mk_status_t hybrid_kv_dequant_to_bf16(
     return MK_ERR_BAD_QUANT;
 }
 
+MongrelKvError format_limit_error(
+    const char * fmt_label,
+    const MongrelKvLimitInfo & info,
+    mk_status_t st,
+    const std::string & fallback_ctx) {
+    if (st == MK_ERR_SIZE_LIMIT && info.decoded_exceeded) {
+        std::string msg = std::string(fmt_label) + " decoded FP32 size " + std::to_string(info.required_bytes) +
+                          " exceeds " + std::to_string(info.limit_bytes) + " bytes";
+        if (info.required_bytes > static_cast<uint64_t>(kMongrelKvHardMaxDecodedBytes)) {
+            msg += " (exceeds hard maximum " + std::to_string(kMongrelKvHardMaxDecodedBytes) +
+                   " bytes; increasing the configurable limit cannot help)";
+        } else if (info.source == MongrelKvLimitSource::ConfigDecoded) {
+            msg += " (set max_decoded_bytes to at least " + std::to_string(info.required_bytes) + ")";
+        } else {
+            msg += " (set MONGRELKV_MAX_DECODED_BYTES to at least " + std::to_string(info.required_bytes) + ")";
+        }
+        return MongrelKvError::make(MongrelKvErrorKind::Security, "mongrel_kv_security_error", std::move(msg));
+    }
+    if (st == MK_ERR_SIZE_LIMIT && info.blob_exceeded) {
+        std::string msg = std::string(fmt_label) + " wire blob size " + std::to_string(info.required_bytes) +
+                          " exceeds " + std::to_string(info.limit_bytes) + " bytes";
+        if (info.required_bytes > static_cast<uint64_t>(kMongrelKvHardMaxPageBytes)) {
+            msg += " (exceeds hard maximum " + std::to_string(kMongrelKvHardMaxPageBytes) +
+                   " bytes; increasing the configurable limit cannot help)";
+        } else if (info.source == MongrelKvLimitSource::ConfigDisk) {
+            msg += " (set --mongrel-kv-max-page-bytes to at least " + std::to_string(info.required_bytes) + ")";
+        } else if (info.source == MongrelKvLimitSource::ConfigInline) {
+            msg += " (set max_inline_bytes to at least " + std::to_string(info.required_bytes) + ")";
+        } else {
+            msg += " (set MONGRELKV_MAX_BLOB_BYTES to at least " + std::to_string(info.required_bytes) + ")";
+        }
+        return MongrelKvError::make(MongrelKvErrorKind::Security, "mongrel_kv_security_error", std::move(msg));
+    }
+    const std::string detail = fallback_ctx + ": " + mk_status_str(st);
+    switch (st) {
+        case MK_OK:
+            return MongrelKvError::success();
+        case MK_ERR_SECURITY:
+        case MK_ERR_OVERFLOW:
+        case MK_ERR_SIZE_LIMIT:
+        case MK_ERR_IO:
+        case MK_ERR_UNSUPPORTED:
+            return MongrelKvError::make(MongrelKvErrorKind::Security, "mongrel_kv_security_error", detail);
+        default:
+            return MongrelKvError::make(MongrelKvErrorKind::Validation, "mongrel_kv_invalid", detail);
+    }
+}
+
 }  // namespace tqllm::mk_fast
+
+namespace tqllm {
+
+MongrelKvError mongrelkv_resolve_max_blob_bytes(size_t & out_bytes, bool * out_from_env) {
+    return env_flags_detail::with_env_value(
+        "MONGRELKV_MAX_BLOB_BYTES",
+        [&]() {
+            out_bytes = kMongrelKvMaxPageBytes;
+            if (out_from_env) *out_from_env = false;
+            return MongrelKvError::success();
+        }(),
+        [&](const char * raw) {
+            return parse_mongrelkv_byte_limit(
+                raw, "MONGRELKV_MAX_BLOB_BYTES", kMongrelKvMaxPageBytes,
+                kMongrelKvHardMaxPageBytes, out_bytes, out_from_env);
+        });
+}
+
+MongrelKvError mongrelkv_resolve_max_decoded_bytes(size_t & out_bytes, bool * out_from_env) {
+    return env_flags_detail::with_env_value(
+        "MONGRELKV_MAX_DECODED_BYTES",
+        [&]() {
+            out_bytes = kMongrelKvDefaultDecodedBytes;
+            if (out_from_env) *out_from_env = false;
+            return MongrelKvError::success();
+        }(),
+        [&](const char * raw) {
+            return parse_mongrelkv_byte_limit(
+                raw, "MONGRELKV_MAX_DECODED_BYTES", kMongrelKvDefaultDecodedBytes,
+                kMongrelKvHardMaxDecodedBytes, out_bytes, out_from_env);
+        });
+}
+
+MongrelKvError mongrelkv_resolve_effective_limits(
+    const MongrelKvConfig & config,
+    MongrelKvResolvedLimits & out) {
+    if (config.max_page_bytes == 0u || config.max_page_bytes > kMongrelKvHardMaxPageBytes) {
+        return MongrelKvError::make(MongrelKvErrorKind::Validation, "mongrel_kv_invalid",
+                                    "--mongrel-kv-max-page-bytes must be between 1 and " +
+                                        std::to_string(kMongrelKvHardMaxPageBytes));
+    }
+    if (config.max_inline_bytes == 0u || config.max_inline_bytes > kMongrelKvHardMaxPageBytes) {
+        return MongrelKvError::make(MongrelKvErrorKind::Validation, "mongrel_kv_invalid",
+                                    "max_inline_bytes must be between 1 and " +
+                                        std::to_string(kMongrelKvHardMaxPageBytes));
+    }
+    if (config.max_decoded_bytes == 0u || config.max_decoded_bytes > kMongrelKvHardMaxDecodedBytes) {
+        return MongrelKvError::make(MongrelKvErrorKind::Validation, "mongrel_kv_invalid",
+                                    "max_decoded_bytes must be between 1 and " +
+                                        std::to_string(kMongrelKvHardMaxDecodedBytes));
+    }
+    size_t env_blob = 0u, env_decoded = 0u;
+    bool blob_from_env = false, decoded_from_env = false;
+    if (auto err = mongrelkv_resolve_max_blob_bytes(env_blob, &blob_from_env); !err.ok()) return err;
+    if (auto err = mongrelkv_resolve_max_decoded_bytes(env_decoded, &decoded_from_env); !err.ok()) return err;
+
+    const bool disk_explicit = config.has_explicit_max_page_bytes ||
+                               (config.max_page_bytes != kMongrelKvMaxPageBytes);
+    const bool inline_explicit = config.has_explicit_max_inline_bytes ||
+                                 (config.max_inline_bytes != kMongrelKvDefaultInlineBytes);
+    const bool decoded_explicit = config.has_explicit_max_decoded_bytes ||
+                                  (config.max_decoded_bytes != kMongrelKvDefaultDecodedBytes);
+
+    if (disk_explicit) {
+        out.disk_bytes = config.max_page_bytes;
+        out.disk_source = MongrelKvLimitSource::ConfigDisk;
+    } else if (blob_from_env) {
+        out.disk_bytes = env_blob;
+        out.disk_source = MongrelKvLimitSource::Env;
+    } else {
+        out.disk_bytes = kMongrelKvMaxPageBytes;
+        out.disk_source = MongrelKvLimitSource::Default;
+    }
+
+    if (inline_explicit) {
+        out.inline_bytes = config.max_inline_bytes;
+        out.inline_source = MongrelKvLimitSource::ConfigInline;
+    } else if (blob_from_env) {
+        out.inline_bytes = env_blob;
+        out.inline_source = MongrelKvLimitSource::Env;
+    } else {
+        out.inline_bytes = kMongrelKvDefaultInlineBytes;
+        out.inline_source = MongrelKvLimitSource::Default;
+    }
+
+    if (decoded_explicit) {
+        out.decoded_bytes = config.max_decoded_bytes;
+        out.decoded_source = MongrelKvLimitSource::ConfigDecoded;
+    } else if (decoded_from_env) {
+        out.decoded_bytes = env_decoded;
+        out.decoded_source = MongrelKvLimitSource::Env;
+    } else {
+        out.decoded_bytes = kMongrelKvDefaultDecodedBytes;
+        out.decoded_source = MongrelKvLimitSource::Default;
+    }
+    return MongrelKvError::success();
+}
+
+MongrelKvError mongrelkv_base64_decode_bounded(
+    const std::string & b64,
+    size_t max_decoded_bytes,
+    std::vector<uint8_t> & out,
+    MongrelKvLimitSource limit_source) {
+    out.clear();
+    if (b64.empty()) {
+        return MongrelKvError::make(MongrelKvErrorKind::Validation, "mongrel_kv_invalid",
+                                    "base64 payload must not be empty");
+    }
+    if ((b64.size() & 3u) != 0u) {
+        return MongrelKvError::make(MongrelKvErrorKind::Validation, "mongrel_kv_invalid",
+                                    "invalid base64 length (must be multiple of 4)");
+    }
+    const size_t n = b64.size();
+    if (b64[n - 2u] == '=' && b64[n - 1u] != '=') {
+        return MongrelKvError::make(MongrelKvErrorKind::Validation, "mongrel_kv_invalid",
+                                    "invalid base64 padding");
+    }
+    const size_t pad = (b64[n - 1u] == '=') ? ((b64[n - 2u] == '=') ? 2u : 1u) : 0u;
+    const uint64_t exact_decoded = static_cast<uint64_t>(n / 4u) * 3u - static_cast<uint64_t>(pad);
+    if (exact_decoded > static_cast<uint64_t>(max_decoded_bytes)) {
+        mk_fast::MongrelKvLimitInfo lim{};
+        lim.required_bytes = exact_decoded;
+        lim.limit_bytes = static_cast<uint64_t>(max_decoded_bytes);
+        lim.blob_exceeded = true;
+        lim.source = limit_source;
+        return mk_fast::format_limit_error(
+            "MongrelKV inline", lim, MK_ERR_SIZE_LIMIT, "base64 payload exceeds configured inline byte ceiling");
+    }
+    static constexpr int8_t kDec[256] = {
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,62,-1,-1,-1,63,
+        52,53,54,55,56,57,58,59,60,61,-1,-1,-1,-2,-1,-1,
+        -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14,
+        15,16,17,18,19,20,21,22,23,24,25,-1,-1,-1,-1,-1,
+        -1,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,
+        41,42,43,44,45,46,47,48,49,50,51,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+    };
+    out.reserve(static_cast<size_t>(exact_decoded));
+    for (size_t i = 0; i < n; i += 4u) {
+        const int8_t a = kDec[static_cast<unsigned char>(b64[i])];
+        const int8_t b = kDec[static_cast<unsigned char>(b64[i + 1u])];
+        const int8_t c = kDec[static_cast<unsigned char>(b64[i + 2u])];
+        const int8_t d = kDec[static_cast<unsigned char>(b64[i + 3u])];
+        if (a < 0 || b < 0 || c == -1 || d == -1) {
+            out.clear();
+            return MongrelKvError::make(MongrelKvErrorKind::Validation, "mongrel_kv_invalid",
+                                        "invalid base64 character");
+        }
+        if (c == -2 && d != -2) {
+            out.clear();
+            return MongrelKvError::make(MongrelKvErrorKind::Validation, "mongrel_kv_invalid",
+                                        "invalid base64 padding");
+        }
+        if ((c == -2 || d == -2) && i + 4u != n) {
+            out.clear();
+            return MongrelKvError::make(MongrelKvErrorKind::Validation, "mongrel_kv_invalid",
+                                        "base64 padding in non-final quantum");
+        }
+        const uint32_t v0 = static_cast<uint32_t>(a);
+        const uint32_t v1 = static_cast<uint32_t>(b);
+        out.push_back(static_cast<uint8_t>((v0 << 2) | (v1 >> 4)));
+        if (c != -2) {
+            const uint32_t v2 = static_cast<uint32_t>(c);
+            out.push_back(static_cast<uint8_t>(((v1 & 0x0Fu) << 4) | (v2 >> 2)));
+            if (d != -2) {
+                const uint32_t v3 = static_cast<uint32_t>(d);
+                out.push_back(static_cast<uint8_t>(((v2 & 0x03u) << 6) | v3));
+            }
+        }
+    }
+    return MongrelKvError::success();
+}
+
+}  // namespace tqllm

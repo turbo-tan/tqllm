@@ -58,8 +58,27 @@ mk_status_t read_confined_bundle_streaming(
     bool & out_has_raw,
     std::vector<uint8_t> & out_raw);
 
+// Optional diagnostic detail populated when a wire or decoded FP32 ceiling is exceeded.
+struct MongrelKvLimitInfo {
+    uint64_t required_bytes = 0;
+    uint64_t limit_bytes = 0;
+    bool decoded_exceeded = false;
+    bool blob_exceeded = false;
+    MongrelKvLimitSource source = MongrelKvLimitSource::Default;
+};
+
+// Format an actionable size-limit error naming exact full-page required bytes and the
+// effective adjustment (env var or explicit CLI/config knob) for `info.source`.
+MongrelKvError format_limit_error(
+    const char * fmt_label,
+    const MongrelKvLimitInfo & info,
+    mk_status_t st,
+    const std::string & fallback_ctx);
+
 // Confined bundle read capturing descriptor-pinned (fstat on open fds) bundle identity and
 // in-place read stability directly from the files actually read (zero before/after ABA race).
+// When the primary page or optional raw sidecar exceeds `max_page_bytes`, populates
+// `out_limit_info` (if non-null) with the exact required file size.
 mk_status_t read_confined_bundle_streaming_with_id(
     const char * allowed_dir,
     size_t dir_index,
@@ -73,16 +92,19 @@ mk_status_t read_confined_bundle_streaming_with_id(
     bool & out_has_raw,
     std::vector<uint8_t> & out_raw,
     MongrelKvBundleFileIdentity * out_id,
-    bool * out_id_stable);
+    bool * out_id_stable,
+    MongrelKvLimitInfo * out_limit_info = nullptr);
 
 // Confined single-file read capturing descriptor-pinned file identity and read stability.
+// When a regular file exceeds `max_bytes`, populates `out_limit_info` (if non-null) with its exact size.
 mk_status_t read_confined_file_with_id(
     const char * allowed_dir,
     const char * req_path,
     size_t max_bytes,
     std::vector<uint8_t> & out_bytes,
     MongrelKvFileIdentity * out_id,
-    bool * out_id_stable);
+    bool * out_id_stable,
+    MongrelKvLimitInfo * out_limit_info = nullptr);
 
 // Zero-dequant MHSP v1/v2 framing, bounds, decompression-bomb, tok_hist SHA-256, and
 // in-place wire finiteness validator (zero FP32 state/KV allocation).
@@ -90,7 +112,10 @@ mk_status_t mhsp_validate_metadata_only(
     const uint8_t * data,
     size_t len,
     mk_hybrid_envelope_t & out_env,
-    uint32_t & out_n_pos);
+    uint32_t & out_n_pos,
+    size_t max_blob_bytes = 0u,
+    size_t max_decoded_bytes = 0u,
+    MongrelKvLimitInfo * out_limit_info = nullptr);
 
 // Zero-dequant CHSP v1/v2 framing, bounds, decompression-bomb, position/pattern metadata,
 // and in-place wire finiteness validator (zero FP32 Mamba/KV allocation).
@@ -98,7 +123,10 @@ mk_status_t chsp_validate_metadata_only(
     const uint8_t * data,
     size_t len,
     mk_hybrid_envelope_t & out_env,
-    uint32_t & out_n_pos);
+    uint32_t & out_n_pos,
+    size_t max_blob_bytes = 0u,
+    size_t max_decoded_bytes = 0u,
+    MongrelKvLimitInfo * out_limit_info = nullptr);
 
 // Lightweight MKKV framing view (identical bounds/header/version/scope/quant/decompression-bomb
 // checks to canonical mk_mkkv_parse, with optional element finiteness validation).
@@ -131,7 +159,9 @@ struct MkkvParsedPage {
 };
 
 mk_status_t mkkv_parse_headers(
-    const uint8_t * data, size_t len, int strict_bolt_geometry, MkkvParsedPage & out);
+    const uint8_t * data, size_t len, int strict_bolt_geometry, MkkvParsedPage & out,
+    size_t max_blob_bytes = 0u, size_t max_decoded_bytes = 0u,
+    MongrelKvLimitInfo * out_limit_info = nullptr);
 
 mk_status_t mkkv_validate_finite_tensor(
     const uint8_t * data, size_t data_len,
@@ -140,7 +170,9 @@ mk_status_t mkkv_validate_finite_tensor(
     bool allow_parallel = true);
 
 mk_status_t mkkv_parse_and_validate(
-    const uint8_t * data, size_t len, int strict_bolt_geometry, MkkvParsedPage & out);
+    const uint8_t * data, size_t len, int strict_bolt_geometry, MkkvParsedPage & out,
+    size_t max_blob_bytes = 0u, size_t max_decoded_bytes = 0u,
+    MongrelKvLimitInfo * out_limit_info = nullptr);
 
 // Fast checked RNE FP32 -> BF16 conversion (bit-exact with mk_f32_to_bf16_finite).
 mk_status_t f32_to_bf16_checked(const float * src, size_t n_elems, uint16_t * dst);

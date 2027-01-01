@@ -374,3 +374,11 @@ flags:
     kind: user
     default: "-"
     doc: "HMAC-SHA256 shared secret for verifying MongrelKV page manifests (mutually exclusive with --mongrel-kv-hmac-key-file; requires --enable-mongrel-kv-dir or --allow-mongrel-kv-inline)"
+  - name: MONGRELKV_MAX_BLOB_BYTES
+    kind: user
+    default: "2147483648 (disk) / 1073741824 (inline) on 64-bit; 268435456 on 32-bit"
+    doc: "N: strict base-10 wire blob byte ceiling for MongrelKV pages (hard max 4294967296 on 64-bit, 268435456 on 32-bit). Explicit --mongrel-kv-max-page-bytes or config max_inline_bytes takes precedence, but malformed or out-of-range env values always fail closed"
+  - name: MONGRELKV_MAX_DECODED_BYTES
+    kind: user
+    default: "4294967296 on 64-bit; 1073741824 on 32-bit"
+    doc: "N: strict base-10 expanded FP32 decoded accounting ceiling for MongrelKV pages (hard max 17179869184 on 64-bit, 1073741824 on 32-bit). Explicit config max_decoded_bytes takes precedence, but malformed or out-of-range env values always fail closed"
