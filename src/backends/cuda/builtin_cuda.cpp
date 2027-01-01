@@ -6,6 +6,7 @@
 #include "device_caps.hpp"
 #include "gemma4_engine.hpp"
 #include "hf_folder.hpp"
+#include "models/muse/glimmer/muse_continuation.hpp"
 #include "split_launch.hpp"
 
 #include <initializer_list>
