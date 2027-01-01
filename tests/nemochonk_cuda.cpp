@@ -355,45 +355,33 @@ void test_gdp_128x64_production_shape() {
     d_g.upload(gate); d_al.upload(alpha); d_be.upload(beta);
     d_cw.upload(conv_w); d_a.upload(ssm_a); d_dt.upload(dt_bias); d_sn.upload(ssm_norm);
 
-    // 1) Multi-token prefill launch (T = 24 >= 16 -> 384-CTA 4-reg warp-shuffle prefill kernel + in-place RMSNorm)
+    // 1) Multi-token prefill launch (T = 24 >= 4 -> 2*H-CTA SMEM prefill kernel + in-place RMSNorm)
     CHECK(cudaMemset(d_cs.p, 0, d_cs.n * 4) == cudaSuccess);
     CHECK(cudaMemset(d_s.p, 0, d_s.n * 4) == cudaSuccess);
     gdp_conv1d_silu(d_qr.p, d_kr.p, d_vr.p, d_cw.p, d_cs.p, d_qa.p, d_ka.p, d_va.p, H, dk, dv, R, ck, T, nullptr);
     gdp_recurrence_mamba2(d_qa.p, d_ka.p, d_va.p, d_g.p, d_al.p, d_be.p, d_a.p, d_dt.p, d_sn.p,
                           d_s.p, d_out.p, H, dk, dv, R, 0.0f, 1e-5f, T, nullptr);
     CHECK(cudaDeviceSynchronize() == cudaSuccess);
-    const double d_chunk = max_diff(ref_out, d_out.download(ref_out.size()));
-    const double d_state = max_diff(S_cpu, d_s.download(S_cpu.size()));
+    const auto out24 = d_out.download(ref_out.size()), s24 = d_s.download(S_cpu.size());
+    const double d_chunk = max_diff(ref_out, out24), d_state = max_diff(S_cpu, s24);
     std::fprintf(stderr, "nemochonk-cuda: GDP 24x128x64 prefill(T=%d) max_diff=%.7f state_diff=%.7f\n", T, d_chunk, d_state);
-    CHECK(d_chunk < 1e-4);
-    CHECK(d_state < 1e-4);
+    CHECK(d_chunk < 1e-4 && d_state < 1e-4);
 
-    // 2) Verify-sized sub-batches (4 x n=6 < 16 -> 24-CTA register-resident decode/verify kernel) == prefill(n=24)
-    CHECK(cudaMemset(d_cs.p, 0, d_cs.n * 4) == cudaSuccess);
-    CHECK(cudaMemset(d_s.p, 0, d_s.n * 4) == cudaSuccess);
-    for (int t0 = 0; t0 < T; t0 += 6) {
-        gdp_conv1d_silu(d_qr.p + t0 * q_dim, d_kr.p + t0 * k_dim, d_vr.p + t0 * v_dim, d_cw.p, d_cs.p,
-                        d_qa.p + t0 * q_dim, d_ka.p + t0 * k_dim, d_va.p + t0 * v_dim, H, dk, dv, R, ck, 6, nullptr);
-        gdp_recurrence_mamba2(d_qa.p + t0 * q_dim, d_ka.p + t0 * k_dim, d_va.p + t0 * v_dim,
-                              d_g.p + t0 * H * dv, d_al.p + t0 * H, d_be.p + t0 * R * H,
-                              d_a.p, d_dt.p, d_sn.p, d_s.p, d_out.p + t0 * H * dv, H, dk, dv, R, 0.0f, 1e-5f, 6, nullptr);
+    // 2) Sub-batches across both paths: step in {1, 2, 3} (register-resident) and 6 (SMEM) == prefill(n=24) bit-exact
+    for (int step : {1, 2, 3, 6}) {
+        CHECK(cudaMemset(d_cs.p, 0, d_cs.n * 4) == cudaSuccess);
+        CHECK(cudaMemset(d_s.p, 0, d_s.n * 4) == cudaSuccess);
+        for (int t0 = 0; t0 < T; t0 += step) {
+            gdp_conv1d_silu(d_qr.p + t0 * q_dim, d_kr.p + t0 * k_dim, d_vr.p + t0 * v_dim, d_cw.p, d_cs.p,
+                            d_qa.p + t0 * q_dim, d_ka.p + t0 * k_dim, d_va.p + t0 * v_dim, H, dk, dv, R, ck, step, nullptr);
+            gdp_recurrence_mamba2(d_qa.p + t0 * q_dim, d_ka.p + t0 * k_dim, d_va.p + t0 * v_dim,
+                                  d_g.p + t0 * H * dv, d_al.p + t0 * H, d_be.p + t0 * R * H,
+                                  d_a.p, d_dt.p, d_sn.p, d_s.p, d_out.p + t0 * H * dv, H, dk, dv, R, 0.0f, 1e-5f, step, nullptr);
+        }
+        CHECK(cudaDeviceSynchronize() == cudaSuccess);
+        const auto og = d_out.download(ref_out.size()), sg = d_s.download(S_cpu.size());
+        CHECK(std::memcmp(og.data(), out24.data(), out24.size() * 4) == 0 && std::memcmp(sg.data(), s24.data(), s24.size() * 4) == 0);
     }
-    CHECK(cudaDeviceSynchronize() == cudaSuccess);
-    CHECK(max_diff(ref_out, d_out.download(ref_out.size())) < 1e-4);
-    CHECK(max_diff(S_cpu, d_s.download(S_cpu.size())) < 1e-4);
-
-    // 3) Single-token incremental steps (24 x n=1) == prefill(n=24)
-    CHECK(cudaMemset(d_cs.p, 0, d_cs.n * 4) == cudaSuccess);
-    CHECK(cudaMemset(d_s.p, 0, d_s.n * 4) == cudaSuccess);
-    for (int t = 0; t < T; ++t) {
-        gdp_conv1d_silu(d_qr.p + t * q_dim, d_kr.p + t * k_dim, d_vr.p + t * v_dim, d_cw.p, d_cs.p,
-                        d_qa.p + t * q_dim, d_ka.p + t * k_dim, d_va.p + t * v_dim, H, dk, dv, R, ck, 1, nullptr);
-        gdp_recurrence_mamba2(d_qa.p + t * q_dim, d_ka.p + t * k_dim, d_va.p + t * v_dim,
-                              d_g.p + t * H * dv, d_al.p + t * H, d_be.p + t * R * H,
-                              d_a.p, d_dt.p, d_sn.p, d_s.p, d_out.p + t * H * dv, H, dk, dv, R, 0.0f, 1e-5f, 1, nullptr);
-    }
-    CHECK(cudaDeviceSynchronize() == cudaSuccess);
-    CHECK(max_diff(ref_out, d_out.download(ref_out.size())) < 1e-4);
 
     // 3) Flash GDP shape (H=40, dk=128, dv=64) with decay_min = -20.0f lower-bound clamp
     {

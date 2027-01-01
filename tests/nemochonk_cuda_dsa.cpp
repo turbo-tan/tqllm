@@ -1308,22 +1308,28 @@ void test_gdp_smem_prefill_parity() {
         const auto s_got = d_s_got.download(s_n);
         const auto s_ref = d_s_ref.download(s_n);
         for (float x : s_got) CHECK(std::isfinite(x));
-        const double ds = max_diff(s_ref, s_got);
+        const bool s_eq = (std::memcmp(s_ref.data(), s_got.data(), s_n * sizeof(float)) == 0);
+        bool o_eq = true;
         double do_d = 0.0;
         if (!null_out) {
             const auto o_got = d_o_got.download(g_n);
             const auto o_ref = d_o_ref.download(g_n);
             for (float x : o_got) CHECK(std::isfinite(x));
-            do_d = max_diff(o_ref, o_got);
+            o_eq = (std::memcmp(o_ref.data(), o_got.data(), g_n * sizeof(float)) == 0);
+            if (!o_eq) do_d = max_diff(o_ref, o_got);
         }
-        if (ds >= 1e-4 || do_d >= 1e-4) {
+        if (!s_eq || !o_eq) {
             std::fprintf(stderr, "GDP prefill FAIL H=%d R=%d n=%d dmin=%.1f v_hr=%d b_hr=%d null=%d aq=%d ak=%d ds=%.7f do=%.7f\n",
-                         H, R, n, decay_min, int(v_hr), int(b_hr), int(null_out), align_q, align_k, ds, do_d);
+                         H, R, n, decay_min, int(v_hr), int(b_hr), int(null_out), align_q, align_k, max_diff(s_ref, s_got), do_d);
         }
-        CHECK(ds < 1e-4);
-        CHECK(do_d < 1e-4);
+        CHECK(s_eq && o_eq);
     };
 
+    run_case(/*H=*/24, /*R=*/3, /*n=*/3,  /*decay_min=*/-20.0f, /*v_hr=*/true,  /*b_hr=*/true,  /*null=*/false, /*aq=*/0, /*ak=*/0);
+    run_case(/*H=*/24, /*R=*/3, /*n=*/4,  /*decay_min=*/-20.0f, /*v_hr=*/true,  /*b_hr=*/true,  /*null=*/false, /*aq=*/0, /*ak=*/0);
+    run_case(/*H=*/40, /*R=*/3, /*n=*/5,  /*decay_min=*/-20.0f, /*v_hr=*/true,  /*b_hr=*/true,  /*null=*/false, /*aq=*/0, /*ak=*/0);
+    run_case(/*H=*/24, /*R=*/3, /*n=*/5,  /*decay_min=*/-20.0f, /*v_hr=*/true,  /*b_hr=*/false, /*null=*/true,  /*aq=*/1, /*ak=*/0);
+    run_case(/*H=*/40, /*R=*/3, /*n=*/8,  /*decay_min=*/-20.0f, /*v_hr=*/true,  /*b_hr=*/true,  /*null=*/false, /*aq=*/0, /*ak=*/0);
     run_case(/*H=*/8,  /*R=*/3, /*n=*/16, /*decay_min=*/-1.0f,  /*v_hr=*/true,  /*b_hr=*/true,  /*null=*/false, /*aq=*/0, /*ak=*/0, /*pos_h0=*/true);
     run_case(/*H=*/40, /*R=*/3, /*n=*/17, /*decay_min=*/-20.0f, /*v_hr=*/true,  /*b_hr=*/true,  /*null=*/false, /*aq=*/0, /*ak=*/0);
     run_case(/*H=*/8,  /*R=*/3, /*n=*/31, /*decay_min=*/-20.0f, /*v_hr=*/false, /*b_hr=*/true,  /*null=*/false, /*aq=*/0, /*ak=*/0);
@@ -1362,8 +1368,8 @@ void test_gdp_smem_prefill_parity() {
     }
 
     // Verify strided zero-copy fused [q, k, v, g] input (qkv_in_stride > 0, gate_row_stride > 0) matches split_4_f32 bitwise
-    // across both small-n (n=5 -> non-SMEM path) and prefill (n=19 -> half-warp B=16 SMEM path).
-    for (int n : {5, 19}) {
+    // across register-resident (n=2), verify-sized SMEM (n=5), and multi-chunk prefill SMEM (n=19) paths.
+    for (int n : {2, 5, 19}) {
         constexpr int H = 4, R = 3, conv_k = 4;
         const int qd = H * dk, kd = R * H * dk, vd = R * H * dv, gd = H * dv;
         const int stride = qd + kd + vd + gd;
@@ -1450,7 +1456,7 @@ void test_gdp_smem_prefill_parity() {
         CHECK(d_s_ref.download(s0.size()) == d_s_str.download(s0.size()));
         CHECK(d_o_ref.download(size_t(n) * gd) == d_o_str.download(size_t(n) * gd));
     }
-    std::fprintf(stderr, "nemochonk-cuda: GDP half-warp B=16 prefill parity (16/17/31/512/clamp/NaN/null_out/unaligned/R=2/strided/generic) OK\n");
+    std::fprintf(stderr, "nemochonk-cuda: GDP half-warp B=16 prefill parity (3/4/5/8/16/17/31/512/bit-exact/clamp/NaN/null_out/unaligned/R=2/strided/generic) OK\n");
 }
 
 void test_super_work_arena_a8_and_d2h_stream() {

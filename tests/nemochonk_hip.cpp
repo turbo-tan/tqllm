@@ -926,7 +926,8 @@ void test_mxfp4_kernels() {
 }
 
 void test_gdp_production_shape() {
-    // Production NemoChonk Nano GDP shape: H=24, dk=128, dv=64, R=3 -> tests BOTH n<16 (128x64_k) and n>=16 (smem_prefill_k).
+    // Production NemoChonk Nano GDP shape: H=24, dk=128, dv=64, R=3 -> tests n<4 (register-resident) and n>=4 (SMEM),
+    // bitwise n=1 decode parity, gdp_out==nullptr rollback, and HIP graph capture + replay at verify width n=5.
     Rng rng{0x4444ull};
     constexpr int H = 24, dk = 128, dv = 64, R = 3;
     constexpr float decay_min = -20.0f, rms_eps = 1e-5f, l2_eps = 1e-12f;
@@ -937,7 +938,7 @@ void test_gdp_production_shape() {
     auto ssm_norm = rng.vec(size_t(H * dv), 0.1f);
     for (float & v : ssm_norm) v += 1.0f;
 
-    for (int n : {5, 20}) {
+    for (int n : {3, 4, 5, 20}) {
         const auto q = rng.vec(size_t(n * H * dk), 0.3f);
         const auto k = rng.vec(size_t(n * R * H * dk), 0.3f);
         const auto v = rng.vec(size_t(n * R * H * dv), 0.3f);
@@ -1000,16 +1001,76 @@ void test_gdp_production_shape() {
         }
 
         DevBuf<float> d_q{q.size()}, d_k{k.size()}, d_v{v.size()}, d_g{gate.size()}, d_a{alpha.size()}, d_b{beta.size()};
-        DevBuf<float> d_sa{ssm_a.size()}, d_dt{dt_bias.size()}, d_sn{ssm_norm.size()}, d_st{state0.size()}, d_out{ref_out.size()};
+        DevBuf<float> d_sa{ssm_a.size()}, d_dt{dt_bias.size()}, d_sn{ssm_norm.size()};
+        DevBuf<float> d_st{state0.size()}, d_out{ref_out.size()}, d_st1{state0.size()}, d_out1{ref_out.size()};
         d_q.upload(q); d_k.upload(k); d_v.upload(v); d_g.upload(gate); d_a.upload(alpha); d_b.upload(beta);
-        d_sa.upload(ssm_a); d_dt.upload(dt_bias); d_sn.upload(ssm_norm); d_st.upload(state0);
+        d_sa.upload(ssm_a); d_dt.upload(dt_bias); d_sn.upload(ssm_norm); d_st.upload(state0); d_st1.upload(state0);
         gdp_recurrence_mamba2(d_q.p, d_k.p, d_v.p, d_g.p, d_a.p, d_b.p, d_sa.p, d_dt.p, d_sn.p,
                               d_st.p, d_out.p, H, dk, dv, R, decay_min, rms_eps, n, nullptr);
+        std::vector<float> seq_st_2;
+        for (int t = 0; t < n; ++t) {
+            gdp_recurrence_mamba2(d_q.p + size_t(t) * H * dk, d_k.p + size_t(t) * R * H * dk,
+                                  d_v.p + size_t(t) * R * H * dv, d_g.p + size_t(t) * H * dv,
+                                  d_a.p + size_t(t) * H, d_b.p + size_t(t) * R * H, d_sa.p, d_dt.p, d_sn.p,
+                                  d_st1.p, d_out1.p + size_t(t) * H * dv, H, dk, dv, R, decay_min, rms_eps, 1, nullptr);
+            if (n == 5 && t == 1) {
+                CHECK(cudaDeviceSynchronize() == cudaSuccess);
+                seq_st_2 = d_st1.download(state0.size());
+            }
+        }
         CHECK(cudaDeviceSynchronize() == cudaSuccess);
-        CHECK(max_diff(ref_out, d_out.download(ref_out.size())) < 5e-4);
-        CHECK(max_diff(ref_st, d_st.download(ref_st.size())) < 5e-4);
+        const auto got_out = d_out.download(ref_out.size()), got_st = d_st.download(state0.size());
+        const auto seq_out = d_out1.download(ref_out.size()), seq_st = d_st1.download(state0.size());
+        CHECK(max_diff(ref_out, got_out) < 5e-4 && max_diff(ref_st, got_st) < 5e-4);
+        CHECK(std::memcmp(got_out.data(), seq_out.data(), ref_out.size() * 4) == 0 &&
+              std::memcmp(got_st.data(), seq_st.data(), state0.size() * 4) == 0);
+
+        if (n == 5) {
+            // 1) Rollback (gdp_out==nullptr): commit(2) register-resident & commit(5) SMEM match output-enabled decode bit-exact.
+            for (int k_rb : {2, 5}) {
+                d_st.upload(state0);
+                gdp_recurrence_mamba2(nullptr, d_k.p, d_v.p, nullptr, d_a.p, d_b.p, d_sa.p, d_dt.p, nullptr,
+                                      d_st.p, nullptr, H, dk, dv, R, decay_min, rms_eps, k_rb, nullptr);
+                CHECK(cudaDeviceSynchronize() == cudaSuccess);
+                const auto rb_got = d_st.download(state0.size());
+                const auto & rb_ref = (k_rb == 2) ? seq_st_2 : seq_st;
+                CHECK(std::memcmp(rb_got.data(), rb_ref.data(), state0.size() * 4) == 0);
+            }
+            // 2) Verify-width (n=5) HIP stream graph capture + replay matches sequential decode bit-exact.
+            cudaStream_t cap_s = nullptr; cudaGraph_t graph = nullptr; cudaGraphExec_t exec = nullptr;
+            CHECK(cudaStreamCreateWithFlags(&cap_s, cudaStreamNonBlocking) == cudaSuccess);
+            CHECK(cudaStreamBeginCapture(cap_s, cudaStreamCaptureModeThreadLocal) == cudaSuccess);
+            gdp_recurrence_mamba2(d_q.p, d_k.p, d_v.p, d_g.p, d_a.p, d_b.p, d_sa.p, d_dt.p, d_sn.p,
+                                  d_st.p, d_out.p, H, dk, dv, R, decay_min, rms_eps, n, cap_s);
+            CHECK(cudaStreamEndCapture(cap_s, &graph) == cudaSuccess && graph != nullptr);
+            CHECK(cudaGraphInstantiate(&exec, graph, 0) == cudaSuccess);
+            CHECK(cudaMemcpyAsync(d_st.p, state0.data(), state0.size() * 4, cudaMemcpyHostToDevice, cap_s) == cudaSuccess);
+            CHECK(cudaMemsetAsync(d_out.p, 0, ref_out.size() * 4, cap_s) == cudaSuccess);
+            CHECK(cudaGraphLaunch(exec, cap_s) == cudaSuccess && cudaStreamSynchronize(cap_s) == cudaSuccess);
+            const auto gr_out = d_out.download(ref_out.size()), gr_st = d_st.download(state0.size());
+            CHECK(std::memcmp(gr_out.data(), seq_out.data(), ref_out.size() * 4) == 0 &&
+                  std::memcmp(gr_st.data(), seq_st.data(), state0.size() * 4) == 0);
+            CHECK(cudaGraphExecDestroy(exec) == cudaSuccess && cudaGraphDestroy(graph) == cudaSuccess &&
+                  cudaStreamDestroy(cap_s) == cudaSuccess);
+            // 3) RMSNorm single-scale symmetry: equal pre-norm cols {1,17,33,49} stay bit-identical while other XOR-16 pairs differ.
+            std::vector<float> v_sym(v.size()), g_sym = gate, sn_one(ssm_norm.size(), 1.0f), st_zero(state0.size(), 0.0f);
+            for (size_t base = 0; base < v_sym.size(); base += dv) std::fill_n(v_sym.data() + base, dv, v[base]);
+            for (size_t base = 0; base < g_sym.size(); base += dv)
+                for (int off : {17, 33, 49}) g_sym[base + size_t(off)] = g_sym[base + 1];
+            d_v.upload(v_sym); d_g.upload(g_sym); d_sn.upload(sn_one); d_st.upload(st_zero); d_st1.upload(st_zero);
+            gdp_recurrence_mamba2(d_q.p, d_k.p, d_v.p, d_g.p, d_a.p, d_b.p, d_sa.p, d_dt.p, d_sn.p,
+                                  d_st.p, d_out.p, H, dk, dv, R, decay_min, rms_eps, n, nullptr);
+            gdp_recurrence_mamba2(d_q.p, d_k.p, d_v.p, d_g.p, d_a.p, d_b.p, d_sa.p, d_dt.p, d_sn.p,
+                                  d_st1.p, d_out1.p, H, dk, dv, R, decay_min, rms_eps, 1, nullptr);
+            CHECK(cudaDeviceSynchronize() == cudaSuccess);
+            const auto sym5 = d_out.download(ref_out.size()), sym1 = d_out1.download(size_t(H * dv));
+            CHECK(std::memcmp(sym5.data(), sym1.data(), size_t(H * dv) * 4) == 0);
+            for (int r = 0; r < n * H; ++r)
+                for (int off : {17, 33, 49})
+                    CHECK(std::memcmp(&sym5[size_t(r * dv + 1)], &sym5[size_t(r * dv + off)], 4) == 0);
+        }
     }
-    std::fprintf(stderr, "nemochonk-hip: GDP production shape (H=24, dk=128, dv=64, R=3, n=5 & n=20) OK\n");
+    std::fprintf(stderr, "nemochonk-hip: GDP production shape (H=24, dk=128, dv=64, R=3, n=3/4/5/20, bit-exact, rollback, graph) OK\n");
 }
 
 void test_moe_and_gumbel_and_dsa() {
