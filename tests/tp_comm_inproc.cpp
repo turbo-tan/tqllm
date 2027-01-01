@@ -1,4 +1,5 @@
 // In-process TpComm (src/core/tp_comm_inproc.cpp) and LockstepEngine cleanup tests.
+#include "../src/core/split_bounds.hpp"
 #include "../src/core/tp_comm.hpp"
 #include "../src/engine/lockstep.hpp"
 
@@ -55,6 +56,23 @@ void run_pair_test(const std::vector<int> & devices, const char * label) {
     auto comms = TpComm::make_inproc(devices);
     check(comms.size() == 2 && comms[0]->rank() == 0 && comms[1]->rank() == 1, "two endpoints");
     check(comms[0]->world() == 2 && comms[0]->local_ranks() == 2, "local_ranks matches world");
+    for (int r = 0; r < 2; ++r) {
+        const auto & ranks = comms[size_t(r)]->ranks();
+        check(ranks.size() == 2, "inproc two rank infos");
+        if (ranks.size() == 2) {
+            check(ranks[0].rank == 0 && ranks[1].rank == 1, "inproc rank indices");
+            check(!ranks[0].host.empty() && ranks[0].host == ranks[1].host, "inproc rank hosts");
+            check(!ranks[0].bus.empty() && !ranks[1].bus.empty(), "inproc rank PCI bus IDs");
+            check(!ranks[0].name.empty() && !ranks[1].name.empty(), "inproc rank device names");
+            check(ranks[0].total_bytes > 0 && ranks[1].total_bytes > 0, "inproc rank total VRAM");
+            if (devices[0] != devices[1]) check(ranks[0].bus != ranks[1].bus, "distinct GPUs report distinct PCI bus IDs");
+        }
+        comms[size_t(r)]->set_layer_range(0, 0, 14);
+        comms[size_t(r)]->set_layer_range(1, 14, 40);
+        check(comms[size_t(r)]->ranks()[0].layer_start == 0 && comms[size_t(r)]->ranks()[0].layer_end == 14 &&
+              comms[size_t(r)]->ranks()[1].layer_start == 14 && comms[size_t(r)]->ranks()[1].layer_end == 40,
+              "inproc layer ranges stored on TpComm ranks");
+    }
 
     std::atomic<int> peer_failures{0};
     auto worker = [&](int rank) {
@@ -331,6 +349,103 @@ void run_gather_mismatch_test() {
     }
 }
 
+void run_agree_split_per_rank_fixed_test() {
+    using tqllm::HostRoom;
+    using tqllm::LayerRange;
+    using tqllm::TpComm;
+
+    auto run_agree = [](const std::vector<uint64_t> & cost, const std::vector<uint64_t> & free_b,
+                        const std::vector<uint64_t> & fixed_b, const std::vector<uint32_t> & manual = {},
+                        const std::vector<HostRoom> & rooms = {},
+                        const std::function<bool(uint32_t)> & clean_cut = {}, int max_last_cut = -1) {
+        const size_t w = free_b.size();
+        auto comms = TpComm::make_inproc(std::vector<int>(w, 0));
+        std::vector<std::vector<LayerRange>> out(w);
+        auto worker = [&](size_t r) {
+            const HostRoom room = r < rooms.size() ? rooms[r] : HostRoom{};
+            out[r] = tqllm::agree_split(*comms[r], cost, fixed_b[r], free_b[r], manual, room, clean_cut, max_last_cut);
+        };
+        std::vector<std::thread> ths;
+        for (size_t r = 1; r < w; ++r) ths.emplace_back(worker, r);
+        worker(0);
+        for (auto & th : ths) th.join();
+        for (size_t r = 1; r < w; ++r) {
+            const bool same_sz = (out[r].size() == out[0].size());
+            check(same_sz, "agree_split: all ranks receive same range count");
+            if (same_sz) {
+                for (size_t i = 0; i < out[0].size(); ++i)
+                    check(out[r][i].lo == out[0][i].lo && out[r][i].hi == out[0][i].hi,
+                          "agree_split: all ranks agree on identical layer bounds");
+            }
+        }
+        return tqllm::range_bounds(out[0]);
+    };
+
+    constexpr uint64_t G = 1000000000ull;
+
+    // 1. Uniform fixed bytes deduct equally on asymmetric GPUs and match bounds_by_budget directly.
+    //    {22G, 12G} - {2G, 2G} = {20G, 10G} -> cut 27 (ignoring fixed would give 40 * 22 / 34 = 25.88 -> 26).
+    {
+        const std::vector<uint64_t> cost(40, 1u * G);
+        const auto got = run_agree(cost, {22u * G, 12u * G}, {2u * G, 2u * G});
+        const auto ref = tqllm::bounds_by_budget(cost, {20u * G, 10u * G});
+        check(got == ref && got == std::vector<uint32_t>({27}),
+              "agree_split: uniform fixed deducts from asymmetric GPUs matching bounds_by_budget");
+    }
+
+    // 2. Last-rank-only fixed bytes (e.g. head + DSpark) deduct from last rank's budget instead of biasing shares
+    //    when total layer cost is below total net budget (12% elastic headroom or spacious full-VRAM clusters).
+    {
+        // 3 GPUs: 24 / 34 / 24 GB free; fixed = 2 / 2 / 11 GB -> net budgets = 22 / 32 / 13 GB (total 67 GB).
+        // 40 equal layers totaling 53.6 GB (80% of net budget): true proportional shares are 13.1 / 19.1 / 7.8 -> [13, 32].
+        // Stuffing 9 GB into cost.back() with gross budgets (22/32/22) would give rank 2 only 7 layers ([14, 33]).
+        const std::vector<uint64_t> cost(40, 1340000000ull);
+        const auto got = run_agree(cost, {24u * G, 34u * G, 24u * G}, {2u * G, 2u * G, 11u * G});
+        check(got == std::vector<uint32_t>({13, 32}),
+              "agree_split: per-rank fixed balances 3-GPU asymmetric last-rank footprint");
+    }
+
+    // 3. Per-rank fixed with max_last_cut + clean_cut: clamps 32 -> 31, shifts 13 -> 14, and rejects 31 -> 30
+    //    because 10 * 1.34 GB = 13.4 GB exceeds rank 2's 13 GB net budget (gross 22 GB would have falsely accepted 30).
+    {
+        const std::vector<uint64_t> cost(40, 1340000000ull);
+        const auto clean = [](uint32_t cut) { return cut == 14 || cut == 30; };
+        const auto got = run_agree(cost, {24u * G, 34u * G, 24u * G}, {2u * G, 2u * G, 11u * G}, {}, {}, clean, 31);
+        check(got == std::vector<uint32_t>({14, 31}),
+              "agree_split: clamps last cut, keeps clean cut 14, and enforces rank-2 net budget against cut 30");
+    }
+
+    // 4. Non-clamped asymmetric per-rank fixed (e.g. hybrid Blackwell + RDNA4 scratch): net {22G, 18G} -> {22}
+    //    instead of {20} under max(fixed).
+    {
+        const std::vector<uint64_t> cost(40, 1u * G);
+        const auto got = run_agree(cost, {24u * G, 24u * G}, {2u * G, 6u * G});
+        check(got == std::vector<uint32_t>({22}),
+              "agree_split: non-clamped asymmetric per-rank fixed shifts share proportionally");
+    }
+
+    // 5. Tight-rank underflow guard: free_b < fixed_b, free_b == fixed_b, and all-ranks <= fixed_b clamp to 1.
+    {
+        const std::vector<uint64_t> cost(20, 1u * G);
+        check(run_agree(cost, {22u * G, 10u * G}, {2u * G, 12u * G}) == std::vector<uint32_t>({19}),
+              "agree_split: free_b < fixed_b clamps budget to 1 without underflow");
+        check(run_agree(cost, {22u * G, 10u * G}, {2u * G, 10u * G}) == std::vector<uint32_t>({19}),
+              "agree_split: free_b == fixed_b clamps budget to 1 without underflow");
+        check(run_agree(cost, {8u * G, 8u * G}, {10u * G, 12u * G}) == std::vector<uint32_t>({10}),
+              "agree_split: all ranks free_b <= fixed_b still split cleanly on floor budget 1");
+    }
+
+    // 6. Wire-layout sanity for HostRoom fields after Report::fixed_b insertion, plus --split-at passthrough.
+    {
+        const std::vector<uint64_t> cost(20, 1u * G);
+        const std::vector<HostRoom> rooms = {{true, 5u * G, 30u * G, 2u * G}, {}};
+        check(run_agree(cost, {24u * G, 24u * G}, {2u * G, 4u * G}, {}, rooms) == std::vector<uint32_t>({5}),
+              "agree_split: HostRoom cap applies alongside per-rank fixed_b");
+        check(run_agree(cost, {24u * G, 24u * G}, {2u * G, 6u * G}, {7}) == std::vector<uint32_t>({7}),
+              "agree_split: --split-at manual bounds pass through unchanged with asymmetric fixed_b");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -342,6 +457,7 @@ int main() {
     run_lockstep_cleanup_test();
     run_shutdown_wakeup_test();
     run_gather_mismatch_test();
+    run_agree_split_per_rank_fixed_test();
     run_pair_test({0, 0}, "inproc single-device {0, 0}");
     if (count >= 2) {
         run_pair_test({0, 1}, "inproc multi-gpu {0, 1}");

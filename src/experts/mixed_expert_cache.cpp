@@ -221,7 +221,7 @@ std::vector<int> MixedExpertCache::prepare_impl(int layer, const std::vector<int
             s.tier->mark_layer_seen(layer);
         }
     }
-    for (const auto & item : incoming) s.validate_prepacked(*bank, item.prepacked);
+    for (const auto & item : incoming) s.validate_prepacked(*bank, item.id, item.prepacked);
     if (demand_accounting) s.active = -1;
     bool all_loader = !s.tier && !stream_payloads && !s.staged_misses && !incoming.empty();
     if (all_loader && s.prepacked) for (const auto & item : incoming) if (item.prepacked) { all_loader = false; break; }
@@ -352,10 +352,10 @@ std::vector<int> MixedExpertCache::prepare_impl(int layer, const std::vector<int
     // still hold startup reservations; genuine VRAM-exclusive residents (`scan_transient == 0`) displaced on
     // warm passes ARE D2H-demoted back to HostTier so disjoint L1+L2 capacity never leaks to NVMe.
     const bool tier_do_demote = (tier_copy_back && !(s.tier_scan_bypass && prefill_lot)) ||
-        (s.tier != nullptr && s.tier_decode_exclusive && !prefill_lot && !temporary_slots && !bank->temporary && !host_coherent());
+        (s.tier != nullptr && s.tier_decode_exclusive && !prefill_lot && !temporary_slots && !bank->temporary);
     const bool tier_warm_scan_demote =
         s.tier != nullptr && s.tier_copies_back() && s.tier_scan_bypass && prefill_lot &&
-        !temporary_slots && !bank->temporary && !host_coherent() &&
+        !temporary_slots && !bank->temporary &&
         s.tier->unseen_other_layers(layer) == 0;
     // Under scan_bypass or temporary_slots, experts loaded into VRAM scan/temp slots are transient and will be
     // overwritten without D2H copy-back: never release their warm HostTier copies.
@@ -669,10 +669,11 @@ std::vector<int> MixedExpertCache::prepare_impl(int layer, const std::vector<int
         // a host tier lends its blocks to the copy path only (the loader would upload an untiled layout into tiled banks)
         if (s.tier && !packed_src && pick_space < 0) throw std::runtime_error("not enough free system memory: the RAM kept for experts is smaller than one layer needs; "
             "close other programs or use a smaller --context");
-        if ((packed_src || pick_space >= 0) && s.registered && split && (tier_copy_back || !host_coherent())) {
+        if ((packed_src || pick_space >= 0) && s.registered && split && (s.tier || !host_coherent())) {
             // F25: on a PCIe GPU split-mode misses go by the copy engine straight into the slot on the miss stream: zero-copy kernels
             // beside the compute stream faulted / hung the 3090's front end in long decodes, and in compute-stream order they cost ~10 %
-            // decode. GB10 (C2C, coherent host memory) never faulted and reads host memory faster by kernel: it keeps zero-copy.
+            // decode. GB10 (C2C, coherent host memory) never faulted and reads host memory faster by kernel: it keeps zero-copy,
+            // except from a host tier, whose blocks are released and reused in the order of these copies.
             // queued here, submitted as one cudaMemcpyBatchAsync after the loop (same stream position: nothing else is
             // enqueued on `up` in between); perf test 10-29 on the 3090: 1.6 -> 0.45 us of host per copy, 24.0 -> 26.1 GB/s
             const TQKey key{layer, id};
@@ -721,7 +722,7 @@ std::vector<int> MixedExpertCache::prepare_impl(int layer, const std::vector<int
             s.counters.transfer_bytes += off;
             batch_commit.push_back({id, target});
         } else if (packed_src) {
-            const size_t total = s.compact_host_block(*bank) ? SizedSlots::total(bank->sized->of(id)) : State::expert_bytes(*bank);
+            const size_t total = s.host_block_bytes(*bank, id);
             idle_host(); std::memcpy(s.staging + offset, packed_src, total);
             for_each_bank_plane(*bank, target, id, [&](char * dev, size_t po, size_t bytes) {
                 scatter.push_back({s.device_staging + offset + po, dev, bytes});

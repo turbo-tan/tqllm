@@ -230,7 +230,7 @@ private:
 void qsa_gather_set_scan(bool on);
 class QsaGather {
 public:
-    // cache_rows > 0: rows of cells below run()'s host_cells stay in a direct-mapped device cache between calls
+    // cache_rows > 0: rows of cells below run()'s host_cells stay in a 4-way set-associative LRU device cache between calls
     // max_rows > 0: the compact buffers are allocated now for calls up to that many selections (tokens x width), so a call
     // inside CUDA graph capture never allocates; max_cells likewise sizes the cell maps for the longest context
     // shared: the per-call buffers (cell marks / map, compact K / V rows, positions) are one set for every shared gather
@@ -267,9 +267,10 @@ public:
 private:
     size_t row_k_bytes_ = 0, row_v_bytes_ = 0;
     Scratch * sc_ = nullptr; std::unique_ptr<Scratch> own_;
-    int cache_rows_ = 0; int * tag_ = nullptr; int * claim_ = nullptr; void * ck_ = nullptr; void * cv_ = nullptr;
-    unsigned long long * counters_ = nullptr;  // host rows, cache hits
+    int cache_rows_ = 0; int * tag_ = nullptr; uint32_t * stamp_ = nullptr; void * ck_ = nullptr; void * cv_ = nullptr;
+    unsigned long long * counters_ = nullptr;  // [0..1] host rows / cache hits; [2] packed cache_epoch + miss_count
     const void * cached_keys_ = nullptr; int cached_below_ = 0;  // the K/V the cache holds rows of, cells it may hold
+    int replay_below_ = 0;  // cells a captured graph may cache when it is replayed; survives reset_cache()
 };
 
 }  // namespace tqllm_cuda

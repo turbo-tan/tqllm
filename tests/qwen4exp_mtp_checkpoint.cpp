@@ -870,6 +870,80 @@ void gpu_embd_ple_prepare_test() {
     }
     require(cudaGetLastError() == cudaSuccess, "bad-fixture teardown left sticky CUDA error");
 }
+
+void fp8_plan_lifecycle_test() {
+    std::string path = (std::filesystem::temp_directory_path() / ("tqllm-fp8-life-" + std::to_string(getpid()) + ".gguf")).string();
+    struct Cleanup { const std::string & path; ~Cleanup() { std::filesystem::remove(path); } } cleanup{path};
+    write_fixture(path, false);
+    char program[] = "test-fp8-life", unused[] = "-";
+    char * args[] = {program, unused, path.data()};
+    Checkpoint cp(std::size(args), args);
+    int fails = 0;
+    auto check = [&](bool ok, const char * msg) {
+        std::printf("  [%s] %s\n", ok ? "PASS" : "FAIL", msg);
+        if (!ok) ++fails;
+    };
+    cp.rt.fp8_allow_alloc = true;
+    cp.rt.fp8_planned = true;
+    cp.rt.fp8_plan = tqllm::flashnext::Fp8PrefillPlan{};
+    cp.rt.fp8_plan.mode = tqllm::flashnext::Fp8PrefillMode::Full;
+    cp.rt.fp8_plan.max_w = 2 * tqllm::flashnext::kMiB;
+    cp.rt.fp8_plan.init_x = 2 * tqllm::flashnext::kMiB;
+    cp.rt.fp8_plan.max_rows = 256;
+    cp.rt.fp8_plan.max_tok = 256;
+    cp.rt.fp8_plan.ws_bytes = tqllm_cuda::Fp8Gemm::kDefaultWsBytes;
+    check(!cp.sync_fp8_to_plan() && !cp.evict_fp8_res_to_plan() && !cp.shrink_fp8_to_plan(),
+          "sync/evict/shrink_fp8_to_plan return false when !fp8_");
+    if (tqllm_cuda::Fp8Gemm::supported()) {
+        check(cp.ensure_fp8() && cp.fp8_ != nullptr, "ensure_fp8 initializes Full fp8_");
+        check(cp.ensure_head_fp8(256, 64, 16) && cp.head_fp8_ != nullptr, "ensure_head_fp8 initializes head_fp8_");
+        (void) cp.ensure_fp8_tmp(4096);
+        check(cp.fp8_tmp_ != nullptr && cp.fp8_resident_bytes() == 0, "fp8_tmp_ allocated and fp8_ resident_used == 0");
+        const size_t freed_hi = cp.release_fp8_if_needed(false);
+        check(freed_hi > 0 && !cp.fp8_ && !cp.fp8_tmp_ && cp.head_fp8_ != nullptr,
+              "release_fp8_if_needed drops fp8_+fp8_tmp_ while keeping head_fp8_ when free >= keep_b");
+        cp.run.tune.reserve_set = true;
+        cp.run.tune.reserve_mb = 1 << 24;  // 16 TiB: more than any machine has free (a 128 GB GB10 had more than 100,000 MiB)
+        const size_t freed_lo = cp.release_fp8_if_needed(false);
+        check(freed_lo > 0 && !cp.head_fp8_,
+              "release_fp8_if_needed drops head_fp8_ when free < keep_b");
+        cp.run.tune.reserve_set = false;
+        cp.run.tune.reserve_mb = 0;
+        check(cp.ensure_head_fp8(256, 64, 16) && cp.head_fp8_ != nullptr, "re-create head_fp8_ for release_fp8_all check");
+        check(cp.release_fp8_all() > 0 && !cp.head_fp8_, "release_fp8_all still drops head_fp8_ for low-VRAM / make_room");
+
+        // Full -> Compact split lifecycle: evict_fp8_res_to_plan() evicts ONLY res_ before borrow_banks(),
+        // leaving Full scratch intact until post-borrow shrink_fp8_to_plan() shrinks Full -> Compact.
+        cp.rt.fp8_plan.mode = tqllm::flashnext::Fp8PrefillMode::Full;
+        cp.rt.fp8_plan.res_budget = 4 * tqllm::flashnext::kMiB;
+        check(cp.ensure_fp8() && cp.fp8_ != nullptr, "re-create Full fp8_ with res_budget");
+        const int R = 256, K = 256, T = 64;
+        Device<__half> dw(size_t(R) * K), dx(size_t(T) * K), dy(size_t(T) * R);
+        Device<float> sw(R);
+        ck(cudaMemset(dw.p, 0, size_t(R) * K * sizeof(__half)));
+        ck(cudaMemset(dx.p, 0, size_t(T) * K * sizeof(__half)));
+        cp.fp8_->quant_x(dx.p, K, T, K, nullptr);
+        cp.fp8_->gemm(dw.p, dw.p, R, K, T, dy.p, R, sw.p, nullptr);
+        ck(cudaDeviceSynchronize());
+        const size_t full_scr = cp.fp8_prefill_device_bytes();
+        check(cp.fp8_resident_bytes() > 0 && full_scr > 0, "Full fp8_ caches resident weight beside scratch");
+        cp.rt.fp8_plan.mode = tqllm::flashnext::Fp8PrefillMode::Compact;
+        cp.rt.fp8_plan.max_w = tqllm::flashnext::kMiB;
+        cp.rt.fp8_plan.init_x = tqllm::flashnext::kMiB;
+        cp.rt.fp8_plan.ws_bytes = tqllm_cuda::Fp8Gemm::kCompactWsBytes;
+        cp.rt.fp8_plan.res_budget = 0;
+        const int ep0 = cp.rt.kv_epoch;
+        check(cp.evict_fp8_res_to_plan() && cp.fp8_resident_bytes() == 0 &&
+              cp.fp8_prefill_device_bytes() == full_scr && cp.rt.kv_epoch == ep0 + 1,
+              "evict_fp8_res_to_plan frees only res_ and leaves Full scratch intact for borrow_banks");
+        check(!cp.evict_fp8_res_to_plan(), "evict_fp8_res_to_plan returns false when res_ already within budget");
+        check(cp.shrink_fp8_to_plan() && cp.fp8_prefill_device_bytes() < full_scr && cp.rt.kv_epoch == ep0 + 2,
+              "shrink_fp8_to_plan shrinks Full -> Compact scratch after borrow_banks");
+        check(!cp.shrink_fp8_to_plan(), "shrink_fp8_to_plan returns false once already Compact");
+        (void) cp.release_fp8_all();
+    }
+    require(fails == 0, "fp8_plan_lifecycle_test had failures");
+}
 }
 
 int main(int argc, char ** argv) try {
@@ -880,6 +954,8 @@ int main(int argc, char ** argv) try {
         std::puts("PASS counts_only_mtp_layer_bytes");
         mtp_pair_replaces_stacked_rows();
         std::puts("PASS mtp_pair_replaces_stacked_rows");
+        fp8_plan_lifecycle_test();
+        std::puts("PASS fp8_plan_lifecycle_test");
     } else {
         require(argc == 2, "expected one test case name");
         const std::string test = argv[1];

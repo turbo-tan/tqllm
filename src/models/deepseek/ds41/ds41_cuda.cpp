@@ -34,6 +34,10 @@ void Ds41Cuda::synchronize() {
     pos_ev_pending = false;
 }
 
+std::vector<Model::RankDevice> Ds41Cuda::rank_devices() const {
+    return tp ? tp->ranks() : std::vector<Model::RankDevice>{};
+}
+
 void Ds41Cuda::synchronize_blocking(const char *what) {
     ds41_check(cudaGetLastError(), "launching CUDA kernels");
     if (peer_wait_ev) {
@@ -64,20 +68,6 @@ void Ds41Cuda::set_penalties(float repeat, float frequency) {
     samp.frequency = frequency > 0.f ? frequency : 0.f;
 }
 
-// Between requests: refill the lent banks for at most kDs41IdleDrainMs (the server holds the generation lock meanwhile,
-// so a request arriving now waits at most that long); what is left drips in during the next decode.
-void Ds41Cuda::drain_idle() {
-    if (unusable) return;
-    release_mm_img_host();
-    return_device_memory();
-    pending_async_promotes.clear();
-    const auto start = Clock::now();
-    const size_t budget = current_peer_drip_budget();
-    while (budget > 0 && drip_refill_quietly(budget) > 0 &&
-           elapsed_us(start, Clock::now()) < uint64_t(kDs41IdleDrainMs) * 1000) {}
-    fit_host_tier(0);
-}
-
 uint32_t Ds41Cuda::prefill_chunk(const uint32_t *ids, int index, int pos, int n, bool sample, bool need_logits_on_rank0,
                                  bool client) {
     if (!prof.on) return forward(ids, pos, n, sample, nullptr, true, need_logits_on_rank0, client);
@@ -104,6 +94,7 @@ uint32_t Ds41Cuda::step(uint32_t id, uint32_t pos, bool sample, float *capture) 
         try {
             fit_host_tier_for_request(0);
         } catch (...) {
+            fail_split_idle();
             Ds41PrefillBorrow empty{};
             fail_prefill_setup(empty);
             throw;
@@ -127,6 +118,7 @@ void Ds41Cuda::verify(const uint32_t *tokens, int n, uint32_t pos, uint32_t *nex
         try {
             fit_host_tier_for_request(0);
         } catch (...) {
+            fail_split_idle();
             Ds41PrefillBorrow empty{};
             fail_prefill_setup(empty);
             throw;
@@ -155,29 +147,38 @@ bool Ds41Cuda::prefill_state(const std::vector<uint32_t> &ids, uint32_t pos) {
             fit_host_tier_for_request(size_t(chunk) * size_t(std::max(cfg.hidden, engram_w)) * sizeof(float) * 2);
         }
     } catch (...) {
+        fail_split_idle();
         Ds41PrefillBorrow empty{};
         fail_prefill_setup(empty);
         throw;
     }
     first_logits_ready = false;
-    prof.begin_request();
-    tier_log.begin_request(ids.size(), cache_stats(), bank ? bank->host_tier() : nullptr);
-    if (use_layer_major(ids.size())) {
-        prefill_layer_major(ids.data(), int(pos), int(ids.size()));
-    } else {
-        for (PrefillCursor cur(pos, pos + ids.size()); !cur.done();) {
-            const int n = cur.next(chunk);
-            prefill_chunk(ids.data() + (cur.at - pos), cur.passes, int(cur.at), n, false, false);
-            cur.take(n);
-            if (!tp || tp->rank() == 0) report_prefill(prefill_observer, cur);
+    try {
+        prof.begin_request();
+        tier_log.begin_request(ids.size(), cache_stats(), bank ? bank->host_tier() : nullptr);
+        if (use_layer_major(ids.size())) {
+            prefill_layer_major(ids.data(), int(pos), int(ids.size()));
+        } else {
+            for (PrefillCursor cur(pos, pos + ids.size()); !cur.done();) {
+                const int n = cur.next(chunk);
+                prefill_chunk(ids.data() + (cur.at - pos), cur.passes, int(cur.at), n, false, false);
+                cur.take(n);
+                if (!tp || tp->rank() == 0) report_prefill(prefill_observer, cur);
+            }
         }
+        if (prof.on) prof.end_request(tp ? tp->rank() : 0);
+        tier_log.end_prefill(tp ? tp->rank() : 0, cache_stats(), bank ? bank->host_tier() : nullptr);
+        if (route_trace.on) {
+            route_trace.flush();
+            route_trace.seed_pending = route_trace.on;
+        }
+    } catch (const PrefillCancelled &) {
+        throw;
+    } catch (...) {
+        fail_split_idle();
+        throw;
     }
-    if (prof.on) prof.end_request(tp ? tp->rank() : 0);
-    tier_log.end_prefill(tp ? tp->rank() : 0, cache_stats(), bank ? bank->host_tier() : nullptr);
-    if (route_trace.on) {
-        route_trace.flush();
-        route_trace.seed_pending = route_trace.on;
-    }
+    finish_request_idle();
     return true;
 }
 
@@ -364,9 +365,17 @@ int Ds41Cuda::lend_device_memory(size_t bytes) {
     pending_async_promotes.clear();
     synchronize();
     if (device_free_bytes() >= bytes) return 0;
-    if (pf_work && !pf_session.active) pf_work.reset();
+    if (pf_work && !pf_session.active) {
+        pf_work.reset();
+        notify_memory_released(/*freed_resource=*/true);
+    }
     if (device_free_bytes() >= bytes || !bank) return 0;
-    return banks().lend(bytes);
+    const int lent = banks().lend(bytes);
+    if (lent > 0) {
+        lent_retry_pending = true;
+        cluster_idle_pending.store(true, std::memory_order_release);
+    }
+    return lent;
 }
 
 BankOwner &Ds41Cuda::banks() {
@@ -396,10 +405,17 @@ void Ds41Cuda::return_device_memory() noexcept {
     if (!bank_owner || bank_owner->lent().empty()) return;
     if (unusable) {
         (void)bank_owner->take_lent();
+        lent_retry_pending = false;
         return;
     }
     (void)cudaDeviceSynchronize();
     (void)bank_owner->give_back();
+    if (bank_owner->lent().empty()) lent_retry_pending = false;
+    if (has_actionable_idle_work()) {
+        cluster_idle_pending.store(true, std::memory_order_release);
+    } else if (!tp) {
+        cluster_idle_pending.store(false, std::memory_order_release);
+    }
 }
 
 uint8_t *Ds41Cuda::ensure_engram_skip(size_t n) {
@@ -459,26 +475,33 @@ void Ds41Cuda::inject_window_image_embeddings(const std::vector<Ds41PendingImage
 }
 
 void Ds41Cuda::spec_abort(int) {
-    if (pf_session.active) {
-        release_prefill_borrow(pf_session.borrow, /*allow_refill=*/false);
-        pf_session = Ds41PrefillSession{};
+    try {
+        if (pf_session.active) {
+            release_prefill_borrow(pf_session.borrow, /*allow_refill=*/false);
+            pf_session = Ds41PrefillSession{};
+        }
+        shrink_host_rows();
+        if (route_trace.on) {
+            route_trace.flush();
+            route_trace.seed_pending = route_trace.on;
+        }
+        generated.clear();
+        clear_session_state();
+        if (bank_owner) (void)bank_owner->take_lent();
+        lent_retry_pending = false;
+        if (ngram_draft) ngram_spec.begin({}, false);
+        else copy_idx.reset();
+        if (dspark) dspark->reset();
+        verify_pending = VerifyPending{};
+        spec_count = {};
+        spec_reject_streak = 0;
+        first_logits_ready = false;
+        valid = false;
+    } catch (...) {
+        fail_split_idle();
+        throw;
     }
-    shrink_host_rows();
-    if (route_trace.on) {
-        route_trace.flush();
-        route_trace.seed_pending = route_trace.on;
-    }
-    generated.clear();
-    clear_session_state();
-    if (bank_owner) (void)bank_owner->take_lent();
-    if (ngram_draft) ngram_spec.begin({}, false);
-    else copy_idx.reset();
-    if (dspark) dspark->reset();
-    verify_pending = VerifyPending{};
-    spec_count = {};
-    spec_reject_streak = 0;
-    first_logits_ready = false;
-    valid = false;
+    finish_request_idle();
 }
 
 void Ds41Cuda::spec_prefill_begin(const std::vector<uint32_t> &ids, uint32_t limit, int drafts) {
@@ -496,6 +519,7 @@ void Ds41Cuda::spec_prefill_begin(const std::vector<uint32_t> &ids, uint32_t lim
             throw std::invalid_argument("deepseek41: prompt image span exceeds prompt length");
     }
     if (bank_owner) (void)bank_owner->take_lent();
+    lent_retry_pending = false;
     verify_pending = VerifyPending{};
     spec_count = {};
     spec_reject_streak = 0;
@@ -817,22 +841,34 @@ struct Ds41Cuda::StepOps {
 };
 
 bool Ds41Cuda::spec_advance() {
-    StepOps ops{*this};
-    uint32_t pos = position;  // forward and commit_verify move the engine's own
-    const bool more = spec_runner.advance({generated, pending_token, pos, generation_limit, capacity}, spec_count, ops);
-    return more || ops.any;  // a step that added tokens always says true: the caller looks at them before the answer ends
+    try {
+        StepOps ops{*this};
+        uint32_t pos = position;  // forward and commit_verify move the engine's own
+        const bool more = spec_runner.advance({generated, pending_token, pos, generation_limit, capacity}, spec_count, ops);
+        return more || ops.any;  // a step that added tokens always says true: the caller looks at them before the answer ends
+    } catch (...) {
+        fail_split_idle();
+        throw;
+    }
 }
 
 std::vector<uint32_t> Ds41Cuda::spec_finish(uint64_t *stats) {
-    if (stats) {
-        stats[0] = spec_count.steps;
-        stats[1] = spec_count.drafted;
-        stats[2] = spec_count.accepted;
-        stats[3] = elapsed_us(prefill_done, Clock::now());
-        stats[4] = prefill_us;
+    try {
+        if (stats) {
+            stats[0] = spec_count.steps;
+            stats[1] = spec_count.drafted;
+            stats[2] = spec_count.accepted;
+            stats[3] = elapsed_us(prefill_done, Clock::now());
+            stats[4] = prefill_us;
+        }
+        if (route_trace.on) route_trace.flush();
+        tier_log.end_request(tp ? tp->rank() : 0, spec_count.steps, generated.size(), cache_stats(),
+                             bank ? bank->host_tier() : nullptr);
+    } catch (...) {
+        fail_split_idle();
+        throw;
     }
-    if (route_trace.on) route_trace.flush();
-    tier_log.end_request(tp ? tp->rank() : 0, spec_count.steps, generated.size(), cache_stats(), bank ? bank->host_tier() : nullptr);
+    finish_request_idle();
     return std::move(generated);
 }
 
@@ -840,9 +876,19 @@ std::vector<uint32_t> Ds41Cuda::spec_finish(uint64_t *stats) {
 // it, so rank 0 does not stop while the others go on decoding and wait for its activations.
 std::vector<uint32_t> Ds41Cuda::generate_spec(const std::vector<uint32_t> &ids, uint32_t limit, int drafts, uint64_t *stats) {
     deferred_hook_error = nullptr;
-    spec_prefill_begin(ids, limit, drafts);
-    while (prefill_step(/*defer_hook_error=*/true)) {}
-    while (spec_advance()) {}
+    try {
+        spec_prefill_begin(ids, limit, drafts);
+        while (prefill_step(/*defer_hook_error=*/true)) {}
+        while (spec_advance()) {}
+    } catch (const PrefillCancelled &) {
+        try { spec_abort(0); } catch (...) {}
+        throw;
+    } catch (const std::invalid_argument &) {
+        throw;
+    } catch (...) {
+        fail_split_idle();
+        throw;
+    }
     auto out = spec_finish(stats);
     if (auto e = std::exchange(deferred_hook_error, nullptr)) std::rethrow_exception(e);
     return out;
@@ -899,11 +945,9 @@ bool Ds41Cuda::run_moe_cpu_lane(int local_layer, int layer, int n, const __half 
     auto & sc = cpu_lane_scratch;
     auto & miss_asg_ids = sc.miss_asg_ids; miss_asg_ids.clear();
     auto & hit_uniq = sc.hit_uniq; hit_uniq.clear();
-    int n_vram_hit = 0;
     for (int a = 0; a < total_asg; ++a) {
         const int id = req_ids[size_t(a)];
         if (bank->resident(local_layer, id)) {
-            ++n_vram_hit;
             if (std::find(hit_uniq.begin(), hit_uniq.end(), id) == hit_uniq.end()) hit_uniq.push_back(id);
         } else {
             miss_asg_ids.push_back(id);
@@ -911,16 +955,38 @@ bool Ds41Cuda::run_moe_cpu_lane(int local_layer, int layer, int n, const __half 
     }
     if (miss_asg_ids.empty()) return false;  // 100% VRAM hit -> let caller take fast/graphed GPU path.
 
+    if (!cpu_lane_calibrated) calibrate_cpu_lane_once();
+    const size_t slot_b = mean_layer_slot_bytes(size_t(local_layer));
+    const double pcie_gbps = pcie_h2d_gbps > 0.0 ? pcie_h2d_gbps : 13.0;
+    const HostTierCpuTiming *cpu_cost =
+        (size_t(local_layer) < layer_cpu_cost.size() && layer_cpu_cost[size_t(local_layer)].valid())
+            ? &layer_cpu_cost[size_t(local_layer)]
+            : nullptr;
+    // Realistic GPU VRAM-hit compute overlap (~12 us/expert at n=1), avoiding over-assigning light misses to PCIe.
+    const double overlap_credit = !hit_uniq.empty()
+        ? std::min(0.20, 0.012 * double(hit_uniq.size()) * (1.0 + 0.15 * double(std::max(0, n - 1))))
+        : 0.0;
+
     // On small incremental prefill chunks (n <= 64), fill empty slots only (max_promote=0) so hot VRAM
     // residents are never evicted or D2H-demoted across interactive follow-up turns.
     const int max_promote = (!is_prefill_chunk && int(hit_uniq.size()) < bank_cap) ? 1 : 0;
+    const bool require_empty_ram = host_tier_ram_only_refill();
+    const int max_empty_sync =
+        (slot_b > 0 && bank->host_tier() && bank->host_tier()->has_layer(local_layer) &&
+         bank->has_empty_slots(local_layer))
+        ? ds41_plan_empty_sync_cap(
+              miss_asg_ids, [&](int id) { return bank->host_tier()->peek(local_layer, id) >= 0; },
+              require_empty_ram, slot_b, cpu_exec->threads(), pcie_gbps, overlap_credit,
+              cpu_cost, host_ddr_gbps, /*allow_zero=*/max_promote > 0 && bank_miss_stream != nullptr)
+        : -1;
     auto & async_promote = sc.async_promote;
     async_promote.clear();
     float async_promote_gain = 0.0f;
+    bool async_promote_empty_only = false;
     auto promote = bank->plan_cpu_lane_promotions(
-        local_layer, miss_asg_ids, n, defer_heat, /*has_gpu_hits=*/n_vram_hit > 0, max_promote,
+        local_layer, miss_asg_ids, n, defer_heat, /*gpu_hit_count=*/int(hit_uniq.size()), max_promote,
         /*require_in_tier=*/bank->host_tier() != nullptr, &async_promote, &async_promote_gain,
-        /*require_empty_in_tier=*/host_tier_ram_only_refill());
+        require_empty_ram, max_empty_sync, &async_promote_empty_only);
     if (!promote.empty()) {
         std::vector<int> cand = hit_uniq;
         cand.insert(cand.end(), promote.begin(), promote.end());
@@ -962,6 +1028,7 @@ bool Ds41Cuda::run_moe_cpu_lane(int local_layer, int layer, int n, const __half 
     const A8Act *pre_psa = pre_sa.q ? &pre_sa : nullptr;
     bool has_gpu_prom = false;
     bool can_dedup = false;
+    Ds41VerifyDedupCounts a8_dp{};
     auto & dedup_slices = sc.dedup_slices;
     dedup_slices.clear();
     int n_gpu_hit_1 = 0, n_gpu_prom_1 = 0;
@@ -1039,6 +1106,9 @@ bool Ds41Cuda::run_moe_cpu_lane(int local_layer, int layer, int n, const __half 
                     }
                     dedup_slices.push_back(sl);
                 }
+            } else if (has_a8_experts(g, u, d)) {
+                a8_dp = upload_a8_verify_dedup(full_slots.data(), full_missed.data(), n);
+                project_a8_verify_phase(local_layer, g, u, d, n, limit, pre_psa, a8_dp, false);
             } else {
                 for (int a = 0; a < total_asg; ++a) {
                     const bool is_gpu = full_slots[size_t(a)] >= 0;
@@ -1068,6 +1138,8 @@ bool Ds41Cuda::run_moe_cpu_lane(int local_layer, int layer, int n, const __half 
                                                limit, down_b + size_t(sl.t0) * size_t(K) * size_t(H));
                     }
                 }
+            } else if (a8_dp.gu_ints > 0) {
+                project_a8_verify_phase(local_layer, g, u, d, n, limit, pre_psa, a8_dp, true);
             } else {
                 project_experts(local_layer, g, u, d, x, xh, verify_dmap + total_asg, n, K, limit, down_b, pre_psa);
             }
@@ -1101,11 +1173,8 @@ bool Ds41Cuda::run_moe_cpu_lane(int local_layer, int layer, int n, const __half 
         if (it != cpu_uniq_ids.end()) asgs_of_u[size_t(it - cpu_uniq_ids.begin())].push_back(a);
     }
 
-    if (!cpu_lane_calibrated) calibrate_cpu_lane_once();
     const int scr_slots = (pinned_scr_ids && dev_scr_ids && bank->host_tier()) ? bank->transient_scratch_slots() : 0;
     const int scr_half = scr_slots / 2;
-    const size_t slot_b = mean_layer_slot_bytes(size_t(local_layer));
-    const double pcie_gbps = pcie_h2d_gbps > 0.0 ? pcie_h2d_gbps : 13.0;
     const size_t max_cpu_asg_dev = size_t(std::min(chunk, HostTierCpuExec::kMaxTokens)) * size_t(K);
     size_t scr_ids_cur = 0;
     int scr_wave_seq = 0;
@@ -1310,9 +1379,6 @@ bool Ds41Cuda::run_moe_cpu_lane(int local_layer, int layer, int n, const __half 
     auto & ram_asgs = sc.ram_asgs; ram_asgs.clear();
     auto & miss_asgs = sc.miss_asgs; miss_asgs.clear();
     int n_cpu_out = 0;
-    const HostTierCpuTiming *cpu_cost = (size_t(local_layer) < layer_cpu_cost.size() && layer_cpu_cost[size_t(local_layer)].valid())
-                                            ? &layer_cpu_cost[size_t(local_layer)]
-                                            : nullptr;
     if (!ram_u.empty()) {
         auto & gpu_scr_u = sc.gpu_scr_u; gpu_scr_u.clear();
         auto & cpu_ram_u = sc.cpu_ram_u; cpu_ram_u.clear();
@@ -1320,10 +1386,8 @@ bool Ds41Cuda::run_moe_cpu_lane(int local_layer, int layer, int n, const __half 
             auto & counts = sc.counts;
             counts.resize(ram_u.size());
             for (size_t i = 0; i < ram_u.size(); ++i) counts[i] = int(asgs_of_u[ram_u[i]].size());
-            const double gpu_busy = has_gpu_prom ? (2.0 * double(slot_b) / (pcie_gbps * 1.0e6)) : 0.0;
-            // Realistic GPU VRAM-hit compute overlap (~12 us/expert at n=1), avoiding over-assigning light misses to PCIe.
-            const double overlap_credit = n_vram_hit > 0
-                ? std::min(0.20, 0.012 * double(hit_uniq.size()) * (1.0 + 0.15 * double(std::max(0, n - 1))))
+            const double gpu_busy = has_gpu_prom
+                ? (double(std::max<size_t>(1u, promote.size())) * double(slot_b) / (pcie_gbps * 1.0e6))
                 : 0.0;
             const auto part = ds41_partition_cpu_gpu_misses(counts, slot_b, cpu_exec->threads(),
                                                             pcie_gbps, gpu_busy, overlap_credit, 64, cpu_cost,
@@ -1382,9 +1446,7 @@ bool Ds41Cuda::run_moe_cpu_lane(int local_layer, int layer, int n, const __half 
             for (size_t i = 0; i < disk_pinned_u.size(); ++i) counts[i] = int(asgs_of_u[disk_pinned_u[i]].size());
             double cpu_pre_ms = 0.0;
             for (size_t u : disk_cpu_only_u) {
-                const int nt = int(asgs_of_u[u].size());
-                cpu_pre_ms += cpu_cost ? cpu_cost->estimate_ms(nt)
-                                       : ((double(slot_b) / 12.0e6) * (8.0 / double(std::max(1, cpu_exec->threads()))) * 0.62);
+                cpu_pre_ms += host_tier_estimate_cpu_ms(int(asgs_of_u[u].size()), slot_b, cpu_exec->threads(), cpu_cost);
             }
             const auto part = ds41_partition_cpu_gpu_misses(counts, slot_b, cpu_exec->threads(),
                                                             pcie_gbps, 0.0, cpu_pre_ms, 64, cpu_cost,
@@ -1464,10 +1526,9 @@ bool Ds41Cuda::run_moe_cpu_lane(int local_layer, int layer, int n, const __half 
     moe_common::moe_sum(down_b, route_weights, shared_output, y, K, H, s(), n);
     if (do_hc_post) ds41_hc_post(y, h, post, comb, h, hc, H, n, s());
     if (!async_promote.empty()) {
-        // Defer background D2H+H2D promotion to the peer-wait / step boundary so mid-forward copies never
-        // stall subsequent layers' tiny router D2H (route_ev) or collide with CPU-lane DDR / scratch H2D.
-        for (int pid : async_promote)
-            pending_async_promotes.push_back({local_layer, pid, async_promote_gain, defer_heat});
+        // Defer background D2H+H2D promotion to the peer-wait / step boundary (holding verify() items until commit).
+        ds41_queue_async_promotes(pending_async_promotes, local_layer, async_promote, async_promote_gain,
+                                  defer_heat, verify_recording, async_promote_empty_only);
     }
     lap(Ds41Prof::expert);
     (void) layer;
@@ -1476,18 +1537,13 @@ bool Ds41Cuda::run_moe_cpu_lane(int local_layer, int layer, int n, const __half 
 
 void Ds41Cuda::flush_deferred_async_promotes() {
     if (pending_async_promotes.empty()) return;
-    auto cands = std::move(pending_async_promotes);
-    pending_async_promotes.clear();
-    if (!bank || unusable) return;
-
-    auto clean_gain = [](float g) { return (std::isfinite(g) && g > 0.0f) ? g : 0.0f; };
-    std::stable_sort(cands.begin(), cands.end(), [&](const PendingAsyncPromote &a, const PendingAsyncPromote &b) {
-        return clean_gain(a.gain) > clean_gain(b.gain);
-    });
+    if (!bank || unusable) { pending_async_promotes.clear(); return; }
+    const auto ready = ds41_take_ready_async_promotes(pending_async_promotes);
+    if (ready.empty()) return;
 
     std::vector<MixedExpertCache::AsyncPromoteItem> batch;
-    batch.reserve(cands.size());
-    for (const auto &c : cands) batch.push_back({c.local_layer, c.expert_id, c.defer_heat});
+    batch.reserve(ready.size());
+    for (const auto &c : ready) batch.push_back({c.local_layer, c.expert_id, c.defer_heat, c.empty_only});
 
     const bool multi_gpu = tp && tp->world() > 1;
     const size_t max_bytes = ds41_peer_async_promote_budget(
@@ -1580,41 +1636,40 @@ void Ds41Cuda::run_verify_moe_routed(const Ds41Layer &w, int layer, int pos, int
                 lap(Ds41Prof::load);
                 run_phase(0, dp.hit_groups + dp.miss_groups, 0, dp.hit_asgs + dp.miss_asgs);
             }
-            moe_common::moe_sum(down_b, route_weights, shared_output, y, K, H, s(), n);
-            if (do_hc_post) ds41_hc_post(y, h, post, comb, h, hc, H, n, s());
-            lap(Ds41Prof::expert);
-            return;
-        }
-        const auto &missed = bank->last_missed();
-        bool any_hit = false, any_miss = false;
-        if (missed.size() == slots.size()) {
-            for (uint8_t m : missed) {
-                any_hit |= (m == 0);
-                any_miss |= (m != 0);
-            }
-        }
-        const A8Act ver_sa = cfg.n_expert_shared ? pre_shared_moe_a8(local_layer, n) : A8Act{};
-        const A8Act *ver_psa = ver_sa.q ? &ver_sa : nullptr;
-        if (any_hit && any_miss) {
-            // Overlap hit expert compute with async PCIe DMA of missing experts. Every banked WeightFormat
-            // skips id == -1 without touching other rows, so the two passes are bit-identical to one pass.
-            for (int a = 0; a < total_asg; ++a) {
-                pinned_dmap[a] = missed[size_t(a)] ? -1 : slots[size_t(a)];
-                pinned_dmap[total_asg + a] = missed[size_t(a)] ? slots[size_t(a)] : -1;
-            }
-            ds41_check(cudaMemcpyAsync(verify_dmap, pinned_dmap, 2 * size_t(total_asg) * sizeof(int),
-                                      cudaMemcpyHostToDevice, s()), "uploading verify split expert slot IDs");
-            project_experts(local_layer, g, u, d, x, xh, verify_dmap, n, K, limit, down_b, ver_psa);
-            bank->wait_misses();
-            lap(Ds41Prof::load);
-            project_experts(local_layer, g, u, d, x, xh, verify_dmap + total_asg, n, K, limit, down_b, ver_psa);
+        } else if (has_a8_experts(g, u, d)) {
+            run_verify_a8_dedup(local_layer, g, u, d, slots, n, limit);
         } else {
-            std::copy(slots.begin(), slots.end(), pinned_experts);
-            ds41_check(cudaMemcpyAsync(expert_ids, pinned_experts, slots.size() * sizeof(int),
-                                      cudaMemcpyHostToDevice, s()), "uploading verify expert slot IDs");
-            if (any_miss || missed.size() != slots.size()) bank->wait_misses();
-            lap(Ds41Prof::load);
-            project_experts(local_layer, g, u, d, x, xh, expert_ids, n, K, limit, down_b, ver_psa);
+            const auto &missed = bank->last_missed();
+            bool any_hit = false, any_miss = false;
+            if (missed.size() == slots.size()) {
+                for (uint8_t m : missed) {
+                    any_hit |= (m == 0);
+                    any_miss |= (m != 0);
+                }
+            }
+            const A8Act ver_sa = cfg.n_expert_shared ? pre_shared_moe_a8(local_layer, n) : A8Act{};
+            const A8Act *ver_psa = ver_sa.q ? &ver_sa : nullptr;
+            if (any_hit && any_miss) {
+                // Overlap hit expert compute with async PCIe DMA of missing experts. Every banked WeightFormat
+                // skips id == -1 without touching other rows, so the two passes are bit-identical to one pass.
+                for (int a = 0; a < total_asg; ++a) {
+                    pinned_dmap[a] = missed[size_t(a)] ? -1 : slots[size_t(a)];
+                    pinned_dmap[total_asg + a] = missed[size_t(a)] ? slots[size_t(a)] : -1;
+                }
+                ds41_check(cudaMemcpyAsync(verify_dmap, pinned_dmap, 2 * size_t(total_asg) * sizeof(int),
+                                          cudaMemcpyHostToDevice, s()), "uploading verify split expert slot IDs");
+                project_experts(local_layer, g, u, d, x, xh, verify_dmap, n, K, limit, down_b, ver_psa);
+                bank->wait_misses();
+                lap(Ds41Prof::load);
+                project_experts(local_layer, g, u, d, x, xh, verify_dmap + total_asg, n, K, limit, down_b, ver_psa);
+            } else {
+                std::copy(slots.begin(), slots.end(), pinned_experts);
+                ds41_check(cudaMemcpyAsync(expert_ids, pinned_experts, slots.size() * sizeof(int),
+                                          cudaMemcpyHostToDevice, s()), "uploading verify expert slot IDs");
+                if (any_miss || missed.size() != slots.size()) bank->wait_misses();
+                lap(Ds41Prof::load);
+                project_experts(local_layer, g, u, d, x, xh, expert_ids, n, K, limit, down_b, ver_psa);
+            }
         }
         moe_common::moe_sum(down_b, route_weights, shared_output, y, K, H, s(), n);
         if (do_hc_post) ds41_hc_post(y, h, post, comb, h, hc, H, n, s());
@@ -1695,7 +1750,7 @@ void Ds41Cuda::forward_verify(const uint32_t *ids, int pos, int n, uint32_t *nex
         verify_pending.layer_routes.assign(size_t(hi - lo), {});
         if (pos == 0) history.clear();
         if (lo == 0) {
-            pending_async_promotes.clear();
+            drop_unresolved_async_promotes();
             int64_t rows[kDs41VerifyMax];
             for (int t = 0; t < n; ++t) rows[t] = int64_t(ids[t]);
             embedding.gather_f32(rows, size_t(n), pinned_embed, reference_quant);
@@ -1921,28 +1976,8 @@ void Ds41Cuda::commit_verify(int k) {
             }
         }
         if (!pending_async_promotes.empty()) {
-            // Resolve queued speculative promotions against the committed prefix so rejected verify experts
-            // are dropped and accepted experts receive normal insertion recency when flushed.
-            const size_t committed_asgs = size_t(k) * size_t(cfg.n_experts_used);
-            std::vector<PendingAsyncPromote> kept;
-            kept.reserve(pending_async_promotes.size());
-            for (auto c : pending_async_promotes) {
-                if (!c.defer_heat) {
-                    kept.push_back(c);
-                    continue;
-                }
-                if (k <= 0 || c.local_layer < 0 ||
-                    size_t(c.local_layer) >= verify_pending.layer_routes.size())
-                    continue;
-                const auto & routes = verify_pending.layer_routes[size_t(c.local_layer)];
-                const size_t lim = std::min(routes.size(), committed_asgs);
-                if (std::find(routes.begin(), routes.begin() + ptrdiff_t(lim), c.expert_id) !=
-                    routes.begin() + ptrdiff_t(lim)) {
-                    c.defer_heat = false;
-                    kept.push_back(c);
-                }
-            }
-            pending_async_promotes = std::move(kept);
+            pending_async_promotes = ds41_filter_committed_async_promotes(
+                pending_async_promotes, verify_pending.layer_routes, verify_pending.n, k, cfg.n_experts_used);
         }
         if (dspark) {
             if (k > 0) dspark->ingest_context(int(verify_pending.pos), k);

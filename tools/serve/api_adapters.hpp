@@ -5,8 +5,6 @@
 // No engine and no CUDA here, so the unit test runs in the CPU build.
 #include "json_out.hpp"
 
-#include <atomic>
-#include <ctime>
 #include <functional>
 #include <map>
 #include <string>
@@ -167,20 +165,33 @@ inline std::string responses_to_chat(const std::string & body, std::string & err
     copy_if(out, in, "temperature", "temperature");
     copy_if(out, in, "top_p", "top_p");
     copy_if(out, in, "stream", "stream");
-    if (const auto * r = field(in, "reasoning")) put_effort(out, str_of(field(*r, "effort")));
+    copy_if(out, in, "cache_salt", "cache_salt");
+    copy_if(out, in, "mongrel_kv", "mongrel_kv");
+    copy_if(out, in, "mongrel_kv_page_handle", "mongrel_kv_page_handle");
+    const bool has_mk = field(in, "mongrel_kv") != nullptr || field(in, "mongrel_kv_page_handle") != nullptr;
+    if (const auto * r = field(in, "reasoning"); r && r->kind != Json::Null) {
+        const std::string eff = str_of(field(*r, "effort"));
+        const bool has_extra = field(*r, "summary") || field(*r, "max_tokens") ||
+                               field(*r, "budget_tokens") || field(*r, "enabled");
+        if (!eff.empty()) {
+            put_effort(out, eff);
+            if (has_extra && has_mk) {
+                out.obj.emplace_back("reasoning", *r);
+            }
+        } else if (has_mk) {
+            // Preserve active/non-empty reasoning object so parse_request fails closed with MongrelKV.
+            out.obj.emplace_back("reasoning", *r);
+            out.obj.emplace_back("reasoning_effort", S("high"));
+        }
+    }
     return dump(out);
 }
 
 // ---- chat completions -> OpenAI Responses --------------------------------------------------------------------------
 
 namespace adapt {
-inline std::string new_id(const char * prefix) {
-    static std::atomic<unsigned long long> n{0};
-    char b[64];
-    std::snprintf(b, sizeof b, "%s_%llx%06llx", prefix, static_cast<unsigned long long>(std::time(nullptr)), ++n);
-    return b;
-}
-// chat answers number tool calls call_0, call_1 per answer; agent clients need ids unique across the conversation
+using tqserve::new_id;
+// a peer may still number the calls of each answer call_0, call_1; agent clients need ids unique across the conversation
 inline std::string unique_call(const std::string & chat_id) { return new_id("call") + "_" + chat_id; }
 inline Json resp_usage(const Json * u) {
     const double in = u && field(*u, "prompt_tokens") ? field(*u, "prompt_tokens")->num : 0;
@@ -484,6 +495,10 @@ inline std::string messages_to_chat(const std::string & body, std::string & erro
     copy_if(out, in, "top_k", "top_k");
     copy_if(out, in, "stop_sequences", "stop");
     copy_if(out, in, "stream", "stream");
+    copy_if(out, in, "cache_salt", "cache_salt");
+    copy_if(out, in, "mongrel_kv", "mongrel_kv");
+    copy_if(out, in, "mongrel_kv_page_handle", "mongrel_kv_page_handle");
+    const bool has_mk = field(in, "mongrel_kv") != nullptr || field(in, "mongrel_kv_page_handle") != nullptr;
     if (const auto * t = field(in, "tools"); t && t->kind == Json::Array) {
         std::vector<Json> tools;
         for (const auto & tool : t->arr) {
@@ -501,8 +516,21 @@ inline std::string messages_to_chat(const std::string & body, std::string & erro
         else if (type == "tool")
             out.obj.emplace_back("tool_choice", O({{"type", S("function")}, {"function", O({{"name", S(str_of(field(*tc, "name")))}})}}));
     }
-    if (const auto * th = field(in, "thinking"))
-        if (is_str(field(*th, "type"), "disabled")) out.obj.emplace_back("chat_template_kwargs", O({{"enable_thinking", B(false)}}));
+    if (const auto * th = field(in, "thinking")) {
+        const bool has_budget = field(*th, "budget_tokens") != nullptr;
+        if (is_str(field(*th, "type"), "disabled") && !(has_budget && has_mk)) {
+            out.obj.emplace_back("chat_template_kwargs", O({{"enable_thinking", B(false)}}));
+        } else if (has_mk) {
+            // Preserve Anthropic enabled/adaptive/budgeted/unknown thinking blocks so parse_request fails closed.
+            out.obj.emplace_back("thinking", *th);
+            out.obj.emplace_back("chat_template_kwargs", O({{"enable_thinking", B(true)}}));
+        }
+    }
+    if (const auto * oc = field(in, "output_config")) {
+        if (has_mk && oc->kind != Json::Null) {
+            out.obj.emplace_back("output_config", *oc);
+        }
+    }
     return dump(out);
 }
 

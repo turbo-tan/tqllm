@@ -1,30 +1,44 @@
 // In-process multi-GPU layer split planning, KV bit-width parsing, and cross-GPU activation/feature transfers for MuseEngine.
 #include "debug.hpp"
+#include "dequant.hpp"
 #include "device_code.hpp"
 #include "device_free_cuda.hpp"
 #include "env_flags.hpp"
+#include "kv_names.hpp"
 #include "muse_engine.hpp"
+#include "tp_comm.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <filesystem>
 #include <map>
+#include <mutex>
 #include <numeric>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace tqllm {
 namespace muse_detail {
 namespace {
 
-int parse_single_kv_token(const std::string & tok, const std::string & full) {
-    if (tok == "bf16" || tok == "f16") return 16;
-    if (tok == "q8" || tok == "q8_0") return 8;
-    if (tok == "q4" || tok == "q4_0") return 4;
+uint16_t f32_to_bf16_host(float f) {
+    uint32_t u = 0;
+    std::memcpy(&u, &f, sizeof(u));
+    return uint16_t((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
+}
+
+int parse_single_kv_token(std::string_view tok, const std::string & full) {
+    const std::string c = canonical_kv_side(tok);
+    if (c == "bf16") return 16;
+    if (c == "q8") return 8;
+    if (c == "q4") return 4;
     throw std::runtime_error("muse: unsupported KV format '" + full +
                              "' (supported via -ctk/-ctv/--kv: bf16, q8 / q8_0, q4 / q4_0, and mixed e.g. q8/q4)");
 }
@@ -965,6 +979,188 @@ Dflash2Drafter::HeadFn MuseEngine::dfl_head() {
             head_.fmt->matvec_f32(head_, cur().xh.as<__half>(), logits + size_t(r) * V, nr, s);
         }
     };
+}
+
+std::vector<Model::RankDevice> MuseEngine::rank_devices() const {
+    if (devs_.size() <= 1u) return {};
+    std::vector<Model::RankDevice> out;
+    out.reserve(devs_.size());
+    for (size_t r = 0; r < devs_.size(); ++r) {
+        Model::RankDevice d = TpComm::probe_local_rank(int(r), devs_[r].dev);
+        if (!tp_mode_) {
+            d.layer_start = devs_[r].range.lo;
+            d.layer_end = devs_[r].range.hi;
+        }
+        out.push_back(std::move(d));
+    }
+    return out;
+}
+
+void * MuseEngine::alloc_host_embed(size_t bytes) {
+    if (h_embd_) {
+        cudaFreeHost(h_embd_);
+        h_embd_ = nullptr;
+    }
+    embd_host_bytes_ = 0;
+    if (bytes) {
+        ck(cudaHostAlloc(&h_embd_, bytes, cudaHostAllocMapped | cudaHostAllocPortable));
+    }
+    embd_host_bytes_ = bytes;
+    embd_vram_bytes_ = 0;
+    return h_embd_;
+}
+
+const void * MuseEngine::host_embed_dev_ptr() const {
+    if (!h_embd_) return nullptr;
+    void * d = nullptr;
+    ck(cudaHostGetDevicePointer(&d, h_embd_, 0));
+    return d;
+}
+
+void MuseEngine::load_token_embed(const GgufFile & f, bool tp_mode) {
+    const auto & t = f.tensors.at("token_embd.weight");
+    const int rows = int(hp.vocab_size);
+    const int cols = int(hp.n_embd);
+    const int n_ranks = tp_mode ? 2 : 1;
+
+    auto bind_host = [&](uint32_t mat_type) {
+        for (int r = 0; r < n_ranks; ++r) {
+            ScopedRank sr(*this, r);
+            const Mat m{host_embed_dev_ptr(), mat_type, rows, cols, nullptr, nullptr};
+            if (tp_mode) {
+                cur().tp_embd = m;
+            } else {
+                embd_ = m;
+            }
+        }
+        if (tp_mode) {
+            embd_ = devs_[0].tp_embd;
+        }
+        std::fprintf(stderr, "muse: token embeddings in host RAM (%.2f GB of VRAM freed%s%s)\n",
+                     double(embd_host_bytes_) / 1e9, tp_mode ? " per GPU" : "",
+                     embed_host_opt_ < 0 ? ", auto" : "");
+    };
+    auto bind_vram = [&](const void * src, size_t bytes, uint32_t mat_type) {
+        embd_vram_bytes_ = bytes;
+        embd_host_bytes_ = 0;
+        for (int r = 0; r < n_ranks; ++r) {
+            ScopedRank sr(*this, r);
+            const Mat m{put_raw(src, bytes), mat_type, rows, cols, nullptr, nullptr};
+            if (tp_mode) {
+                cur().tp_embd = m;
+            } else {
+                embd_ = m;
+            }
+        }
+        if (tp_mode) {
+            embd_ = devs_[0].tp_embd;
+        }
+    };
+
+    const int64_t n = int64_t(rows) * int64_t(cols);
+    const size_t elems = size_t(n);
+    const size_t bytes = elems * sizeof(uint16_t);
+    if (t.gather) {
+        if (rows <= 0 || cols <= 0 || t.ne.size() != 2 || t.ne[0] != uint64_t(cols) || t.ne[1] != uint64_t(rows)) {
+            throw std::runtime_error("muse: gathered token_embd shape mismatch");
+        }
+        auto fill_from_gather = [&](uint16_t * dst) {
+            constexpr int kChunk = 256;
+            const unsigned n_thr = rows <= kChunk
+                ? 1u
+                : std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
+            std::atomic<int> next_row{0};
+            std::mutex err_mtx;
+            std::exception_ptr err;
+            auto worker = [&] {
+                try {
+                    std::vector<uint64_t> ids;
+                    std::vector<float> fl(size_t(kChunk) * size_t(cols));
+                    ids.reserve(kChunk);
+                    while (true) {
+                        const int r0 = next_row.fetch_add(kChunk, std::memory_order_relaxed);
+                        if (r0 >= rows) break;
+                        const int nr = std::min(kChunk, rows - r0);
+                        ids.resize(size_t(nr));
+                        for (int i = 0; i < nr; ++i) ids[size_t(i)] = uint64_t(r0 + i);
+                        t.gather(ids, fl.data());
+                        const size_t count = size_t(nr) * size_t(cols);
+                        uint16_t * out_p = dst + size_t(r0) * size_t(cols);
+                        for (size_t i = 0; i < count; ++i) out_p[i] = f32_to_bf16_host(fl[i]);
+                    }
+                } catch (...) {
+                    std::lock_guard<std::mutex> lock(err_mtx);
+                    if (!err) err = std::current_exception();
+                }
+            };
+            if (n_thr == 1u) {
+                worker();
+            } else {
+                struct JoinPool {
+                    std::vector<std::thread> threads;
+                    ~JoinPool() {
+                        for (auto & th : threads) {
+                            if (th.joinable()) th.join();
+                        }
+                    }
+                } pool;
+                pool.threads.reserve(n_thr);
+                for (unsigned i = 0; i < n_thr; ++i) pool.threads.emplace_back(worker);
+            }
+            if (err) std::rethrow_exception(err);
+        };
+        if (embed_on_host_) {
+            auto * dst = static_cast<uint16_t *>(alloc_host_embed(bytes));
+            fill_from_gather(dst);
+            bind_host(GGML_BF16);
+            return;
+        }
+        std::vector<uint16_t> b(elems);
+        fill_from_gather(b.data());
+        bind_vram(b.data(), bytes, GGML_BF16);
+        return;
+    }
+
+    const std::vector<char> raw = f.read(t);
+    if (muse_has_native_embed_type(t.type)) {
+        if (embed_on_host_) {
+            void * dst = alloc_host_embed(raw.size());
+            if (!raw.empty()) std::memcpy(dst, raw.data(), raw.size());
+            bind_host(t.type);
+            return;
+        }
+        bind_vram(raw.data(), raw.size(), t.type);
+        return;
+    }
+
+    uint64_t blk_e = 0, blk_b = 0;
+    const bool by_row = gguf_block_layout(t.type, blk_e, blk_b) && blk_e > 0 &&
+                        (uint64_t(cols) % blk_e) == 0 &&
+                        raw.size() == size_t(rows) * size_t((uint64_t(cols) / blk_e) * blk_b);
+    auto fill_bf16 = [&](uint16_t * dst) {
+        if (by_row) {
+            const size_t row_b = size_t((uint64_t(cols) / blk_e) * blk_b);
+            std::vector<float> fl(static_cast<size_t>(cols));
+            for (int r = 0; r < rows; ++r) {
+                dequantize_host(t.type, raw.data() + size_t(r) * row_b, fl.data(), cols);
+                uint16_t * out_r = dst + size_t(r) * size_t(cols);
+                for (int c = 0; c < cols; ++c) out_r[c] = f32_to_bf16_host(fl[size_t(c)]);
+            }
+        } else {
+            std::vector<float> fl(elems);
+            dequantize_host(t.type, raw.data(), fl.data(), n);
+            for (size_t i = 0; i < elems; ++i) dst[i] = f32_to_bf16_host(fl[i]);
+        }
+    };
+    if (embed_on_host_) {
+        auto * dst = static_cast<uint16_t *>(alloc_host_embed(bytes));
+        fill_bf16(dst);
+        bind_host(GGML_BF16);
+        return;
+    }
+    std::vector<uint16_t> b(elems);
+    fill_bf16(b.data());
+    bind_vram(b.data(), bytes, GGML_BF16);
 }
 
 }  // namespace muse_detail

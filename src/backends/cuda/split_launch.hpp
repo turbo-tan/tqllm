@@ -29,6 +29,7 @@ struct TpChannel final : ByteChannel {
     void recv(void * p, size_t n) override { tp->ctl_recv(p, n); }
     bool alive() const noexcept override { return tp->alive(); }
     void shutdown() noexcept override { tp->shutdown(); }
+    void mark_clean_stop() noexcept override { tp->mark_clean_stop(); }
     std::shared_ptr<TpComm> tp;
 };
 

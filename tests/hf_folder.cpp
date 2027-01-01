@@ -754,6 +754,8 @@ void test_ds41_engram_norm_and_hf(const fs::path & base_dir) {
             // Mixed-K stack: e0 words=32 (K=2), e1 words=48 (K=3) -> average words=40 (valid K=2.5!)
             trellis(mts, "mix0", 128, 128, 10, 32);
             trellis(mts, "mix1", 128, 128, 20, 48);
+            trellis(mts, "mix65", 128, 128, 30, 104);  // 6.5 bits: no kernel reads it
+            trellis(mts, "mix8", 128, 128, 40, 128);
             write_safetensors(md / "model.safetensors", mts);
 
             const HfFolder mh(md.string());
@@ -787,6 +789,8 @@ void test_ds41_engram_norm_and_hf(const fs::path & base_dir) {
                           "padded slot holds the expert's trellis, suh and svh");
                 }
             }
+            check(*mh.stack({"mix0", "mix8"}, false, true).slice_layouts == std::vector<uint8_t>({4, 16}), "pad_mixed: 8 bits beside 2 bits");
+            expect_throw([&] { (void) mh.stack({"mix65", "mix8"}, false, true); }, "pad_mixed refuses a width without a kernel, also beside 8 bits");
             std::vector<char> small(size_t(pad.slot_bytes) - 128);
             expect_throw([&] { pad.read_slice_body(0, small.data(), small.size(), false); }, "padded slot of the wrong size is refused");
             const auto same = mh.stack({"mix0", "mix0"}, /*require_uniform=*/false, /*pad_mixed=*/true);

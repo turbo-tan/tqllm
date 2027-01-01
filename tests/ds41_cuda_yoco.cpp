@@ -762,12 +762,250 @@ void run_prefill_det_tick_prof_parity(const std::string &iq_path) {
           "prefill_layer_major_window full-bank MMQ det_tick parity: fast_path fences=" +
               std::to_string(fences_fast) + " vs route_trace.prefill fences=" + std::to_string(fences_fallback));
 }
+
+void test_idle_reattach_single_and_split(const std::string &iq_path) {
+    const GgufFile g = gguf_open(iq_path);
+    const Ds41Config cfg = ds41_parse_config(g);
+    const uint32_t ctx = 512, V = uint32_t(cfg.vocab);
+    const uint32_t mid = uint32_t(cfg.n_layer / 2);
+    constexpr size_t kChunkB = size_t(4) << 20;
+
+    auto attach_test_tier = [&](Ds41Cuda &ds, size_t reserve_b) {
+        std::vector<size_t> lb(ds.local.size(), size_t(64) << 10);
+        for (size_t ll = 0; ll < ds.local.size() && ll < ds.layer_slot_bytes.size(); ++ll)
+            if (ds.layer_slot_bytes[ll] > 0) lb[ll] = ds.layer_slot_bytes[ll];
+        ds.host_tier = std::make_unique<HostExpertTier>(int(ds.local.size()), cfg.n_experts, lb, nullptr, 0,
+                                                        [](int, int, char *) {}, 1, kChunkB, 4);
+        ds.host_tier_plan.chunk_bytes = kChunkB;
+        ds.host_tier_plan.reserve_bytes = reserve_b;
+        ds.host_tier_min_viable_chunks = 1;
+        ds.host_tier_min_blocks = 1;
+        ds.host_tier_target_chunks = 4;
+        ds.host_tier_fitted_once = true;
+        ds.host_tier_reattach_block = Ds41HostTierBlock::None;
+        char *c0 = ds.host_tier_chunks.alloc(0, kChunkB, 0, false, size_t(1) << 30, size_t(1) << 30);
+        check(c0 != nullptr, "idle_reattach: initial chunk 0 allocated");
+        if (c0) ds.host_tier->attach(0, c0);
+    };
+
+    // 1) Single-GPU: loan wakeup + restore, tight-RAM detach & zero-spin, RAM recovery via finish_request_idle()
+    //    (without manual drain_idle while idle_pending is false), Resource-block wakeup on release_mm_img_host(),
+    //    and zero-spin on stalled RAM-only refill queue.
+    {
+        auto eng = make_ds41_engine(g, cfg, ctx, {0, uint32_t(cfg.n_layer)}, {}, 0, true, 0, nullptr, false);
+        auto &ds = static_cast<Ds41Cuda &>(*eng);
+        check(!eng->drain_idle_collective() && !eng->idle_pending(),
+              "single-GPU DS41 starts with non-collective drain_idle and idle_pending == false");
+        eng->set_ignore_eos(true);
+        const std::vector<uint32_t> tiny = {1u % V, 2u % V, 3u % V};
+        (void)eng->generate_spec(tiny, 1, -1, nullptr);
+        const int lent = ds.lend_device_memory(size_t(1) << 50);
+        check(lent > 0 && eng->idle_pending(), "single-GPU lend_device_memory sets idle_pending == true");
+        eng->drain_idle();
+        check(ds.banks().lent().empty() && !eng->idle_pending(),
+              "single-GPU drain_idle rebuilds lent banks and clears idle_pending");
+
+        attach_test_tier(ds, size_t(1) << 50);
+        eng->drain_idle();
+        check(ds.host_tier->attached_chunks() == 0 &&
+                  ds.host_tier_reattach_block == Ds41HostTierBlock::Ram && !eng->idle_pending(),
+              "single-GPU drain_idle detaches and blocks as Ram under tight RAM with zero spin");
+        (void)eng->generate_spec(tiny, 1, -1, nullptr);
+        check(!eng->idle_pending() && ds.host_tier_reattach_block == Ds41HostTierBlock::Ram,
+              "single-GPU request completion stays idle_pending == false while RAM remains tight");
+
+        ds.host_tier_plan.reserve_bytes = size_t(64) << 20;
+        (void)eng->generate_spec(tiny, 1, -1, nullptr);
+        check(eng->idle_pending() && ds.host_tier_reattach_block == Ds41HostTierBlock::None,
+              "single-GPU request completion detects recovered RAM and sets idle_pending == true");
+        int single_calls = 0;
+        while (eng->idle_pending() && single_calls < 6) {
+            eng->drain_idle();
+            ++single_calls;
+        }
+        check(single_calls == 3 && ds.host_tier->attached_chunks() == 4 && !eng->idle_pending(),
+              "single-GPU drain_idle recovers 0->1->3->4 in 3 slices and clears idle_pending");
+
+        ds.host_tier_chunks.free(3, ds.host_tier->detach(3));
+        ds.host_tier_reattach_block = Ds41HostTierBlock::Resource;
+        (void)eng->generate_spec(tiny, 1, -1, nullptr);
+        check(!eng->idle_pending() && ds.host_tier_reattach_block == Ds41HostTierBlock::Resource,
+              "single-GPU Resource block does not wake on short request without freeing resources");
+        ds.mm_img_host.assign(1024, 1.0f);
+        ds.release_mm_img_host();
+        check(eng->idle_pending() && ds.host_tier_reattach_block == Ds41HostTierBlock::None,
+              "single-GPU release_mm_img_host clears Resource block and publishes idle_pending");
+        eng->drain_idle();
+        check(ds.host_tier->attached_chunks() == 4 && !eng->idle_pending(),
+              "single-GPU drain_idle re-attaches final chunk after release_mm_img_host");
+
+        ds.host_tier->set_frequency_admission(true);
+        ds.bank->set_host_tier(ds.host_tier.get(), /*prefetch=*/false, /*copy_back=*/false,
+                               /*scan_bypass=*/true, /*decode_exclusive=*/false);
+        ds.host_tier_enabled_in_bank = true;
+        ds.bank->queue_refill(0, {0});
+        ds.cluster_idle_pending.store(true, std::memory_order_release);
+        eng->drain_idle();
+        check(!eng->idle_pending(), "single-GPU stalled RAM-only refill queue clears idle_pending immediately");
+    }
+
+    // 2) 2-rank in-process split: follower rank 1 alone has 3 detached chunks (1/4 attached); spec_abort,
+    //    prefill_state, and spec_finish propagate idle_pending() to rank 0, and collective drain_idle()
+    //    recovers 1 chunk/call (3 calls -> 4/4).
+    {
+        auto comms = TpComm::make_inproc({0, 0});
+        const std::array<LayerRange, 2> ranges{{{0, mid}, {mid, uint32_t(cfg.n_layer)}}};
+        int r1_attached_after = -1;
+        std::exception_ptr r1_err;
+        std::mutex init_mu;
+        std::condition_variable init_cv;
+        bool r1_ready = false;
+
+        std::thread th1([&] {
+            std::unique_ptr<LockstepEngine> r1;
+            try {
+                auto inner = make_ds41_engine(g, cfg, ctx, ranges[1], comms[1], 0, true, 0, nullptr, true);
+                auto *ds1 = static_cast<Ds41Cuda *>(inner.get());
+                attach_test_tier(*ds1, size_t(64) << 20);
+                r1 = std::make_unique<LockstepEngine>(std::move(inner), std::make_shared<YocoTpChannel>(comms[1]), 1);
+                {
+                    std::lock_guard<std::mutex> lk(init_mu);
+                    r1_ready = true;
+                }
+                init_cv.notify_all();
+                r1->follow();
+                r1_attached_after = ds1->host_tier ? ds1->host_tier->attached_chunks() : -1;
+            } catch (...) {
+                {
+                    std::lock_guard<std::mutex> lk(init_mu);
+                    r1_err = std::current_exception();
+                    r1_ready = true;
+                }
+                comms[1]->shutdown();
+                init_cv.notify_all();
+            }
+            r1.reset();
+        });
+        struct JoinGuard {
+            std::shared_ptr<TpComm> comm;
+            std::thread &th;
+            bool armed = true;
+            ~JoinGuard() {
+                if (armed) {
+                    if (comm) comm->shutdown();
+                    if (th.joinable()) th.join();
+                }
+            }
+        } guard{comms[0], th1, true};
+
+        auto inner0 = make_ds41_engine(g, cfg, ctx, ranges[0], comms[0], 0, true, 0, nullptr, true);
+        auto r0 = std::make_unique<LockstepEngine>(std::move(inner0), std::make_shared<YocoTpChannel>(comms[0]), 0);
+        r0->attach_cleanup([&th1] { if (th1.joinable()) th1.join(); });
+        guard.armed = false;
+        {
+            std::unique_lock<std::mutex> lk(init_mu);
+            init_cv.wait(lk, [&] { return r1_ready; });
+            if (r1_err) {
+                auto err = r1_err;
+                lk.unlock();
+                comms[0]->shutdown();
+                r0.reset();
+                std::rethrow_exception(err);
+            }
+        }
+
+        check(r0->drain_idle_collective(), "2-rank split reports drain_idle_collective == true");
+        std::vector<uint32_t> prompt(24);
+        for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = uint32_t((i * 7 + 5) % V);
+        r0->set_ignore_eos(true);
+        r0->spec_abort(0);
+        check(r0->idle_pending(), "2-rank spec_abort propagates follower-only detached HostTier to rank 0");
+        r0->prefill_state(prompt, 0);
+        check(r0->idle_pending(), "2-rank prefill_state propagates follower-only detached HostTier to rank 0");
+        (void)r0->generate_spec(prompt, 4, -1, nullptr);
+        check(r0->idle_pending(), "2-rank spec_finish propagates follower-only detached HostTier to rank 0");
+        int calls = 0;
+        while (r0->idle_pending() && calls < 8) {
+            r0->drain_idle();
+            ++calls;
+        }
+        check(calls == 3 && !r0->idle_pending(),
+              "2-rank collective drain_idle recovers follower HostTier at 1 chunk/call (3 calls) and clears idle_pending");
+        r0->stop_followers();
+        r0.reset();
+        std::exception_ptr final_err;
+        {
+            std::lock_guard<std::mutex> lk(init_mu);
+            final_err = r1_err;
+        }
+        check(!final_err && r1_attached_after == 4,
+              "follower rank 1 recovered all 4/4 elastic HostTier chunks cleanly via collective drain_idle");
+    }
+
+    // 3) 2-rank asymmetric unusable teardown: follower marked unusable while tp is alive must shut down tp
+    //    instead of silently skipping collective drain_idle() and deadlocking rank 0.
+    {
+        auto comms = TpComm::make_inproc({0, 0});
+        const std::array<LayerRange, 2> ranges{{{0, mid}, {mid, uint32_t(cfg.n_layer)}}};
+        std::mutex init_mu;
+        std::condition_variable init_cv;
+        bool r1_ready = false;
+
+        std::thread th1([&] {
+            std::unique_ptr<LockstepEngine> r1;
+            try {
+                auto inner = make_ds41_engine(g, cfg, ctx, ranges[1], comms[1], 0, true, 0, nullptr, true);
+                static_cast<Ds41Cuda *>(inner.get())->unusable = true;
+                r1 = std::make_unique<LockstepEngine>(std::move(inner), std::make_shared<YocoTpChannel>(comms[1]), 1);
+                {
+                    std::lock_guard<std::mutex> lk(init_mu);
+                    r1_ready = true;
+                }
+                init_cv.notify_all();
+                r1->follow();
+            } catch (...) {
+                comms[1]->shutdown();
+                std::lock_guard<std::mutex> lk(init_mu);
+                r1_ready = true;
+                init_cv.notify_all();
+            }
+            r1.reset();
+        });
+        struct JoinGuard {
+            std::shared_ptr<TpComm> comm;
+            std::thread &th;
+            bool armed = true;
+            ~JoinGuard() {
+                if (armed) {
+                    if (comm) comm->shutdown();
+                    if (th.joinable()) th.join();
+                }
+            }
+        } guard{comms[0], th1, true};
+
+        auto inner0 = make_ds41_engine(g, cfg, ctx, ranges[0], comms[0], 0, true, 0, nullptr, true);
+        auto r0 = std::make_unique<LockstepEngine>(std::move(inner0), std::make_shared<YocoTpChannel>(comms[0]), 0);
+        r0->attach_cleanup([&th1] { if (th1.joinable()) th1.join(); });
+        guard.armed = false;
+        {
+            std::unique_lock<std::mutex> lk(init_mu);
+            init_cv.wait(lk, [&] { return r1_ready; });
+        }
+        bool drain_threw = false;
+        try { r0->drain_idle(); } catch (const std::exception &) { drain_threw = true; }
+        check(drain_threw && !r0->available() && !r0->idle_pending(),
+              "2-rank unusable follower shuts down tp on collective drain_idle without deadlocking rank 0");
+        r0.reset();
+    }
+    std::puts("ds41 test: idle HostTier re-attach (1-GPU + 2-rank collective split) OK");
+}
 }  // namespace
 
 int ds41_cuda_yoco_tests(const std::string &iq_path) {
     g_yoco_failures = 0;
     if (!device_caps(0).mma_m16n8) return 0;
     run_prefill_det_tick_prof_parity(iq_path);
+    test_idle_reattach_single_and_split(iq_path);
     const std::string parent = std::filesystem::path(iq_path).parent_path().string();
     run_yoco_variant(parent, /*cut_ratio=*/1);
     run_yoco_variant(parent, /*cut_ratio=*/2);

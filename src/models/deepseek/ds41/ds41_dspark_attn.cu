@@ -1,6 +1,5 @@
 // Bidirectional block + SWA ring context MQA attention kernel for DeepSeek-V4.1 DSpark (`mtp.0..2`).
 #include "ds41_kernels.cuh"
-#include "common.cuh"
 #include "common_kernels.cuh"
 
 #include <cmath>

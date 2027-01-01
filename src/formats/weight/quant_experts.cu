@@ -103,7 +103,7 @@ void k_expert_matvec(int fmt, const uint8_t * w, const void * aux, const __half 
         return volta::ex_matvec(fmt, w, aux, nullptr, nullptr, x, y, nullptr, rows, cols, ids, n * topk, topk, per_expert_input, false, stream);
     tqllm::require_mma("k_expert_matvec");
     if (!w || !aux || !x || !y || !ids || rows <= 0 || cols <= 0 ||
-        cols % (fmt == 14 || fmt == 16 ? 128 : fmt == 15 || fmt == 18 || fmt == 19 || fmt == 20 || fmt == 0 ? 64 : 256) || n <= 0 || topk <= 0 || int64_t(n) * topk > 65535)
+        cols % (fmt == 16 ? 128 : fmt == 14 || fmt == 15 || fmt == 18 || fmt == 19 || fmt == 20 || fmt == 0 ? 64 : 256) || n <= 0 || topk <= 0 || int64_t(n) * topk > 65535)
         throw std::invalid_argument("k_expert_matvec: invalid shape");
     if (n <= 8 && expert_mt(fmt) == 2 &&
         k_iq_vec_matvec(fmt, w, aux, x, y, rows, cols, ids, n, topk, per_expert_input, current_dev_tiled_experts(), stream))
@@ -245,7 +245,7 @@ void k_expert_matvec_dedup(int fmt, const uint8_t * w, const void * aux, const _
     if (!tqllm::has_mma_m16n8() && volta::ex_supported(fmt))
         return volta::ex_matvec(fmt, w, aux, nullptr, nullptr, x, y, nullptr, rows, cols, dmap, groups, 1, false, true, stream);
     tqllm::require_mma("k_expert_matvec_dedup");
-    if (!w || !aux || !x || !y || !dmap || rows <= 0 || cols <= 0 || cols % (fmt == 14 || fmt == 16 ? 128 : fmt == 15 || fmt == 18 || fmt == 19 || fmt == 20 || fmt == 0 ? 64 : 256) || groups <= 0 || groups > 65535)
+    if (!w || !aux || !x || !y || !dmap || rows <= 0 || cols <= 0 || cols % (fmt == 16 ? 128 : fmt == 14 || fmt == 15 || fmt == 18 || fmt == 19 || fmt == 20 || fmt == 0 ? 64 : 256) || groups <= 0 || groups > 65535)
         throw std::invalid_argument("k_expert_matvec_dedup: invalid shape");
     // Two 16-row tiles per block (MT 2: per row the same k split and MMA order, bit-identical; GB10 down IQ4_NL 100
     // groups 371 -> 330 us, the paired gate / up launch below stays at MT 1: IQ3_XXS 572 -> 611 us with MT 2)
@@ -358,7 +358,7 @@ void k_expert_matvec2(int fmt, const uint8_t * wa, const void * auxa, const uint
         return volta::ex_matvec(fmt, wa, auxa, wb, auxb, x, ya, yb, rows, cols, ids, n * topk, topk, false, false, stream);
     tqllm::require_mma("k_expert_matvec2");
     if (!wa || !auxa || !wb || !auxb || !x || !ya || !yb || !ids || rows <= 0 || cols <= 0 ||
-        cols % (fmt == 14 || fmt == 16 ? 128 : fmt == 15 || fmt == 18 || fmt == 19 || fmt == 20 || fmt == 0 ? 64 : 256) || n <= 0 || topk <= 0 || int64_t(n) * topk > 65535)
+        cols % (fmt == 16 ? 128 : fmt == 14 || fmt == 15 || fmt == 18 || fmt == 19 || fmt == 20 || fmt == 0 ? 64 : 256) || n <= 0 || topk <= 0 || int64_t(n) * topk > 65535)
         throw std::invalid_argument("k_expert_matvec2: invalid shape");
     if (n <= 8 && expert_mt(fmt) == 2 &&
         k_iq_vec_matvec2(fmt, wa, auxa, wb, auxb, x, ya, yb, rows, cols, ids, n, topk, current_dev_tiled_experts(), stream))
@@ -455,7 +455,7 @@ void k_expert_matvec_dedup2(int fmt, const uint8_t * wa, const void * auxa, cons
     if (!tqllm::has_mma_m16n8() && volta::ex_supported(fmt))
         return volta::ex_matvec(fmt, wa, auxa, wb, auxb, x, ya, yb, rows, cols, dmap, groups, 1, false, true, stream);
     tqllm::require_mma("k_expert_matvec_dedup2");
-    if (!wa || !auxa || !wb || !auxb || !x || !ya || !yb || !dmap || rows <= 0 || cols <= 0 || cols % (fmt == 14 || fmt == 16 ? 128 : fmt == 15 || fmt == 18 || fmt == 19 || fmt == 20 || fmt == 0 ? 64 : 256) || groups <= 0 || groups > 65535)
+    if (!wa || !auxa || !wb || !auxb || !x || !ya || !yb || !dmap || rows <= 0 || cols <= 0 || cols % (fmt == 16 ? 128 : fmt == 14 || fmt == 15 || fmt == 18 || fmt == 19 || fmt == 20 || fmt == 0 ? 64 : 256) || groups <= 0 || groups > 65535)
         throw std::invalid_argument("k_expert_matvec_dedup2: invalid shape");
     dedup2_launch(fmt, wa, auxa, wb, auxb, x, ya, yb, rows, cols, dmap, groups, groups >= dedup_pf_min(fmt), stream);
 }
@@ -581,8 +581,8 @@ void k_expert_gemm(int fmt, const uint8_t * w, const void * aux, const __half * 
     if (!tqllm::has_mma_m16n8() && volta::ex_supported(fmt))
         return volta::ex_gemm(fmt, w, aux, x, y, rows, cols, counts, groups, capacity, experts, topk, per_expert_input, stream);
     tqllm::require_mma("k_expert_gemm");
-    const int k_align = (fmt == 14 || fmt == 16) ? 128
-                      : (fmt == 0 || fmt == 15 || fmt == 18 || fmt == 19 || fmt == 20) ? 64
+    const int k_align = fmt == 16 ? 128
+                      : (fmt == 0 || fmt == 14 || fmt == 15 || fmt == 18 || fmt == 19 || fmt == 20) ? 64
                       : 256;
     if (!w || !aux || !x || !y || !counts || !groups || rows <= 0 || cols <= 0 ||
         cols % k_align || capacity <= 0 || capacity > 65535 * 64 ||

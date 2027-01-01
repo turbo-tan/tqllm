@@ -135,7 +135,7 @@ void multiply_v2_dense(const Mat & m, const void * x, V2DenseActKind act_kind, v
             }
         }
         void * y_chunk = y_bytes + size_t(b) * size_t(m.rows) * out_elem;
-        spec.mma(m, act, count, plan.tile, plan.splits, accum, y_chunk, mode, s);
+        spec.mma(m, act, count, plan.tile, plan.splits, accum, y_chunk, mode, s, nullptr);
         if (!fused) v2_epilogue(m, accum, y_chunk, mode, count, plan.splits, s);
     }
     scratch.release();
@@ -367,6 +367,66 @@ public:
                                      float clamp_scale, cudaStream_t s, void * workspace) const override {
         if (!v2_s8_supported()) return false;
         multiply_v2_dense(m, x, V2DenseActKind::F32ClampedReluSqr, y, mode, tokens, s, workspace, nullptr, clamp_scale);
+        return true;
+    }
+    bool grouped_slices_a8_supported(const Mat * slices, int groups) const override {
+        if (!v2_s8_supported() || !slices || groups < 2 || groups > kV2MaxGroupedSlices) return false;
+        const Mat & s0 = slices[0];
+        const uint32_t rot_out = s0.layout >> 8;
+        if (s0.rows <= 0 || (s0.rows & 127) != 0 || s0.cols <= 0 || (s0.cols & 127) != 0 ||
+            (rot_out != 0u && rot_out != 7u))
+            return false;
+        const bool plain8 = type_ == GGML_FITQ2_PLAIN8;
+        for (int g = 0; g < groups; ++g) {
+            const Mat & m = slices[g];
+            const uint32_t rot_in = m.layout & 0xFFu;
+            const bool rot_in_ok = plain8 ? (rot_in == 0u || rot_in == 7u) : (rot_in == 7u);
+            if (m.fmt != this || m.type != type_ || !m.p || !m.aux || !m.meta ||
+                (reinterpret_cast<uintptr_t>(m.p) & 3u) != 0u ||
+                (reinterpret_cast<uintptr_t>(m.aux) & 15u) != 0u ||
+                (reinterpret_cast<uintptr_t>(m.meta) & 3u) != 0u ||
+                m.rows != s0.rows || m.cols != s0.cols || !rot_in_ok || (m.layout >> 8) != rot_out)
+                return false;
+        }
+        return true;
+    }
+    size_t grouped_slices_a8_workspace_bytes(const Mat * slices, int groups, int tokens) const override {
+        if (!grouped_slices_a8_supported(slices, groups) || tokens <= 0) return 0;
+        return v2_grouped_slices_workspace_bytes(slices[0].rows, slices[0].cols, groups, tokens,
+                                                 slices[0].layout, type_ == GGML_FITQ2_PLAIN8);
+    }
+    bool grouped_slices_project_a8(const Mat * slices, int groups, const float * x, void * y, A8OutMode mode,
+                                   int tokens, cudaStream_t s, void * workspace) const override {
+        if (!grouped_slices_a8_supported(slices, groups) || tokens <= 0 || tokens > max_matvec_cols() || !x || !y)
+            return false;
+        size_t out_align = 0;
+        switch (mode) {
+            case A8OutMode::F32:
+            case A8OutMode::BF16AsF32:  out_align = 4u; break;
+            case A8OutMode::BF16:
+            case A8OutMode::F16FromBf16: out_align = 2u; break;
+            default: return false;
+        }
+        if ((reinterpret_cast<uintptr_t>(x) & 3u) != 0u || (reinterpret_cast<uintptr_t>(y) & (out_align - 1u)) != 0u)
+            return false;
+        const Mat & s0 = slices[0];
+        const bool plain8 = type_ == GGML_FITQ2_PLAIN8;
+        const auto plan = plan_v2_dense_mma(s0.rows, s0.cols, tokens, plain8);
+        const bool fused = v2_plan_uses_fused(plan, s0.layout);
+        const size_t need = v2_grouped_slices_workspace_bytes(s0.rows, s0.cols, groups, tokens, s0.layout, plain8);
+        Scratch scratch(workspace, need, s);
+        char * p = need ? align_ptr_v2(scratch.as<char>(), 16u) : nullptr;
+        const int total_toks = groups * tokens;
+        const A8Act act = make_v2_act_view(p, s0.cols, total_toks);
+        p += fitq2_act_buf_bytes(s0.cols, total_toks);
+        auto * accum = fused ? nullptr : reinterpret_cast<float *>(p);
+        const V2DenseSlices tbl = make_v2_dense_slices(slices, groups);
+        v2_activate_grouped(tbl, s0.cols, x, tokens, act, s);
+        spec_.mma(s0, act, tokens, plan.tile, plan.splits, accum, fused ? y : nullptr, mode, s, &tbl);
+        if (!fused) {
+            v2_epilogue_grouped(tbl, s0.rows, accum, y, mode, tokens, plan.splits, block_out(s0.layout), s);
+        }
+        scratch.release();
         return true;
     }
     void dequant_h(const Mat & m, __half * out, cudaStream_t s) const override {

@@ -26,6 +26,7 @@ inline constexpr Flag ALL[] = {
     {"TQLLM_GLM_EXPERT_BUDGET_MB", Kind::User, "banks + 25 %", "GLM-5.3-Flash: device bytes the expert banks plus loader staging may hold. With TQLLM_GLM_EXPERT_SLOTS it caps them; on its own it turns on the shared byte-budget plan (src/experts/expert_bank_plan.hpp), which gives every MoE layer top-k slots and the rest of the bytes to the layers whose routing spreads over more experts (measured over the prompt, re-planned when it ends)", ""},
     {"TQLLM_GLM_EXPERTS", Kind::User, "-", "GLM-5.3-Flash: packed expert file (glm-pack-experts MODEL.gguf OUT.tqfnexp) for the expert banks: a bank miss copies the expert instead of repacking it; the engine page-locks it when it is at most half the host RAM, which also lets it prefetch (TQLLM_GLM_EXPERT_PF); a bigger file copies misses through pinned staging", ""},
     {"TQLLM_HOST_TIER", Kind::User, "auto", "DeepSeek-V4.1 / NemoChonk: elastic pinned host RAM tier for cold experts (auto: up to 60 % of host RAM, or when routed experts exceed host RAM up to 84 % with direct I/O / 75 % without direct I/O including NemoChonk and Windows, in 512 MiB chunks on discrete GPUs, off under WSL; NemoChonk on one GPU pins no more than the experts missing in VRAM need; off / 0: disable; N: cap at N GiB)", ""},
+    {"TQLLM_HOST_TIER_RESERVE", Kind::User, "auto", "DeepSeek-V4.1 / NemoChonk: host RAM kept available beside pinned HostTier chunks (auto: 5 % of host RAM clamped to engine bounds, or 9 % for oversized direct-I/O models; N: explicit reserve in GiB >= 1.0, clamped to 4096; unified-memory GPUs keep their system floor)", ""},
     {"TQLLM_DS41_SUFFIX_DRAFT", Kind::User, "auto", "DeepSeek-V4.1: SuffixCopy context-lookup speculative drafting depth (auto: adaptive up to 6 tokens, 0 / off: disable, 1..7: explicit max draft tokens)", ""},
     {"TQLLM_DS41_DRAFT", Kind::User, "0", "DeepSeek-V4.1: enable session-aware n-gram drafting (per-request SuffixCopy(2) + 32K session SuffixCopy(3) + adaptive policy) beside SuffixCopy (1 enables, 0 keeps default SuffixCopy)", ""},
     {"TQLLM_DS41_DSPARK_CONF", Kind::User, "auto", "DeepSeek-V4.1: DSpark neural drafter confidence gating (auto: survival policy slot0>=0.65 / cum>=0.48 on partial-VRAM expert banks, 0.25 / 0.15 on full-VRAM banks; 0 / off: accept all draft slots; float in [0.0, 1.0]: explicit per-slot cutoff)", ""},
@@ -74,6 +75,7 @@ inline constexpr Flag ALL[] = {
     {"TQFN_DFL_HEAD_K3", Kind::Retired, "-", "removed", "the measured default (4-bit u4h draft head, 3-bit k3 verify head) is the only path"},
     {"TQFN_DFL_TREE", Kind::User, "1", "0 / 1: 1 (default) = DFlash2 multi-branch tree verification; 0 = linear chain verification", ""},
     {"TQFN_DFL_TREE_BUDGET", Kind::Debug, "7", "Draft node budget (1..15) for DFlash2 tree verification (total verify tokens = budget + 1)", ""},
+    {"TQFN_KEEP_MTP_WITH_DFLASH", Kind::Debug, "0", "1: keep the MTP expert bank loaded alongside DFlash2 under --drafter auto on full-resident Ampere+ GPUs", ""},
     {"TQFN_COPY_MIN", Kind::Debug, "6", "Tokens of the text's end that must match before a copy draft replaces the DFlash2 tree (or its chain), and the least length of the copy (0 = never). With --exact on a copy has at most 7 tokens, so 8 or more turns these copies off there", ""},
     {"TQFN_DRAFT_VOCAB", Kind::User, "-", "FILE: the MTP draft vocabulary (overrides the manifest's draft_vocab)", ""},
     {"TQFN_GPU_PLE", Kind::Debug, "1", "1 / 0: map per-layer token embeddings into device-readable pinned host memory when enough host RAM is free", ""},
@@ -87,9 +89,10 @@ inline constexpr Flag ALL[] = {
     {"TQFN_PREFILL_INT8", Kind::User, "0", "1 / 2: int8 activations for the layer-major expert GEMMs (per-32 / per-token scales)", ""},
     {"TQFN_PREFILL_MXFP8", Kind::Debug, "1", "1 / 0: resident SM121 MXFP8 cuBLASLt GEMM for dense prefill projections >= --dense-min tokens", ""},
     {"TQFN_PRESENCE_LASTN", Kind::User, "64", "N: Flash-Next presence_penalty window, the last N output tokens (0 = the whole output, as OpenAI / vLLM)", ""},
-    {"TQFN_LOOP_BREAK", Kind::User, "0", "M: when the sampled output ends in three back-to-back copies of a block of >= M tokens, the token that would start a fourth copy is dropped from the candidates (runs with a shorter period, and text repeated later with other text between, are never touched); 0 = off. Greedy requests are unchanged", ""},
+    {"TQFN_LOOP_BREAK", Kind::User, "0", "M: when the sampled output ends in three back-to-back copies of a block of >= M tokens, the token that would start a fourth copy is dropped from the candidates (0 = off; clamped to 0..16384, greedy requests unchanged). Runs with a shorter period and text repeated with other text between are never touched. If every filtered candidate is dropped (including top_k=1 or a single GPU-filtered candidate) or has zero mass left after penalties, the row is rebuilt from full logits over non-banned tokens; if no non-banned token exists, sampling is left unchanged", ""},
     {"TQFN_TAIL_SKIP", Kind::Retired, "-", "removed", "--exact off (tail skip at rank 8)"},
-    {"TQFN_VERIFY_HEAD", Kind::Debug, "k3", "k3 / u4h / 0: quantized top-16 candidate verify head with exact Q6_K rescore (0 disables)", ""}
+    {"TQFN_VERIFY_HEAD", Kind::Debug, "k3", "k3 / u4h / 0: quantized top-16 candidate verify head with exact Q6_K rescore (0 disables)", ""},
+    {"TQLLM_MONGREL_KV_HMAC_KEY", Kind::User, "-", "HMAC-SHA256 shared secret for verifying MongrelKV page manifests (mutually exclusive with --mongrel-kv-hmac-key-file; requires --enable-mongrel-kv-dir or --allow-mongrel-kv-inline)", ""}
 };
 inline const Flag * find(const char * name) {
     for (const auto & f : ALL)

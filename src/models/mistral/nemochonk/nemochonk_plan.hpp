@@ -1,14 +1,19 @@
 #pragma once
 // Pure CUDA-free VRAM / host-RAM budget planner and multi-GPU layer split planner for NemoChonk.
+#include "nemochonk_unified_rules.hpp"
 #include "cpu_iq.hpp"
 #include "cpu_kquant.hpp"
+#include "device_caps_rules.hpp"
 #include "expert_bank_plan.hpp"
 #include "fitq_rules.hpp"
+#include "fnt_slots.hpp"
 #include "graph_plan.hpp"
 #include "host_expert_tier_plan.hpp"
 #include "host_pinned_chunk.hpp"
 #include "image_cache_key.hpp"
 #include "nemochonk_config.hpp"
+#include "nemochonk_dense_quant_rules.hpp"
+#include "nemochonk_prefill_rules.hpp"
 #include "nemochonk_preload_rules.hpp"
 #include "prefill_windows.hpp"
 #include "sized_slots_gguf.hpp"
@@ -146,72 +151,21 @@ inline uint64_t nemochonk_tensor_bytes_safe(const GgufFile & g, const std::strin
     return it == g.tensors.end() ? 0u : it->second.bytes;
 }
 
-enum class NemoChonkDenseQuant : uint8_t { Off = 0, Q8_0 = 1, Fp8 = 2, NvFp4 = 3 };
-
-inline NemoChonkDenseQuant nemochonk_resolve_dense_quant(const std::string & mode, bool mxfp8_native,
-                                                         bool nvfp4_native = false,
-                                                         bool vram_constrained = false) noexcept {
-    if (mode == "q8_0") return NemoChonkDenseQuant::Q8_0;
-    if (mode == "fp8") return NemoChonkDenseQuant::Fp8;
-    if (mode == "nvfp4") return NemoChonkDenseQuant::NvFp4;
-    if (mode == "auto") {
-        if (nvfp4_native && vram_constrained) return NemoChonkDenseQuant::NvFp4;
-        return mxfp8_native ? NemoChonkDenseQuant::Fp8 : NemoChonkDenseQuant::Q8_0;
-    }
-    return NemoChonkDenseQuant::Off;
-}
-
-// What one rank of a layer split brings to the choice: memory left for weights, and the formats its GPU has kernels for.
-struct NemoChonkRankMemory { uint64_t room = 0; uint32_t mxfp8_native = 0, nvfp4_native = 0; };
-
-// One format for all ranks of a split, from the same facts on every rank: "auto" on each GPU's own free memory could
-// give the layers of one model two formats. A format is native only when every GPU has it. `need`: the weights unquantized.
-inline NemoChonkDenseQuant nemochonk_resolve_split_dense_quant(const std::string & mode, const std::vector<NemoChonkRankMemory> & ranks,
-                                                               uint64_t need) noexcept {
-    uint64_t room = 0;
-    bool mxfp8 = !ranks.empty(), nvfp4 = !ranks.empty();
-    for (const auto & r : ranks) {
-        room += r.room;
-        mxfp8 = mxfp8 && r.mxfp8_native;
-        nvfp4 = nvfp4 && r.nvfp4_native;
-    }
-    return nemochonk_resolve_dense_quant(mode, mxfp8, nvfp4, room < need);
-}
-
-inline bool nemochonk_role_is_dense_quant_sensitive(NemoChonkRole role) noexcept {
-    return role == NemoChonkRole::FfnGateInp || role == NemoChonkRole::SsmAlpha ||
-           role == NemoChonkRole::SsmBeta || role == NemoChonkRole::IdxAttnK ||
-           role == NemoChonkRole::IdxProj;
-}
-
-inline bool nemochonk_name_is_dense_quant_sensitive(const std::string & name) noexcept {
-    return name.find("gate_inp") != std::string::npos || name.find(".gate.weight") != std::string::npos ||
-           name.find("ssm_alpha") != std::string::npos || name.find("w_decay") != std::string::npos ||
-           name.find("ssm_beta") != std::string::npos || name.find("w_beta") != std::string::npos ||
-           name.find("indexer.attn_k") != std::string::npos || name.find("indexer.wk") != std::string::npos ||
-           name.find("indexer.proj") != std::string::npos || name.find("indexer.weights_proj") != std::string::npos;
-}
-
-inline bool nemochonk_should_quantize_dense_mat(uint32_t src_type, int rows, int cols,
-                                                NemoChonkDenseQuant mode, bool is_sensitive = false) noexcept {
-    if (mode == NemoChonkDenseQuant::Off || is_sensitive) return false;
-    if (src_type != GGML_BF16 && src_type != GGML_F16) return false;
-    if (mode == NemoChonkDenseQuant::NvFp4) return rows >= 64 && (rows % 16) == 0 && cols >= 64 && (cols % 64) == 0;
-    const int align = (mode == NemoChonkDenseQuant::Q8_0) ? 64 : 32;
-    return rows >= 64 && cols >= align && (cols % align) == 0;
-}
-
-inline uint64_t nemochonk_dense_quant_bytes(int rows, int cols, NemoChonkDenseQuant mode) noexcept {
-    if (rows <= 0 || cols <= 0) return 0u;
-    if (mode == NemoChonkDenseQuant::Q8_0) return uint64_t(rows) * uint64_t(cols / 32) * 34u;
-    if (mode == NemoChonkDenseQuant::Fp8) return uint64_t(rows) * uint64_t(cols + cols / 32);
-    if (mode == NemoChonkDenseQuant::NvFp4) return uint64_t(rows) * (uint64_t(cols / 2) + uint64_t(cols / 16) + 4u);
-    return uint64_t(rows) * uint64_t(cols) * 2u;
-}
-
 // Runtime GPU bytes of a dense matrix:
+inline uint64_t nemochonk_fp8_scratch_bytes(uint64_t max_fp8_w_b, uint64_t max_fp8_rows, uint64_t C,
+                                            uint64_t max_in_cols, bool staged_cu_ws) noexcept {
+    if (max_fp8_w_b == 0u) return 0u;
+    const uint64_t fp8_x_b = C * max_in_cols + (C * max_in_cols) / 32u;
+    if (!staged_cu_ws) return fp8_x_b;
+    // Matches CUDA Blackwell Fp8Gemm::init() (w8 + x8 + sw/sx + mx_sw/mx_sx + 64 MiB cuBLASLt workspace).
+    return max_fp8_w_b + max_fp8_w_b / 32u + fp8_x_b +
+           8u * (max_fp8_rows + C) + 524288u + (uint64_t(64) << 20);
+}
+
+// Per-tensor VRAM bytes for one dense NemoChonk tensor (repacked size, matching nemochonk_cuda.cpp).
 // - Q8_0 loads as compact Q8E (34 B/32) when cols % 64 == 0, else expands 34->36 B/32 as I8H.
-// - IQ4_NL loads as native IQ4L (18 B/32) when cols % 128 == 0, else expands 18->36 B/32 via Q8_0/I8H.
+// - IQ4_NL loads as native IQ4L (18 B/32) when cols % iq4nl_col_align(mma) == 0, else expands 18->36 B/32 via Q8_0/I8H.
+//   `mma`: the card has the m16n8 tensor-core kernels; false counts the larger size.
 // - Q6_K repacks 210 B/256 into 192 B codes + 20 B padded aux = 212 B/256 (K6 / K6T).
 inline uint64_t nemochonk_dense_vram_bytes(const GgufFile & g, const std::string & name,
                                            uint64_t * max_dequant_half_bytes = nullptr,
@@ -220,7 +174,10 @@ inline uint64_t nemochonk_dense_vram_bytes(const GgufFile & g, const std::string
                                            bool * need_i8_slab = nullptr,
                                            bool force_f32_vec = false,
                                            NemoChonkDenseQuant dense_quant = NemoChonkDenseQuant::Off,
-                                           bool is_router = false) {
+                                           bool is_router = false, bool mma = false,
+                                           bool mxfp8_native = false,
+                                           uint64_t * max_fp8_w_bytes = nullptr,
+                                           uint64_t * max_fp8_rows = nullptr) {
     const auto it = g.tensors.find(name);
     if (it == g.tensors.end()) return 0u;
     const auto & t = it->second;
@@ -245,7 +202,7 @@ inline uint64_t nemochonk_dense_vram_bytes(const GgufFile & g, const std::string
     }
     if (eff_type == GGML_Q8_0 && (t.ne.empty() || (t.ne[0] % 64u) != 0u)) {
         b = (b / 34u) * 36u + (b % 34u);
-    } else if (eff_type == GGML_IQ4_NL && (t.ne.empty() || (t.ne[0] % 128u) != 0u)) {
+    } else if (eff_type == GGML_IQ4_NL && (t.ne.empty() || (t.ne[0] % uint64_t(iq4nl_col_align(mma))) != 0u)) {
         b = (b / 18u) * 36u + (b % 18u);
     } else if (eff_type == GGML_Q6_K) {
         b = (b / 210u) * 212u + (b % 210u);
@@ -264,16 +221,25 @@ inline uint64_t nemochonk_dense_vram_bytes(const GgufFile & g, const std::string
     if (!is_float && !gguf_is_fitq2(eff_type) && t.ne.size() >= 2 && t.ne[0] > 0) {
         uint64_t elems = 1;
         for (uint64_t d : t.ne) elems *= d;
+        const uint64_t cols = t.ne[0];
+        const uint64_t rows = elems / cols;
+        const bool native_mxfp8 = mxfp8_native && eff_type == GGML_MXFP8 && (rows % 16u) == 0u && (cols % 32u) == 0u;
+        if (native_mxfp8) {
+            if (max_fp8_w_bytes) *max_fp8_w_bytes = std::max(*max_fp8_w_bytes, elems);
+            if (max_fp8_rows) *max_fp8_rows = std::max(*max_fp8_rows, rows);
+            return b;
+        }
         const bool direct_i8 = (eff_type == GGML_X3 || eff_type == GGML_IQ4_XS);
         if (max_i8_w_bytes) {
             *max_i8_w_bytes = std::max(*max_i8_w_bytes, elems);
             if (need_i8_slab && !direct_i8) *need_i8_slab = true;
         }
-        // Permanent dequant_half is omitted when dense projections have native fused GEMM (Q8_0/IQ4_NL/Q6_K/NVF4)
-        // or run via INT8/slab prefill (MXFP8 & EXL3 use slabbed dequant_rows_h / direct dequant_i8).
+        // Permanent dequant_half is omitted when dense projections have native fused GEMM
+        // (Q8_0/IQ4_NL/Q6_K/NVF4 on mma cards with cols % 64 == 0) or run via INT8/slab prefill
+        // (MXFP8 & EXL3 use slabbed dequant_rows_h / direct dequant_i8).
+        const bool has_fused_gemm = nemochonk_dense_has_fused_gemm(eff_type, cols, mma);
         const bool needs_perm_dq =
-            (eff_type != GGML_Q8_0 && eff_type != GGML_IQ4_NL && eff_type != GGML_Q6_K &&
-             eff_type != GGML_NVFP4G && eff_type != 1018u) &&
+            !has_fused_gemm &&
             !(max_i8_w_bytes && (eff_type == GGML_X3 || eff_type == GGML_MXFP8));
         if (max_dequant_half_bytes && needs_perm_dq) {
             *max_dequant_half_bytes = std::max(*max_dequant_half_bytes, elems * 2u);
@@ -365,7 +331,9 @@ inline uint64_t nemochonk_fitq2_scratch_bytes(const GgufFile & g, const NemoChon
 inline NemoChonkVramPlan nemochonk_plan_vram(const GgufFile & g, const NemoChonkConfig & cfg, uint32_t context,
                                              bool with_mtp = false, bool use_prefill_int8 = false,
                                              uint64_t vram_budget_bytes = 0,
-                                             NemoChonkDenseQuant dense_quant = NemoChonkDenseQuant::Off) {
+                                             NemoChonkDenseQuant dense_quant = NemoChonkDenseQuant::Off,
+                                             int chunk_override = 0, bool mma = false,
+                                             bool mxfp8_native = false) {
     NemoChonkVramPlan plan;
     plan.embed_on_host = (vram_budget_bytes == 0 || vram_budget_bytes <= kNemoChonkHostEmbdVramThreshold || true);
     plan.layer_non_expert_bytes.assign(size_t(cfg.n_layer), 0);
@@ -373,9 +341,11 @@ inline NemoChonkVramPlan nemochonk_plan_vram(const GgufFile & g, const NemoChonk
     plan.tok_embd_bytes = nemochonk_tensor_bytes_safe(g, nemochonk_tensor_name(cfg, -1, NemoChonkRole::TokenEmbd));
     bool any_bf16_dense = false;
     plan.head_bytes = nemochonk_dense_vram_bytes(g, nemochonk_tensor_name(cfg, -1, NemoChonkRole::Output),
-                                                 nullptr, &any_bf16_dense, nullptr, nullptr, false, dense_quant, false);
+                                                 nullptr, &any_bf16_dense, nullptr, nullptr, false, dense_quant, false, mma);
     uint64_t max_dq_b = 0;
     uint64_t max_i8_w_b = 0;
+    uint64_t max_fp8_w_b = 0;
+    uint64_t max_fp8_rows = 0;
     bool need_i8_slab = false;
     uint64_t * i8_w_ptr = use_prefill_int8 ? &max_i8_w_b : nullptr;
     bool * i8_slab_ptr = use_prefill_int8 ? &need_i8_slab : nullptr;
@@ -392,7 +362,8 @@ inline NemoChonkVramPlan nemochonk_plan_vram(const GgufFile & g, const NemoChonk
         auto add_m = [&](NemoChonkRole r) {
             dense += nemochonk_dense_vram_bytes(g, nemochonk_tensor_name(cfg, i, r),
                                                 &max_dq_b, &any_bf16_dense, i8_w_ptr, i8_slab_ptr, false,
-                                                dense_quant, nemochonk_role_is_dense_quant_sensitive(r));
+                                                dense_quant, nemochonk_role_is_dense_quant_sensitive(r), mma,
+                                                mxfp8_native, &max_fp8_w_b, &max_fp8_rows);
         };
         auto add_v = [&](NemoChonkRole r) {
             dense += nemochonk_dense_vram_bytes(g, nemochonk_tensor_name(cfg, i, r),
@@ -473,14 +444,16 @@ inline NemoChonkVramPlan nemochonk_plan_vram(const GgufFile & g, const NemoChonk
         plan.layer_non_expert_bytes[size_t(i)] = dense;
         plan.non_expert_bytes += dense;
     }
-    const uint64_t C = std::min<uint64_t>(context, uint64_t(nemochonk_default_chunk(cfg.hidden)));
+    const uint64_t C = std::min<uint64_t>(
+        context, uint64_t(nemochonk_resolve_chunk(chunk_override, nemochonk_default_chunk(cfg.hidden), cfg.n_expert_used)));
     if (with_mtp && cfg.has_mtp && cfg.n_layer > 0) {
         const size_t last = size_t(cfg.n_layer - 1);
         uint64_t mtp_dense = kv_per_attn;
         auto add_mm = [&](NemoChonkRole r) {
             mtp_dense += nemochonk_dense_vram_bytes(g, nemochonk_mtp_tensor_name(cfg, r),
                                                     &max_dq_b, &any_bf16_dense, i8_w_ptr, i8_slab_ptr, false,
-                                                    dense_quant, nemochonk_role_is_dense_quant_sensitive(r));
+                                                    dense_quant, nemochonk_role_is_dense_quant_sensitive(r), mma,
+                                                    mxfp8_native, &max_fp8_w_b, &max_fp8_rows);
         };
         auto add_mv = [&](NemoChonkRole r) {
             mtp_dense += nemochonk_dense_vram_bytes(g, nemochonk_mtp_tensor_name(cfg, r),
@@ -564,8 +537,14 @@ inline NemoChonkVramPlan nemochonk_plan_vram(const GgufFile & g, const NemoChonk
                                     : 0u;
         i8_scr = max_i8_w_b + C * max_in_cols + (uint64_t(32) << 20) + slab_b;
     }
+    // `mma` distinguishes CUDA cuBLASLt (unpacks packed weights into w8/mx_sw + 64 MiB workspace) from
+    // non-MMA native MXFP8 backends that read packed weights directly and only allocate activation scratch.
+    const uint64_t fp8_scr = mxfp8_native
+        ? nemochonk_fp8_scratch_bytes(max_fp8_w_b, max_fp8_rows, C, max_in_cols, mma)
+        : 0u;
     const uint64_t fitq2_scr = nemochonk_fitq2_scratch_bytes(g, cfg, C);
-    plan.scratch_per_rank_bytes = core_scr + std::max(gdp_scr, dsa_scr) + idx_scr + layer_union + max_dq_b + i8_scr + fitq2_scr;
+    plan.scratch_per_rank_bytes =
+        core_scr + std::max(gdp_scr, dsa_scr) + idx_scr + layer_union + max_dq_b + i8_scr + fp8_scr + fitq2_scr;
     return plan;
 }
 
@@ -671,10 +650,23 @@ inline constexpr bool nemochonk_should_use_thp(uint64_t chunk_bytes, uint64_t re
                                      sync_defrag, free_thp_bytes, thp_bytes);
 }
 
+// Split-time estimate of usable HostTier bytes for NemoChonk multi-GPU spill classification,
+// honoring TQLLM_HOST_TIER and TQLLM_HOST_TIER_RESERVE before layer bounds are chosen.
+inline size_t nemochonk_est_host_tier_bytes(size_t host_avail, double cap_frac, HostTierEnv env = {}) noexcept {
+    if (env.mode == HostTierEnv::Off || !host_avail) return 0u;
+    const size_t after_res = env.reserve_bytes > 0
+                                 ? (host_avail > env.reserve_bytes ? (host_avail - env.reserve_bytes) : 0u)
+                                 : host_avail;
+    if (env.mode == HostTierEnv::CapGiB) return std::min(after_res, env.cap_bytes);
+    return std::min(after_res, size_t(double(host_avail) * cap_frac));
+}
+
 // Available-RAM reserve floor used when attaching elastic HostTier chunks:
-// - Multi-rank hosts (`local_ranks > 1`) enforce at least 2.5 GiB per local rank so post-startup prompt
-//   buffers (`avail_host = host_avail / local_ranks`) keep super-window headroom on 3-4 GPU 64 GiB hosts
-//   without raising the floor on 2-GPU 128 GiB hosts where `reserve_bytes` already exceeds 5 GiB.
+// - Multi-rank hosts (`local_ranks > 1`) enforce at least 2.5 GiB per local rank in auto reserve mode so
+//   post-startup prompt buffers (`avail_host = host_avail / local_ranks`) keep super-window headroom on
+//   3-4 GPU 64 GiB hosts without raising the floor on 2-GPU 128 GiB hosts where `reserve_bytes` already
+//   exceeds 5 GiB. When `explicit_reserve` is true (`TQLLM_HOST_TIER_RESERVE`), the requested `reserve_bytes`
+//   is used directly without the 2.5 GiB/rank floor while downstream-rank headroom and hysteresis stay intact.
 // - Post-startup (drain_idle): 1-chunk hysteresis above the floor to prevent oscillation.
 // - First fit on upstream multi-GPU ranks (`rem_downstream > 0`): leaves each downstream local rank its
 //   minimum viable chunk floor plus 1 chunk of headroom.
@@ -682,12 +674,13 @@ inline constexpr bool nemochonk_should_use_thp(uint64_t chunk_bytes, uint64_t re
 //   (attach loop itself still checks `avail >= floor + chunk_bytes`).
 inline constexpr size_t nemochonk_host_tier_attach_reserve(
     size_t reserve_bytes, size_t chunk_bytes, bool fitted_once,
-    size_t rem_downstream, int min_viable_chunks, size_t local_ranks = 1u) noexcept {
+    size_t rem_downstream, int min_viable_chunks, size_t local_ranks = 1u,
+    bool explicit_reserve = false) noexcept {
     if (chunk_bytes == 0u) return reserve_bytes;
     constexpr size_t kMax = std::numeric_limits<size_t>::max();
     constexpr size_t kPromptHeadroomPerRank = size_t(2560) << 20;  // 2.5 GiB per local rank
     size_t floor_bytes = reserve_bytes;
-    if (local_ranks > 1u) {
+    if (!explicit_reserve && local_ranks > 1u) {
         const size_t rank_floor = (local_ranks > kMax / kPromptHeadroomPerRank)
                                       ? kMax
                                       : (local_ranks * kPromptHeadroomPerRank);
@@ -820,14 +813,14 @@ inline constexpr int nemochonk_super_min_single_chunk(bool fitq2_experts, bool n
 
 // Transient GPU VRAM required for a layer-outer super-window of `tokens` tokens with sub-batch `batch_cap`:
 // whole_lat_h [tokens, L] FP16 + whole_lat_acc [tokens, L] FP32 + whole_weights [tokens, K] FP32 +
-// d_batch_xh [batch_cap, L] FP16 + double-buffered metadata (counts[E], groups[E * chunk], gather/scatter[2 * batch_cap]).
+// d_batch_xh [batch_cap, L] FP16 + quad-buffered metadata (counts[E], groups[E * chunk], gather/scatter[2 * batch_cap]).
 inline uint64_t nemochonk_super_prefill_dev_bytes(int tokens, int latent_dim, int top_k, int batch_cap,
                                                   int n_expert = 512, int chunk = 512) {
     if (tokens <= 0 || latent_dim <= 0 || top_k <= 0 || batch_cap <= 0) return 0;
     const uint64_t t = uint64_t(tokens), L = uint64_t(latent_dim), K = uint64_t(top_k), B = uint64_t(batch_cap);
     const uint64_t E = uint64_t(std::max(0, n_expert));
     const uint64_t C = uint64_t(std::max(0, chunk));
-    const uint64_t meta_b = 2u * (E + E * C + 2u * B) * 4u;
+    const uint64_t meta_b = 4u * (E + E * C + 2u * B) * 4u;
     return t * (L * 6u + K * 4u) + B * L * 2u + meta_b + (uint64_t(4) << 20);
 }
 
@@ -856,33 +849,39 @@ inline uint64_t nemochonk_super_prefill_host_bytes(int tokens, int hidden, int h
 // [kNemoChonkSuperMinSingleChunk .. chunk] so incremental prefills reuse the 3-stage async NVMe pipeline
 // while staying resident in GPU `streams_buf` (`single_chunk_in_vram = true`).
 // For 2-chunk prompts (chunk < total < 2 * chunk), only the full `total` window avoids a second pass.
+// `shared_floor` > 0: GPU and CPU share one memory (GB10), so both parts must fit in it together, above that floor.
 // Returns 0 if chunked prefill should be used instead.
 inline int nemochonk_choose_super_window(int total, int chunk, int max_win,
                                          int hidden, int hc_mult, int latent_dim, int top_k,
                                          uint64_t free_vram, uint64_t avail_host_ram,
                                          int n_expert = 512, uint64_t nvme_stage_bytes = 0,
                                          bool allow_single_chunk = false,
-                                         bool single_chunk_in_vram = true) {
+                                         bool single_chunk_in_vram = true, uint64_t shared_floor = 0) {
     if (chunk <= 0 || total <= 0 || max_win <= 0) return 0;
     constexpr uint64_t kVramSpare = uint64_t(256) << 20;
     constexpr uint64_t kHostSpare = uint64_t(512) << 20;
     if (free_vram <= kVramSpare || avail_host_ram <= kHostSpare) return 0;
     const uint64_t v_lim = free_vram - kVramSpare;
     const uint64_t h_lim = avail_host_ram - kHostSpare;
+    const uint64_t one_pool = std::min(free_vram, avail_host_ram);
+    const uint64_t both_lim = one_pool > shared_floor ? one_pool - shared_floor : 0;
+    const auto room = [&](uint64_t dev, uint64_t host) {
+        return dev <= v_lim && host <= h_lim && (!shared_floor || (dev <= both_lim && host <= both_lim - dev));
+    };
     if (total <= chunk) {
         if (!allow_single_chunk || total < kNemoChonkSuperMinSingleChunkNvme || total > max_win) return 0;
         const int batch_cap = total * std::max(1, top_k);
-        if (nemochonk_super_prefill_dev_bytes(total, latent_dim, top_k, batch_cap, n_expert, total) > v_lim) return 0;
+        const uint64_t dev_need = nemochonk_super_prefill_dev_bytes(total, latent_dim, top_k, batch_cap, n_expert, total);
         const uint64_t host_need = nemochonk_super_prefill_host_bytes(
             total, hidden, hc_mult, top_k, total, nvme_stage_bytes, single_chunk_in_vram);
-        return host_need <= h_lim ? total : 0;
+        return room(dev_need, host_need) ? total : 0;
     }
     if (max_win <= chunk) return 0;
     const int capped = std::min(total, max_win);
     const int batch_cap = chunk * std::max(1, top_k);
     auto fits = [&](int w) {
-        return nemochonk_super_prefill_dev_bytes(w, latent_dim, top_k, batch_cap, n_expert, chunk) <= v_lim &&
-               nemochonk_super_prefill_host_bytes(w, hidden, hc_mult, top_k, chunk, nvme_stage_bytes) <= h_lim;
+        return room(nemochonk_super_prefill_dev_bytes(w, latent_dim, top_k, batch_cap, n_expert, chunk),
+                    nemochonk_super_prefill_host_bytes(w, hidden, hc_mult, top_k, chunk, nvme_stage_bytes));
     };
     const auto w = largest_prefill_window(capped, chunk, [&](int n) { return fits(n) ? std::optional(n) : std::nullopt; });
     return w ? *w : 0;
@@ -1362,7 +1361,9 @@ inline NemoChonkBudgetPlan nemochonk_plan_budget(const GgufFile & g, const NemoC
                                                  uint32_t requested_ctx, uint64_t vram_cap_bytes,
                                                  long fit_target_mb = -1, bool with_mtp = true,
                                                  bool allow_ctx_shrink = true, uint32_t min_ctx = 4096,
-                                                 NemoChonkDenseQuant dense_quant = NemoChonkDenseQuant::Off) {
+                                                 NemoChonkDenseQuant dense_quant = NemoChonkDenseQuant::Off,
+                                                 int chunk_override = 0, bool mma = false,
+                                                 bool mxfp8_native = false) {
     NemoChonkBudgetPlan out;
     out.vram_cap_bytes = vram_cap_bytes;
     out.keep_free_bytes = nemochonk_keep_free_for_cap(vram_cap_bytes, fit_target_mb);
@@ -1387,6 +1388,8 @@ inline NemoChonkBudgetPlan nemochonk_plan_budget(const GgufFile & g, const NemoC
 
     bool any_quant_dense = false;
     uint64_t max_dq_elems = 0;
+    uint64_t max_fp8_w_b = 0;
+    uint64_t max_fp8_rows = 0;
     for (const auto & kv : g.tensors) {
         const auto & t = kv.second;
         if (kv.first == nemochonk_tensor_name(cfg, -1, NemoChonkRole::TokenEmbd) ||
@@ -1394,17 +1397,26 @@ inline NemoChonkBudgetPlan nemochonk_plan_budget(const GgufFile & g, const NemoC
             t.ne.size() != 2) {
             continue;
         }
-        if (t.type == GGML_NVFP4G || gguf_is_fitq2(t.type)) continue;  // native kernels, no dequant_half (as in nemochonk_dense_vram_bytes)
-        if (t.type != GGML_BF16 && t.type != GGML_F16 && t.type != GGML_F32) {
-            any_quant_dense = true;
-            max_dq_elems = std::max(max_dq_elems, t.ne[0] * t.ne[1]);
-        } else if (t.ne[0] > 0 && nemochonk_should_quantize_dense_mat(
-                                      t.type, int(t.ne[1]),
-                                      int(t.ne[0]), dense_quant,
-                                      nemochonk_name_is_dense_quant_sensitive(kv.first))) {
-            any_quant_dense = true;
-            max_dq_elems = std::max(max_dq_elems, t.ne[0] * t.ne[1]);
+        if (gguf_is_fitq2(t.type)) continue;  // native A8 kernels, no dequant_half (as in nemochonk_dense_vram_bytes)
+        const uint64_t cols = t.ne[0], rows = t.ne[1];
+        const uint64_t elems = cols * rows;
+        uint32_t eff_type = t.type;
+        if ((t.type == GGML_BF16 || t.type == GGML_F16) && cols > 0 &&
+            nemochonk_should_quantize_dense_mat(t.type, int(rows), int(cols), dense_quant,
+                                                nemochonk_name_is_dense_quant_sensitive(kv.first))) {
+            eff_type = (dense_quant == NemoChonkDenseQuant::Q8_0) ? GGML_Q8_0
+                     : (dense_quant == NemoChonkDenseQuant::Fp8)  ? GGML_MXFP8
+                                                                  : 1018u;
         }
+        if (eff_type == GGML_BF16 || eff_type == GGML_F16 || eff_type == GGML_F32) continue;
+        if (mxfp8_native && eff_type == GGML_MXFP8 && (rows % 16u) == 0u && (cols % 32u) == 0u) {
+            max_fp8_w_b = std::max(max_fp8_w_b, elems);
+            max_fp8_rows = std::max(max_fp8_rows, rows);
+            continue;
+        }
+        if (nemochonk_dense_has_fused_gemm(eff_type, cols, mma)) continue;
+        any_quant_dense = true;
+        max_dq_elems = std::max(max_dq_elems, elems);
     }
     if (any_quant_dense && cfg.n_gdp_layers() > 0 && dense_quant == NemoChonkDenseQuant::Off) {
         const uint64_t gdp_fused_rows = uint64_t(cfg.gdp_n_head) * uint64_t(cfg.gdp_dk) * uint64_t(1 + cfg.gdp_r) +
@@ -1416,23 +1428,29 @@ inline NemoChonkBudgetPlan nemochonk_plan_budget(const GgufFile & g, const NemoC
     auto eval_at = [&](uint32_t ctx) -> NemoChonkBudgetPlan {
         NemoChonkBudgetPlan p = out;
         p.chosen_context = ctx;
-        const NemoChonkVramPlan vp = nemochonk_plan_vram(g, cfg, ctx, use_mtp, /*use_prefill_int8=*/false, vram_cap_bytes, dense_quant);
+        const NemoChonkVramPlan vp = nemochonk_plan_vram(g, cfg, ctx, use_mtp, /*use_prefill_int8=*/false, vram_cap_bytes,
+                                                         dense_quant, chunk_override, mma, mxfp8_native);
         p.embed_on_host = vp.embed_on_host;
         p.tok_embd_bytes = vp.tok_embd_bytes;
 
-        const uint64_t C = std::min<uint64_t>(ctx, uint64_t(kNemoChonkChunk));
-        const uint64_t W = std::min<uint64_t>(ctx, uint64_t(kNemoChonkPrefillWindow));
+        const uint64_t C = std::min<uint64_t>(
+            ctx, uint64_t(nemochonk_resolve_chunk(chunk_override, nemochonk_default_chunk(cfg.hidden), cfg.n_expert_used)));
+        const uint64_t W = C;
         const uint64_t H = uint64_t(cfg.hidden);
         const uint64_t L = uint64_t(cfg.moe_latent_dim);
         const uint64_t K = uint64_t(cfg.n_expert_used);
         const uint64_t E = uint64_t(cfg.n_expert);
         const uint64_t F_exp_max = uint64_t(std::max(1, cfg.max_ff_exp()));
         const uint64_t F_max = uint64_t(cfg.max_ff());
+        const uint64_t max_in_cols = std::max(2u * H, F_max);
 
         uint64_t scratch = (W * uint64_t(cfg.hc_mult) + 2u * C) * H * 4u + 8u * uint64_t(cfg.vocab) * 4u;
         scratch += C * std::max({F_max, uint64_t(cfg.n_head * cfg.head_dim), 2u * H}) * 4u;  // input_half + input_bf16
         scratch += std::max(C * F_max * 4u, C * K * F_exp_max * 2u);  // layer_scratch
         if (any_quant_dense) scratch += max_dq_elems * 2u;
+        if (mxfp8_native && max_fp8_w_b > 0u) {
+            scratch += nemochonk_fp8_scratch_bytes(max_fp8_w_b, max_fp8_rows, C, max_in_cols, mma);
+        }
         scratch += nemochonk_fitq2_scratch_bytes(g, cfg, C);
 
         uint64_t gdp_mixer_b = 0;
@@ -1463,8 +1481,8 @@ inline NemoChonkBudgetPlan nemochonk_plan_budget(const GgufFile & g, const NemoC
         // GDP and DSA layers execute sequentially on stream s() and share one unioned mixer scratch region.
         scratch += std::max(gdp_mixer_b, dsa_mixer_b);
         if (!vp.moe_slot_bytes.empty()) {
-            // routed_out_buf aliases shortcut_buf; W-sized layer-major prefill buffers hold expert_lat_h,
-            // route_weights, expert_ids/decode_asg_ids/full_dev_slots, and expert_down_b across up to W=4352 tokens.
+            // routed_out_buf aliases shortcut_buf; W-sized (= C) runtime MoE buffers hold
+            // route_weights, expert_ids/decode_asg_ids/full_dev_slots, expert_lat_h, and expert_down_b.
             scratch += C * (2u * H + 2u * L + E) * 4u + E * C * 4u +
                        W * 4u * K * 4u + W * L * 2u + W * K * L * 2u;
             scratch += uint64_t(vp.moe_slot_bytes.size()) * uint64_t(kExpertBankMaxPadding) + (uint64_t(16) << 20);

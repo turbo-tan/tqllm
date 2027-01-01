@@ -4,3 +4,6 @@ src/COMMIT export-subst
 *.sh text eol=lf
 Dockerfile text eol=lf
 compose*.yaml text eol=lf
+
+# Keep exact LF byte digest for the SHA-256-pinned Qwen4 sample prompt
+tools/mongrelkv/qwen4_sample_prompt.txt text eol=lf

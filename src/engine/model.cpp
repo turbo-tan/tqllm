@@ -149,6 +149,70 @@ std::string Model::adopt_state(StateBlob blob) {
 void Model::release_state(uint64_t conv) {
     if (auto * s = impl_->e->conversation_states()) s->release_state(conv);
 }
+bool Model::supports_mongrel_kv() const {
+#if TQLLM_ENABLE_MONGRELKV
+    return impl_->e->mongrel_kv_injector() != nullptr;
+#else
+    return false;
+#endif
+}
+Model::MongrelKvCaps Model::mongrel_kv_capabilities() const {
+    Model::MongrelKvCaps out;
+#if TQLLM_ENABLE_MONGRELKV
+    auto * inj = impl_->e->mongrel_kv_injector();
+    if (!inj) return out;
+    const auto caps = inj->mongrel_kv_capabilities();
+    out.supported = caps.supports_mongrel_kv;
+    out.hybrid = caps.supports_hybrid;
+    out.format = caps.format;
+    out.attn_layers = caps.attn_layers;
+    out.recr_layers = caps.recr_layers;
+#endif
+    return out;
+}
+std::string Model::inject_mongrel_kv(int slot, const MongrelKvVerifiedPage & page) {
+#if TQLLM_ENABLE_MONGRELKV
+    auto * inj = impl_->e->mongrel_kv_injector();
+    if (!inj) {
+        return "MongrelKV unsupported architecture: this engine does not support MongrelKV injection";
+    }
+    return inj->inject_mongrel_kv(slot, page);
+#else
+    (void) slot; (void) page;
+    return "mongrel_kv_disabled: built without MongrelKV support (rebuild with -DTQLLM_MONGRELKV=ON)";
+#endif
+}
+std::string Model::export_mongrel_kv(int slot, const std::vector<uint32_t> & tokens,
+                                     const MongrelKvExportOptions & opts, std::vector<uint8_t> & out_bytes) {
+#if TQLLM_ENABLE_MONGRELKV
+    auto * inj = impl_->e->mongrel_kv_injector();
+    if (!inj) {
+        return "mongrel_kv_unsupported_architecture: this engine does not support MongrelKV export";
+    }
+    return inj->export_mongrel_kv(slot, tokens, opts, out_bytes);
+#else
+    (void) slot; (void) tokens; (void) opts; (void) out_bytes;
+    return "mongrel_kv_disabled: built without MongrelKV support (rebuild with -DTQLLM_MONGRELKV=ON)";
+#endif
+}
+void Model::clear_mongrel_kv(int slot) noexcept {
+#if TQLLM_ENABLE_MONGRELKV
+    if (auto * inj = impl_->e->mongrel_kv_injector()) {
+        inj->clear_mongrel_kv(slot);
+    }
+#else
+    (void) slot;
+#endif
+}
+void Model::set_cache_salt(int slot, const std::string & salt) {
+#if TQLLM_ENABLE_MONGRELKV
+    if (auto * inj = impl_->e->mongrel_kv_injector()) {
+        inj->set_cache_salt(slot, salt);
+    }
+#else
+    (void) slot; (void) salt;
+#endif
+}
 bool Model::idle_pending() const { return impl_->e->idle_pending(); }
 void Model::drain_idle() { impl_->e->drain_idle(); }
 bool Model::prefill_ahead(int slot, const std::vector<uint32_t> & prefix) { return impl_->e->prefill_ahead(slot, prefix); }
@@ -195,6 +259,7 @@ std::vector<uint32_t> Model::generate_spec(const std::vector<uint32_t> & prompt,
     return impl_->e->generate_spec(prompt, count, draft, stats);
 }
 uint32_t Model::layers() const { return impl_->e->layers(); }
+std::vector<Model::RankDevice> Model::rank_devices() const { return impl_->e->rank_devices(); }
 uint32_t Model::hidden_size() const { return impl_->e->hidden(); }
 uint32_t Model::vocab_size() const { return impl_->e->vocab(); }
 

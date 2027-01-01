@@ -15,6 +15,7 @@
 #include "image_cache_key.hpp"
 #include "int8_gemm.cuh"
 #include "kv_store.hpp"
+#include "moe_dump.hpp"
 #include "nemochonk_cuda.hpp"
 #include "nemochonk_plan.hpp"
 #include "os_file.hpp"
@@ -370,7 +371,8 @@ struct NemoChonkCuda final : Engine, MemoryLoans, ChunkedPrefill {
                   size_t * planned_experts, size_t shared_host_avail, bool enable_mtp = false,
                   bool prompt_cache = true, int prefill_int8 = -1,
                   NemoChonkDenseQuant dense_quant = NemoChonkDenseQuant::Off,
-                  SplitFitHint * fit_hint = nullptr);
+                  SplitFitHint * fit_hint = nullptr,
+                  int chunk_override = 0, int super_max_override = 0);
     ~NemoChonkCuda() override;
 
     // Engine interface
@@ -417,6 +419,7 @@ struct NemoChonkCuda final : Engine, MemoryLoans, ChunkedPrefill {
     const float * logits() const override { return scores; }
     const float * verify_logits() const override { return tp ? nullptr : scores; }
     void synchronize() override;
+    std::vector<Model::RankDevice> rank_devices() const override;
     uint32_t layers() const override { return uint32_t(cfg.n_layer); }
     uint32_t hidden() const override { return uint32_t(cfg.hidden); }
     uint32_t vocab() const override { return uint32_t(cfg.vocab); }
@@ -456,6 +459,7 @@ struct NemoChonkCuda final : Engine, MemoryLoans, ChunkedPrefill {
     const std::shared_ptr<TpComm> tp;
     const int chunk;
     const int pf_chunk;
+    const int super_max_win;
     const bool mtp_enabled;
     const bool prompt_cache_on;
     int64_t reused_ = -1;  // prompt_reused()
@@ -730,6 +734,8 @@ struct NemoChonkCuda final : Engine, MemoryLoans, ChunkedPrefill {
     size_t gdp_state_bytes_total = 0;
     size_t kv_bytes_total = 0;
     size_t bank_keep_free = 0;
+    bool unified_memory = false;  // GPU and CPU share one memory (GB10), and the model is large
+    size_t shared_floor_b() const noexcept { return unified_memory ? kNemoChonkUnifiedSystemFloor : 0u; }  // long prompts keep it free
     size_t host_tier_vram_overhead_b = 0;
     int kv_bank_floor_slots = 1;
     bool bank_budget_explicit = false;
@@ -745,6 +751,7 @@ struct NemoChonkCuda final : Engine, MemoryLoans, ChunkedPrefill {
     size_t host_tier_dropped_b = 0;  // RAM of a tier setup_experts() gave up for lack of VRAM (memory_report().dropped_tier)
     size_t host_tier_vram_bank_b = 0;
     size_t host_tier_reserve_b = 0;
+    bool host_tier_reserve_explicit = false;
     int host_tier_min_viable_chunks = 0;
     int host_tier_target_chunks = 0;
     int host_tier_holds_all_chunks = 0;  // files above 60 % of RAM: from this many chunks on RAM and VRAM hold every expert; 0: never
@@ -1122,6 +1129,11 @@ struct NemoChonkCuda final : Engine, MemoryLoans, ChunkedPrefill {
     size_t dense_requant_count = 0;
     uint64_t dense_requant_src_bytes = 0;
     uint64_t dense_requant_dst_bytes = 0;
+    MoeDump moe_dump_owned{tqllm::moe_dump_spec()};
+    MoeDump * moe_dump = &moe_dump_owned;  // expert input capture (TQLLM_DEBUG=moe_dump)
+    // Appends n latent rows and their routes [n][top-k] when the capture wants w; trunk layers only.
+    void capture_moe_inputs(const NemoChonkLayer & w, const float * lat, const int * ids, const float * weights, int n);
+    void capture_mtp_moe_inputs(int n);
     __half * expert_lat_h = nullptr;      // [chunk, latent_dim]
     __nv_bfloat16 * expert_up_b = nullptr;    // [chunk * K, ff_exp]
     __half * expert_act_h = nullptr;          // [chunk * K, ff_exp]
@@ -1212,9 +1224,7 @@ struct NemoChonkCuda final : Engine, MemoryLoans, ChunkedPrefill {
     void restore_from_park(int park_idx, uint32_t pos);
 
     // Forward helpers
-    static bool expert_gemm_eligible(uint32_t type, const WeightFormat * fmt) noexcept {
-        return fmt && (type == GGML_MXFP4 || type == GGML_X3 || fmt->expert_kernel_id() >= 0 || fmt->has_expert_a8());
-    }
+    static bool expert_gemm_eligible(const WeightFormat * fmt) noexcept { return fmt && (fmt->has_expert_gemm() || fmt->has_expert_a8()); }
     // In the unit of host_tier_total_experts_b, which it is compared with (compact per-expert sum when compact HostTier is active).
     uint64_t current_vram_bank_bytes() const {
         if (!bank) return uint64_t(host_tier_vram_bank_b);

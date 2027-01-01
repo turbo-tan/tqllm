@@ -1,5 +1,5 @@
 #include "gguf_mapped.hpp"
-#include "dequant.hpp"
+#include "dequant_host.hpp"
 #include "hf_folder.hpp"
 #include "fitq_file.hpp"
 #include <map>

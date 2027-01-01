@@ -21,19 +21,20 @@
 #include "flags_gen.hpp"
 #if TQLLM_WITH_CUDA
 #include "device_code.hpp"
-#include "device_free_cuda.hpp"
 #include "kv_format.hpp"
 #include "models/qwen/qwen35/pplx_embed.hpp"
 #include "plugin_format.hpp"
 #endif
+#if TQLLM_WITH_CUDA || TQLLM_WITH_DEVICE_TELEMETRY
+#include "device_free_cuda.hpp"
+#endif
 #include "kv_store.hpp"
 #include "load_guard.hpp"
 #include "device_free.hpp"
-#include "layer_split.hpp"
 #include "vision_plan.hpp"
 #include "mmproj_compat.hpp"
 
-#if TQLLM_WITH_CUDA
+#if TQLLM_WITH_CUDA || TQLLM_WITH_VISION || TQLLM_WITH_CUDA_HEALTH || TQLLM_WITH_DEVICE_TELEMETRY
 #include <cuda_runtime.h>
 #endif
 
@@ -142,7 +143,8 @@ bool send_all(int fd, const std::string & data) {
 
 std::string response(int status, const std::string & body) {
     const char * reason = status == 200 ? "OK" : status == 400 ? "Bad Request" : status == 401 ? "Unauthorized" :
-        status == 404 ? "Not Found" : status == 405 ? "Method Not Allowed" : status == 413 ? "Payload Too Large" :
+        status == 404 ? "Not Found" : status == 405 ? "Method Not Allowed" : status == 409 ? "Conflict" :
+        status == 413 ? "Payload Too Large" :
         status == 431 ? "Request Header Fields Too Large" : "Internal Server Error";
     return "HTTP/1.1 " + std::to_string(status) + " " + reason +
            "\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: " + std::to_string(body.size()) +
@@ -205,13 +207,16 @@ void usage() {
               << tqllm::engine_options_usage()
               << "  GET /admin/slots: allocated / active limit / busy / queued; POST /admin/slots {\"slots\": k}: live parallelism (np > 1)\n"
                  "  --drafter auto|dflash2|mtp: Qwen4-35B-A3B, one user (default auto): auto loads DFlash2 (next to the model or\n"
-                 "    downloaded once) and the MTP head, greedy requests draft with DFlash2, sampled ones with MTP; dflash2 = DFlash2\n"
-                 "    only; mtp = MTP head only (same as --no-auto-draft)\n"
+                 "    downloaded once) and chooses the sampled policy after GPU sizing (full-resident Ampere+ single-slot text\n"
+                 "    servers drop MTP and use coupled DFlash2 for greedy and sampled requests; partial-resident, Volta,\n"
+                 "    --mmproj, --self-spec, or TQFN_KEEP_MTP_WITH_DFLASH=1 servers keep MTP for sampled requests); dflash2 =\n"
+                 "    DFlash2 only; mtp = MTP head only (same as --no-auto-draft)\n"
                  "  --no-auto-draft: do not attach the default drafter (= --drafter mtp)\n"
                  "  --np N: serve N requests concurrently (batched verify; drafts with -md, else one token per step); --context is split evenly across them\n"
                  "  --idle-exit-seconds N: exit cleanly after N seconds with no request in flight (0 = disabled; frees VRAM in on-demand setups)\n"
                  "  --peer URL (repeatable): other tqserve boxes with the same model; each chat request goes to the box expected to\n"
-                 "    answer first (free slots, decoding load, the K/V a slot already holds for the prompt); POST /admin/route reports a box's status\n";
+                 "    answer first (free slots, decoding load, the K/V a slot already holds for the prompt); POST /admin/route reports a box's status\n"
+                 "  --mongrel-kv-immutable-path-cache: opt-in bounded path-keyed cache for immutable pages under --enable-mongrel-kv-dir (verifies file identity on hit; requires -DTQLLM_MONGRELKV=ON)\n";
 }
 // A generation that throws (e.g. a kernel launch that fails on a nearly full device) fails its own request only: `on_fail`
 // drops what the request half-wrote (the engine's prompt cache for its slot) and a pending CUDA error is cleared, so the
@@ -454,8 +459,8 @@ int main(int argc, char ** argv) {
     if (argc == 2 && std::string(argv[1]) == "--version") { std::printf("tqserve %s\n", TQLLM_COMMIT); return 0; }  // the engine commit (/health "engine")
     tqllm::hold_std_fds();
     tqllm::check_env_flags("tqserve");
-#if TQLLM_WITH_CUDA
-    tqserve::free_mb_probe() = [] {  // CUDA only: Metal has no free-memory query, and a fake "0 MB" misled (issue #24)
+#if TQLLM_WITH_CUDA || TQLLM_WITH_DEVICE_TELEMETRY
+    tqserve::free_mb_probe() = [] {  // device runtime only: Metal has no free-memory query, and a fake "0 MB" misled (issue #24)
         return tqllm::driver_free_bytes() >> 20;
     };
 #endif
@@ -598,10 +603,53 @@ int main(int argc, char ** argv) {
             else if (arg == "--api-key-file") {
                 std::ifstream key_file(value());
                 if (!key_file) throw std::runtime_error("cannot read API key file");
-                std::getline(key_file, api_key);
+                api_key = tqserve::read_api_key(key_file);
                 if (api_key.empty()) throw std::runtime_error("API key file is empty");
+            }
+            else if (arg == "--enable-mongrel-kv-dir" || arg == "--allow-mongrel-kv-inline" ||
+                     arg == "--allow-mongrel-kv-export" || arg == "--mongrel-kv-max-page-bytes" ||
+                     arg == "--mongrel-kv-hmac-key-file" || arg == "--mongrel-kv-base-fingerprint" ||
+                     arg == "--mongrel-kv-system-prompt-sha256" || arg == "--mongrel-kv-require-manifest" ||
+                     arg == "--mongrel-kv-immutable-path-cache") {
+#if !TQLLM_ENABLE_MONGRELKV
+                throw std::invalid_argument(arg + ": built without MongrelKV support (rebuild with -DTQLLM_MONGRELKV=ON)");
+#else
+                auto & mk = tqserve::serve_options().mongrel_kv;
+                if (arg == "--enable-mongrel-kv-dir") mk.allowed_page_dirs.push_back(value());
+                else if (arg == "--allow-mongrel-kv-inline") mk.allow_inline_pages = true;
+                else if (arg == "--allow-mongrel-kv-export") mk.allow_export = true;
+                else if (arg == "--mongrel-kv-immutable-path-cache") mk.immutable_path_cache = true;
+                else if (arg == "--mongrel-kv-max-page-bytes") mk.max_page_bytes = std::stoull(value());
+                else if (arg == "--mongrel-kv-hmac-key-file") {
+                    if (!mk.hmac_key.empty()) throw std::invalid_argument("--mongrel-kv-hmac-key-file specified more than once");
+                    const auto err = mk.load_hmac_key_file(value());
+                    if (!err.ok()) throw std::invalid_argument("--mongrel-kv-hmac-key-file: " + err.message);
+                } else if (arg == "--mongrel-kv-base-fingerprint") {
+                    const auto err = mk.load_base_fingerprint_file(value());
+                    if (!err.ok()) throw std::invalid_argument("--mongrel-kv-base-fingerprint: " + err.message);
+                } else if (arg == "--mongrel-kv-system-prompt-sha256") {
+                    mk.expected_system_prompt_sha256 = value();
+                    mk.require_system_prompt_sha256 = true;
+                } else if (arg == "--mongrel-kv-require-manifest") {
+                    mk.require_manifest = true;
+                    mk.require_checksum = true;
+                }
+#endif
             } else { usage(); return 2; }
         }
+#if TQLLM_ENABLE_MONGRELKV
+        if (const char * env_key = std::getenv("TQLLM_MONGREL_KV_HMAC_KEY"); env_key && *env_key) {
+            auto & mk = tqserve::serve_options().mongrel_kv;
+            if (!mk.hmac_key.empty()) {
+                throw std::invalid_argument("specify either --mongrel-kv-hmac-key-file or TQLLM_MONGREL_KV_HMAC_KEY, not both");
+            }
+            mk.hmac_key.assign(reinterpret_cast<const uint8_t *>(env_key),
+                               reinterpret_cast<const uint8_t *>(env_key) + std::strlen(env_key));
+        }
+        if (const auto mk_err = tqserve::serve_options().mongrel_kv.validate_startup_policy(); !mk_err.ok()) {
+            throw std::invalid_argument(mk_err.message);
+        }
+#endif
         if (!model_dir.empty()) {
             if (model_path.empty()) model_path = model_dir + "/weights.tqbin";
             if (tokenizer_path.empty()) tokenizer_path = model_dir + "/tokenizer.tqtok";
@@ -610,6 +658,9 @@ int main(int argc, char ** argv) {
         if (model_path.empty() || tokenizer_path.empty() || port == 0 || port > 65535 || context == 0 || max_tokens == 0 || name.empty() || np == 0 || np > 128) {
             usage();
             return 2;
+        }
+        if (state_port || !state_peers.empty()) {
+            if (const std::string why = tqserve::state_key_problem(api_key); !why.empty()) throw std::invalid_argument(why);
         }
         if (state_port && (np < 2 || !engine.prompt_cache)) throw std::invalid_argument("--state-listen needs --np N (N > 1) and --prompt-cache on");
         if (state_port && state_port == port && (state_host == host || state_host == "0.0.0.0" || host == "0.0.0.0"))
@@ -648,6 +699,7 @@ int main(int argc, char ** argv) {
             if (!reasoning_set) reasoning = true;  // the template always opens a thinking message
             so.keep_high = true;
         }
+        tqserve::detect_gemma_thinking(tokenizer, tqserve::serve_options());
         if (tokenizer.special_id("[THINK]") != ~0u && tokenizer.special_id("[/THINK]") != ~0u &&
             tokenizer.special_id("[TOOL_CALLS]") != ~0u &&
             tokenizer.special_id("[ARGS]") != ~0u) {  // Mistral Tekken v15 (NemoChonk): [THINK]/[/THINK], [TOOL_CALLS]/[ARGS]
@@ -688,9 +740,17 @@ int main(int argc, char ** argv) {
 #endif
         ListenerGuard listener;  // declared before vis/model/embedders so the port stays bound until GPU/RAM teardown finishes
         tqserve::Vision vis;
-#if !TQLLM_WITH_CUDA
-        if (!mmproj.empty()) throw std::runtime_error("--mmproj (image input) needs a CUDA build");
+#if !(TQLLM_WITH_CUDA || TQLLM_WITH_VISION)
+        if (!mmproj.empty()) throw std::runtime_error("--mmproj (image input) is not enabled in this build");
 #else
+        struct VisionGuard {
+            tqserve::Vision & v;
+            ~VisionGuard() noexcept {
+                if (tqserve::vision() == &v) tqserve::vision() = nullptr;
+                v.enc.reset();
+                if (v.stream) { (void)cudaStreamDestroy(v.stream); v.stream = nullptr; }
+            }
+        } vis_guard{vis};
         bool vision_optional = false;  // found inside a text model's folder, not asked for: a fault there must not stop the server
         if (mmproj.empty() && (!engine.split_layers || engine.tp_rank == 0)) {
             if (tqllm::has_nemochonk_embedded_vision(model_path)) {
@@ -782,22 +842,30 @@ int main(int argc, char ** argv) {
             const std::string hkey = arch + ".embedding_length";
             const uint32_t hidden = hdr.has(hkey) ? uint32_t(hdr.num(hkey)) : 0;
             const bool fitq = tqllm::fitq::is_fitq_source(model_path);
-#if TQLLM_WITH_CUDA
+#if TQLLM_WITH_CUDA || TQLLM_WITH_VISION
             const bool images = bool(vis.enc);
 #else
             const bool images = false;
 #endif
+#if defined(__APPLE__)
+            constexpr bool gguf_drafter = false;  // the Mac engine reads a DFlash2 folder (-md FOLDER), not the GGUF
+#else
+            constexpr bool gguf_drafter = true;
+#endif
             const auto wanted = [&](bool with_images) {
-                return tqllm::auto_drafter_wanted(arch, hidden, !engine.draft_model.empty(), engine.native_mtp, no_auto_draft, np, fitq, with_images, !drafter_keep_mtp);
+                return tqllm::auto_drafter_wanted(arch, hidden, !engine.draft_model.empty(), engine.native_mtp, no_auto_draft, np, fitq, with_images, !drafter_keep_mtp,
+                                                  gguf_drafter);
             };
             if (wanted(images)) {
                 const auto & f = *tqllm::auto_drafter_for(arch, hidden);
                 if (auto d = tqllm::auto_drafter_path(model_path, f); !d.empty()) {
                     engine.draft_model = d;
                     engine.draft_keep_mtp = drafter_keep_mtp;
-                    std::cerr << "tqserve: drafting with DFlash2 " << d << (drafter_keep_mtp ? " for greedy requests, the MTP head for sampled ones" : "")
+                    std::cerr << "tqserve: drafting with DFlash2 " << d << (drafter_keep_mtp ? " (auto: sampled policy chosen after GPU sizing)" : "")
                               << " (--drafter auto|dflash2|mtp to change)\n";
                 }
+            } else if (!gguf_drafter && !drafter_keep_mtp && engine.draft_model.empty() && tqllm::auto_drafter_for(arch, hidden)) {
+                std::cerr << "tqserve: --drafter dflash2: on a Mac the DFlash2 drafter must be a folder, give it with -md FOLDER; serving without it\n";
             } else if (images && wanted(false)) {
                 std::cerr << "tqserve: image input is on: the model's own MTP head drafts (--drafter dflash2: faster text, but image requests are refused)\n";
             } else if (engine.draft_model.empty() && !no_auto_draft && tqllm::auto_drafter_arch_known(arch) &&
@@ -860,7 +928,7 @@ int main(int argc, char ** argv) {
         const uint32_t per_slot_context = engine.kv_unified ? context : context / np;
         engine.kv_compact_idle = peers.empty();
         const auto model_ptr = std::make_unique<tqllm::Model>(model_path, tokenizer_path, per_slot_context, int(np), engine);
-#if TQLLM_WITH_CUDA
+#if TQLLM_WITH_CUDA || TQLLM_WITH_VISION
         if (vis.enc && uint32_t(vis.enc->embd()) != model_ptr->hidden_size())
             throw std::runtime_error("--mmproj output width " + std::to_string(vis.enc->embd()) +
                                      " does not match model hidden width " + std::to_string(model_ptr->hidden_size()));
@@ -868,7 +936,7 @@ int main(int argc, char ** argv) {
 #if defined(__GLIBC__)
         malloc_trim(0);
 #endif
-#if TQLLM_WITH_CUDA
+#if TQLLM_WITH_CUDA || TQLLM_WITH_VISION
         if (vis.enc) {
             vis.max_cache_bytes = tqllm::vision_cache_budget_bytes(
                 tqllm::host_available_ram_bytes(), tqllm::host_ram_bytes(), vision_cache_mb);
@@ -934,51 +1002,56 @@ int main(int argc, char ** argv) {
         std::unique_ptr<tqserve::Monitor> monitor;
         std::unique_ptr<tqserve::MonitorServer> monitor_server;
         {
-            char hostname[256]{}, pci[32]{}; ::gethostname(hostname, sizeof(hostname) - 1);
+            tqnet::startup();
+            char hostname[256]{};
+            if (::gethostname(hostname, sizeof(hostname) - 1) != 0) hostname[0] = '\0';
+            std::string pci, dev_name;
+            uint64_t dev_total_bytes = 0;
+#if TQLLM_WITH_CUDA || TQLLM_WITH_DEVICE_TELEMETRY
             int device = 0;
-#if TQLLM_WITH_CUDA
-            if (cudaGetDevice(&device) == cudaSuccess) cudaDeviceGetPCIBusId(pci, sizeof(pci), device);
-#else
-            (void)device;
+            if (cudaGetDevice(&device) == cudaSuccess) {
+                auto bounded = [](const char * s, size_t cap) { return std::string(s, size_t(std::find(s, s + cap, '\0') - s)); };
+                char buf[32]{};
+                if (cudaDeviceGetPCIBusId(buf, sizeof(buf), device) == cudaSuccess) pci = bounded(buf, sizeof(buf));
+                else (void) cudaGetLastError();
+                cudaDeviceProp prop{};
+                if (cudaGetDeviceProperties(&prop, device) == cudaSuccess) {
+                    dev_name = bounded(prop.name, sizeof(prop.name));
+                    dev_total_bytes = uint64_t(prop.totalGlobalMem);
+                } else (void) cudaGetLastError();
+            } else (void) cudaGetLastError();
 #endif
             monitor = std::make_unique<tqserve::Monitor>(tqserve::Monitor::Info{name, TQLLM_COMMIT, hostname, pci, slot_context, np});
             std::vector<std::string> peer_labels;
             for (const auto & peer : peers) peer_labels.push_back(peer.host + ":" + std::to_string(peer.port));
             std::vector<tqserve::Monitor::ClusterDevice> devices;
-            if (engine.split_layers) {
-                int world = engine.tp_world;
-                bool inproc = false;
-#if TQLLM_WITH_CUDA
-                if (!engine.tp_explicit && world < 2) {
-                    int visible = 0;
-                    if (cudaGetDeviceCount(&visible) == cudaSuccess && visible >= 2) {
-                        world = tqllm::inproc_split_world(visible, engine.split_at.size());
-                        inproc = true;
-                    } else {
-                        (void) cudaGetLastError();
+            if (const auto rank_devs = model.rank_devices(); !rank_devs.empty()) {
+                devices.reserve(rank_devs.size());
+                for (const auto & rd : rank_devs) {
+                    tqserve::Monitor::ClusterDevice entry;
+                    entry.rank = rd.rank; entry.bus = rd.bus; entry.host = rd.host; entry.name = rd.name;
+                    entry.layer_start = rd.layer_start; entry.layer_end = rd.layer_end;
+                    if (rd.total_bytes > 0) entry.total_bytes = double(rd.total_bytes);
+                    if (entry.rank == engine.tp_rank) {
+                        if (entry.bus.empty()) entry.bus = pci;
+                        if (entry.name.empty()) entry.name = dev_name;
+                        if (entry.host.empty()) entry.host = hostname;
+                        if (!entry.total_bytes && dev_total_bytes > 0) entry.total_bytes = double(dev_total_bytes);
                     }
-                }
-#endif
-                for (int rank = 0; rank < world; ++rank) {
-                    std::string dev_pci = rank == engine.tp_rank ? pci : "";
-#if TQLLM_WITH_CUDA
-                    if (inproc) {
-                        char rpci[32]{};
-                        if (cudaDeviceGetPCIBusId(rpci, sizeof(rpci), rank) == cudaSuccess) dev_pci = rpci;
-                        else (void) cudaGetLastError();
-                    }
-#endif
-                    tqserve::Monitor::ClusterDevice entry{rank, std::move(dev_pci)};
-                    if (rank == 0) entry.layer_start = 0;
-                    else if (size_t(rank - 1) < engine.split_at.size()) entry.layer_start = engine.split_at[size_t(rank - 1)];
-                    if (size_t(rank) < engine.split_at.size()) entry.layer_end = engine.split_at[size_t(rank)];
                     devices.push_back(std::move(entry));
                 }
-            } else if (*pci) {
-                devices.push_back({engine.tp_rank, pci});
+            } else if (!pci.empty()) {
+                devices.push_back({engine.tp_rank, pci, std::nullopt, std::nullopt, dev_name, std::nullopt,
+                                   dev_total_bytes > 0 ? std::optional<double>(double(dev_total_bytes)) : std::nullopt, hostname});
             }
+            std::vector<tqserve::MonitorHost::DeviceTarget> local_targets;
+            if (!pci.empty()) local_targets.push_back({pci, dev_name});
+            for (const auto & d : devices)
+                if (!d.bus.empty() && tqserve::is_local_host(hostname, d.host)) local_targets.push_back({d.bus, d.name});
             monitor->cluster(std::move(peer_labels), std::move(devices));
-            monitor_server = std::make_unique<tqserve::MonitorServer>(*monitor, host, uint16_t(monitor_port), api_key, pci, uint16_t(port), monitor_port && monitor_port != port);
+            monitor_server = std::make_unique<tqserve::MonitorServer>(
+                *monitor, host, uint16_t(monitor_port), api_key, std::move(local_targets),
+                uint16_t(port), monitor_port && monitor_port != port, dev_name, pci);
             std::cerr << "tqserve: tqChat  http://" << host << ':' << port << "/\n";
             std::cerr << "tqserve: monitor http://" << host << ':' << (monitor_port ? monitor_port : port) << "/monitor (read-only)\n";
         }
@@ -993,14 +1066,15 @@ int main(int argc, char ** argv) {
             const int sfd = bind_socket(state_host, state_port);
             if (sfd < 0) throw std::runtime_error("--state-listen: cannot bind " + state_addr);
             std::cerr << "tqserve: conversation states on " << state_addr << " (internal: fetch / ack only)\n";
-            std::thread([sfd, &scheduler] {
+            std::thread([sfd, &scheduler, &api_key] {
                 for (;;) {
                     const int c = tqnet::accept(sfd);
                     if (c < 0) { if (!running.load(std::memory_order_relaxed)) return; continue; }
-                    std::thread([c, &scheduler] {
+                    std::thread([c, &scheduler, &api_key] {
                         tqnet::set_recv_timeout(c, 10);
                         tqserve::Request rq; std::string err; int st = 400;
                         if (!receive_request(c, rq, err, st)) { send_all(c, response(st, tqserve::json_error(err))); tqnet::close(c); return; }
+                        if (!tqserve::state_request_allowed(rq, api_key)) { send_all(c, response(401, tqserve::json_error("invalid API key"))); tqnet::close(c); return; }
                         try {
                             const auto j = tqllm::parse_json(std::string(rq.body.begin(), rq.body.end()));
                             if (rq.method == "POST" && rq.path == "/v1/state/fetch") {
@@ -1035,6 +1109,11 @@ int main(int argc, char ** argv) {
         // into this box's park when that is cheaper than prefilling those positions here; logged either way
         auto fetch_if_cheaper = [&](const tqserve::ChatRequest & req, const tqserve::Peer & owner, double held) {
             if (!scheduler || held <= 0) return;
+            // the request carries this box's API key: only to a listener named with --state-peer, whoever suggested the address
+            if (!tqserve::is_state_peer(state_peers, owner)) {
+                std::fprintf(stderr, "tqserve: state owner %s:%u is not a --state-peer: ignored\n", owner.host.c_str(), unsigned(owner.port));
+                return;
+            }
             tqserve::DecodeResult tmp; uint32_t count = 0;
             const auto tokens = tqserve::prepare(tokenizer, req, slot_context, tmp, count);
             if (!tmp.error.empty()) return;
@@ -1050,7 +1129,7 @@ int main(int argc, char ** argv) {
                 return go;
             };
             auto adopt = [&](tqllm::StateBlob b) { return scheduler->on_engine([&](tqllm::Model & m) { return m.adopt_state(std::move(b)); }); };
-            const auto r = tqserve::fetch_state(owner, tokens, "", link_rate, decide, adopt);
+            const auto r = tqserve::fetch_state(owner, tokens, "", api_key, link_rate, decide, adopt);
             if (r.ok) std::fprintf(stderr, "tqserve: state fetched from %s: %u positions, %.1f MB in %.0f ms (%.2f GB/s)\n", who.c_str(), r.positions,
                                    double(r.bytes) / 1048576.0, r.seconds * 1e3, r.seconds > 0 ? double(r.bytes) / r.seconds / 1e9 : 0.0);
             else if (r.why != "prefill is cheaper") std::fprintf(stderr, "tqserve: state fetch from %s failed: %s; prefilling here\n", who.c_str(), r.why.c_str());
@@ -1129,15 +1208,11 @@ int main(int argc, char ** argv) {
             template_src = std::move(src);
             has_template = true;
             template_te = tqserve::detect_template_effort(template_src);
-            // Match Hugging Face / vLLM / llama.cpp defaults when --reasoning is not passed explicitly: templates
-            // with <think> or enable_thinking think by default unless a request disables it.
-            if (!reasoning_set &&
-                (template_src.find("enable_thinking") != std::string::npos ||
-                 template_src.find("<think>") != std::string::npos || template_te.has_effort)) {
+            if (!reasoning_set && tqserve::thinks_at_start(template_src, template_te.has_effort, effort_set, effort)) {
                 reasoning = true;
                 tqserve::serve_options().tools_effort_low =  // agent requests (tools) think briefly
                     tqserve::tools_effort_low_by_default(reasoning_set, effort_set);
-                std::cerr << "tqserve: thinking on by the template's default; requests with tools: effort low unless they name one"
+                std::cerr << "tqserve: thinking on by " << (effort_set ? "--reasoning-effort" : "the template's default") << "; requests with tools: effort low unless they name one"
                              " (--reasoning on|off to set it for all)\n";
             }
         }
@@ -1146,6 +1221,17 @@ int main(int argc, char ** argv) {
         tqserve::serve_options(), template_te, template_src, has_template, effort, effort_set, reasoning, bool(renderer));
     effort = startup_effort.default_effort;
     tqserve::AheadWorker<tqllm::Model> ahead_worker{model, generation_mutex, running};
+#if TQLLM_ENABLE_MONGRELKV
+    tqllm::MongrelKvHostCache mk_host_cache;
+    struct MkHostCacheScope {
+        tqllm::MongrelKvHostCache * prev = nullptr;
+        explicit MkHostCacheScope(tqllm::MongrelKvHostCache * c) {
+            prev = tqserve::serve_options().mongrel_kv_cache;
+            tqserve::serve_options().mongrel_kv_cache = c;
+        }
+        ~MkHostCacheScope() { tqserve::serve_options().mongrel_kv_cache = prev; }
+    } mk_host_cache_scope(&mk_host_cache);
+#endif
 
         if (monitor) {  // levels: the template's reasoning_effort, or the native Qwen layout where the server writes the effort text
             monitor->reasoning(reasoning, startup_effort.efforts, startup_effort.mon_effort);
@@ -1210,8 +1296,10 @@ int main(int argc, char ** argv) {
             // --np 1 (no scheduler): one generation at a time, but /health and /v1/models answer while it runs; every
             // connection has its own thread, so a long generation no longer blocks the accept loop
             static std::mutex single_slot;
-            const bool status_path = (request.method == "GET" && (request.path == "/health" || request.path == "/v1/models" || request.path == "/v1/models/" + name)) ||
+            const bool mk_enabled = tqserve::serve_options().mongrel_kv.is_enabled();
+            const bool status_path = (request.method == "GET" && (request.path == "/health" || (mk_enabled && request.path == "/props") || request.path == "/v1/models" || request.path == "/v1/models/" + name)) ||
                                      request.path == "/lora-adapters" ||
+                                     (mk_enabled && (request.path == "/v1/mongrelkv/pages" || request.path.rfind("/v1/mongrelkv/pages/", 0) == 0)) ||
                                      (request.method == "POST" && request.path == "/v1/messages/count_tokens");  // never waits for the GPU
             const auto t_single_q0 = std::chrono::steady_clock::now();
             decltype(ahead_worker)::RequestGuard req_guard{ahead_worker, !scheduler && !status_path};
@@ -1246,6 +1334,143 @@ int main(int argc, char ** argv) {
                 body = "{\"status\":\"ok\",\"engine\":\"" TQLLM_COMMIT "\",\"context\":" + std::to_string(model.context()) +
                        ",\"fit\":\"" + fit + "\"" + (model.kernels().empty() ? std::string() : ",\"kernels\":\"" + model.kernels() + "\"") +
                        (plugins_json.empty() ? std::string() : ",\"plugins\":[" + plugins_json + "]") + lt_json + "}";
+            } else if (mk_enabled && request.method == "GET" && request.path == "/props") {
+                body = tqserve::mongrelkv_props_json(model, tqserve::serve_options().mongrel_kv);
+#if TQLLM_ENABLE_MONGRELKV
+            } else if (mk_enabled && request.method == "POST" && request.path == "/v1/mongrelkv/export") {
+                try {
+                    const auto & mk_cfg = tqserve::serve_options().mongrel_kv;
+                    tqserve::MongrelKvExportSpec spec;
+                    auto render_msgs = [&](const tqllm::Json & msgs_j, std::string & rerr) -> std::vector<uint32_t> {
+                        if (msgs_j.kind != tqllm::Json::Array || msgs_j.arr.empty()) { rerr = "mongrel_kv_invalid: messages must be a non-empty array"; return {}; }
+                        std::string fake = "{\"messages\":" + tqserve::dump(msgs_j) + ",\"enable_thinking\":false}";
+                        auto pr = tqserve::parse_request(fake, 1, system, true, false, "off", renderer ? &renderer : nullptr, &default_kwargs);
+                        if (!pr.ok) { rerr = pr.error; return {}; }
+                        return tokenizer.encode(pr.prompt_text);
+                    };
+                    const std::string perr = tqserve::mongrelkv_parse_export_request(
+                        std::string(request.body.begin(), request.body.end()), mk_cfg, request.tenant_id, tokenizer, render_msgs, spec);
+                    if (!perr.empty()) {
+                        status = 400; body = tqserve::json_error(perr);
+                    } else {
+                        std::vector<uint8_t> wire;
+                        std::string eerr;
+                        bool ran = true;
+                        if (scheduler) {
+                            ran = scheduler->try_on_engine_idle([&](tqllm::Model & m) {
+                                eerr = m.export_mongrel_kv(0, spec.tokens, spec.opts, wire);
+                            });
+                        } else {
+                            eerr = model.export_mongrel_kv(0, spec.tokens, spec.opts, wire);
+                            tqserve::single_slot_active_salt().clear();
+                        }
+                        if (!ran) {
+                            status = 409;
+                            body = tqserve::json_error("mongrel_kv_busy: cannot export while requests are active", "conflict");
+                        } else if (!eerr.empty()) {
+                            status = 400; body = tqserve::json_error(eerr);
+                        } else if (!spec.output_path.empty()) {
+                            const std::string werr = tqserve::mongrelkv_write_confined_page(
+                                mk_cfg.allowed_page_dirs.front(), spec.output_path, wire, &mk_host_cache);
+                            if (!werr.empty()) { status = 400; body = tqserve::json_error(werr); }
+                            else {
+                                const std::string sha = tqllm::mongrelkv_sha256_hex(wire.data(), wire.size());
+                                char crc_buf[16];
+                                std::snprintf(crc_buf, sizeof crc_buf, "%08x", tqllm::mongrelkv_crc32(wire.data(), wire.size()));
+                                const auto caps = model.mongrel_kv_capabilities();
+                                body = "{\"format\":"; tqserve::jstr(body, caps.format);
+                                body += ",\"page_path\":"; tqserve::jstr(body, spec.output_path);
+                                body += ",\"n_tokens\":" + std::to_string(spec.tokens.size()) + ",\"quant\":\"" + spec.quant_name +
+                                        "\",\"scope\":\"" + spec.scope_name + "\",\"sha256\":\"" + sha +
+                                        "\",\"crc32\":\"" + crc_buf + "\",\"bytes\":" + std::to_string(wire.size()) + "}";
+                            }
+                        } else {
+                            const auto caps = model.mongrel_kv_capabilities();
+                            tqserve::MongrelKvPageStore::Entry entry;
+                            const std::string rerr = tqserve::mongrelkv_page_store().register_page(
+                                mk_cfg, caps.supported ? caps.format : std::string{}, spec.tenant_id, spec.handle,
+                                std::move(wire), entry, &mk_host_cache);
+                            if (!rerr.empty()) { status = 400; body = tqserve::json_error(rerr); }
+                            else {
+                                char crc_buf[16];
+                                std::snprintf(crc_buf, sizeof crc_buf, "%08x", entry.crc32);
+                                body = "{\"format\":"; tqserve::jstr(body, entry.format);
+                                body += ",\"handle\":"; tqserve::jstr(body, entry.handle);
+                                body += ",\"n_tokens\":" + std::to_string(spec.tokens.size()) + ",\"quant\":\"" + spec.quant_name +
+                                        "\",\"scope\":\"" + spec.scope_name + "\",\"sha256\":\"" + entry.sha256 +
+                                        "\",\"crc32\":\"" + crc_buf + "\",\"bytes\":" + std::to_string(entry.wire_bytes.size()) + "}";
+                            }
+                        }
+                    }
+                } catch (const std::exception & e) {
+                    status = 400; body = tqserve::json_error(e.what());
+                }
+            } else if (mk_enabled && request.method == "POST" && request.path == "/v1/mongrelkv/pages") {
+                if (!tqserve::serve_options().mongrel_kv.allow_inline_pages) {
+                    status = 400; body = tqserve::json_error("mongrel_kv_disabled: /v1/mongrelkv/pages requires --allow-mongrel-kv-inline");
+                } else try {
+                    const auto root = tqllm::parse_json(std::string(request.body.begin(), request.body.end()));
+                    if (root.kind != tqllm::Json::Object) {
+                        status = 400; body = tqserve::json_error("request body must be a JSON object");
+                    } else {
+                        const auto * b64 = root.get("page_b64");
+                        if (!b64 || b64->kind == tqllm::Json::Null) b64 = root.get("page_base64");
+                        const auto * h_fld = root.get("handle");
+                        const auto * t_fld = root.get("tenant_id");
+                        std::string req_handle, req_tenant;
+                        if (!b64 || b64->kind != tqllm::Json::String || b64->str.empty()) {
+                            status = 400; body = tqserve::json_error("page_b64 is required");
+                        } else if (h_fld && h_fld->kind != tqllm::Json::Null && h_fld->kind != tqllm::Json::String) {
+                            status = 400; body = tqserve::json_error("handle must be a string");
+                        } else if (t_fld && t_fld->kind != tqllm::Json::Null && t_fld->kind != tqllm::Json::String) {
+                            status = 400; body = tqserve::json_error("tenant_id must be a string");
+                        } else {
+                            if (h_fld && h_fld->kind == tqllm::Json::String) req_handle = h_fld->str;
+                            if (t_fld && t_fld->kind == tqllm::Json::String) req_tenant = t_fld->str;
+                            if (!request.tenant_id.empty() && !req_tenant.empty() && request.tenant_id != req_tenant) {
+                                status = 400; body = tqserve::json_error("X-Tenant-Id header conflicts with tenant_id");
+                            } else {
+                                if (!request.tenant_id.empty()) req_tenant = request.tenant_id;
+                                const auto & mk_cfg = tqserve::serve_options().mongrel_kv;
+                                const size_t limit = std::min(mk_cfg.max_inline_bytes, tqllm::kMongrelKvMaxPageBytes);
+                                std::vector<uint8_t> raw_page;
+                                const auto derr = tqllm::mongrelkv_base64_decode_bounded(b64->str, limit, raw_page);
+                                if (!derr.ok()) {
+                                    status = 400; body = tqserve::json_error(derr.code + ": " + derr.message);
+                                } else {
+                                    const auto caps = model.mongrel_kv_capabilities();
+                                    tqserve::MongrelKvPageStore::Entry entry;
+                                    const std::string rerr = tqserve::mongrelkv_page_store().register_page(
+                                        mk_cfg, caps.supported ? caps.format : std::string{}, req_tenant, req_handle,
+                                        std::move(raw_page), entry, &mk_host_cache);
+                                    if (!rerr.empty()) {
+                                        status = 400; body = tqserve::json_error(rerr);
+                                    } else {
+                                        char crc_buf[16];
+                                        std::snprintf(crc_buf, sizeof crc_buf, "%08x", entry.crc32);
+                                        body = "{\"handle\":"; tqserve::jstr(body, entry.handle);
+                                        body += ",\"format\":"; tqserve::jstr(body, entry.format);
+                                        body += ",\"sha256\":"; tqserve::jstr(body, entry.sha256);
+                                        body += ",\"crc32\":\""; body += crc_buf; body += "\"";
+                                        body += ",\"bytes\":" + std::to_string(entry.wire_bytes.size()) + "}";
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } catch (const std::exception & e) {
+                    status = 400; body = tqserve::json_error(e.what());
+                }
+            } else if (mk_enabled && request.method == "DELETE" && request.path.rfind("/v1/mongrelkv/pages/", 0) == 0) {
+                const std::string handle = request.path.substr(sizeof("/v1/mongrelkv/pages/") - 1u);
+                if (!tqserve::serve_options().mongrel_kv.allow_inline_pages) {
+                    status = 400; body = tqserve::json_error("mongrel_kv_disabled: /v1/mongrelkv/pages requires --allow-mongrel-kv-inline");
+                } else if (!tqserve::mongrelkv_page_store().remove(request.tenant_id, handle, &mk_host_cache)) {
+                    status = 404; body = tqserve::json_error("page handle not found");
+                } else {
+                    body = "{\"deleted\":true,\"handle\":"; tqserve::jstr(body, handle); body += "}";
+                }
+#endif
             } else if (request.path == "/admin/slots" && (request.method == "GET" || request.method == "POST")) {
                 // live parallelism: POST {"slots": k} admits at most k requests at once (1 .. --np), no reload
                 if (!scheduler) {
@@ -1352,13 +1577,13 @@ int main(int argc, char ** argv) {
                     }
                 };
                 auto parsed = adapt_error.empty()
-                    ? tqserve::parse_request(in, max_tokens, system, chat, reasoning, effort, renderer ? &renderer : nullptr, &default_kwargs)
+                    ? tqserve::parse_request(in, max_tokens, system, chat, reasoning, effort, renderer ? &renderer : nullptr, &default_kwargs, request.tenant_id)
                     : tqserve::ChatRequest{};
                 if (parsed.ok && parsed.asked_max_tokens)
                     std::fprintf(stderr, "tqserve: request max_tokens %u capped at --max-tokens %u\n", parsed.asked_max_tokens, parsed.max_tokens);
                 std::atomic<int> * local_routed = nullptr;  // the router's count for this box, released when the request ends
                 struct RoutedDone { std::atomic<int> *& n; ~RoutedDone() { if (n) --*n; } } routed_done{local_routed};
-                if (parsed.ok && adapt_error.empty() && scheduler && !peers.empty() && !request.routed) {
+                if (parsed.ok && adapt_error.empty() && scheduler && !peers.empty() && !request.routed && !parsed.mongrel_kv.has_value()) {
                     // multi-box: query every box at once, pick the one expected to answer first (serve/router.hpp)
                     std::vector<tqserve::BoxStatus> boxes(peers.size() + 1);
                     std::vector<std::thread> asks;
@@ -1389,6 +1614,10 @@ int main(int argc, char ** argv) {
                         const size_t hkey = tqserve::HolderMemory::key(parsed.prompt_text);
                         holders.note(boxes, hkey, now_s);
                         holders.apply(boxes, hkey, now_s);
+                        for (size_t i = 1; i < boxes.size(); ++i) {
+                            tqserve::Peer at;
+                            boxes[i].front_fetches = tqserve::parse_peer(boxes[i].state, at) && tqserve::is_state_peer(state_peers, at);
+                        }
                         rp = tqserve::pick_box_fetch(boxes, prompt, gen, link_rate.get());
                         pick = rp.box;
                         if (monitor) route_id = monitor->route(boxes, answered, rp, link_rate.measured());
@@ -1427,13 +1656,9 @@ int main(int argc, char ** argv) {
                     }
                     local_routed = &inflight[0];
                 } else if (parsed.ok && adapt_error.empty() && scheduler && request.routed && !request.state_owner.empty()) {
-                    // routed here with a state to fetch: only from a listener this box was told about (--state-peer)
+                    // routed here with a state to fetch
                     tqserve::Peer o; double held = 0;
-                    if (tqserve::parse_state_owner(request.state_owner, o, held)) {
-                        const bool known = std::any_of(state_peers.begin(), state_peers.end(), [&](const tqserve::Peer & p) { return p.host == o.host && p.port == o.port; });
-                        if (known) fetch_if_cheaper(parsed, o, held);
-                        else std::fprintf(stderr, "tqserve: state owner %s:%u is not a --state-peer: ignored\n", o.host.c_str(), unsigned(o.port));
-                    }
+                    if (tqserve::parse_state_owner(request.state_owner, o, held)) fetch_if_cheaper(parsed, o, held);
                 }
                 if (monitor && parsed.ok) parsed.observation = monitor->begin();
                 if (!adapt_error.empty()) { parsed.ok = false; parsed.error = adapt_error; }
@@ -1447,15 +1672,16 @@ int main(int argc, char ** argv) {
                 // engine that keeps no cache returns at once). Not for tool calls (the next request follows at once) or image prompts.
                 auto prefill_ahead = [&](const tqserve::DecodeResult & reply) {
                     if ((!engine.prompt_cache && engine.prompt_cache_set) || scheduler || !chat || !reply.error.empty() ||
-                        reply.finish_reason == "cancelled" || !reply.tool_calls.empty() || !parsed.images.empty()) return false;
+                        reply.finish_reason == "cancelled" || !reply.tool_calls.empty() || !parsed.images.empty() ||
+                        parsed.mongrel_kv.has_value()) return false;
                     // rendered on the worker: a non-streamed reply is sent without waiting for it
                     ahead_worker.post([&tokenizer, &renderer, &default_kwargs, body = in, reply, max_tokens, system, reasoning, effort] {
                         const auto prefix = tqserve::next_prompt_prefix_parts(body, reply, tqserve::returns_reasoning(body), max_tokens, system, reasoning,
                                                                               effort, renderer ? &renderer : nullptr, &default_kwargs);
                         return prefix.text.empty()
                                    ? std::vector<uint32_t>{}
-                                   : tokenizer.encode(prefix.text, tqllm::Tokenizer::Specials::all, nullptr,
-                                                      prefix.literal_ranges.empty() ? nullptr : &prefix.literal_ranges);
+                                   : tqserve::encode_prompt_cached(tokenizer, prefix.text,
+                                                                   prefix.literal_ranges.empty() ? nullptr : &prefix.literal_ranges);
                     });
                     return true;
                 };
@@ -1691,7 +1917,8 @@ int main(int argc, char ** argv) {
                 }
                 return;
             } else {
-                const bool known_path = request.path == "/health" || request.path == "/v1/models" || request.path == "/admin/slots" || request.path == "/admin/route" || request.path == "/lora-adapters" ||
+                const bool known_path = request.path == "/health" || (mk_enabled && request.path == "/props") || request.path == "/v1/models" || request.path == "/admin/slots" || request.path == "/admin/route" || request.path == "/lora-adapters" ||
+                    (mk_enabled && (request.path == "/v1/mongrelkv/pages" || request.path == "/v1/mongrelkv/export" || request.path.rfind("/v1/mongrelkv/pages/", 0) == 0)) ||
                     request.path == "/v1/models/" + name || tqserve::api_for_path(request.path) != tqserve::Api::None;
                 status = known_path ? 405 : 404;
                 body = tqserve::json_error(known_path ? "method not allowed" : "not found");

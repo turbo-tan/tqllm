@@ -262,6 +262,7 @@ void test_mistral_serving(const tqllm::Tokenizer & tok) {
     CHECK(sse.find("\"tool_calls\"") != std::string::npos);
     CHECK(sse.find("get_weather") != std::string::npos);
     CHECK(sse.find("get_time") != std::string::npos);
+    CHECK(sse.find("\"id\":\"call_0\"") == std::string::npos);  // an id that would come back in the next answer
 
     // Check Jinja template effort detection + parse_request mapping for NemoChonk's low/high/max template
     const std::string tmpl = R"(

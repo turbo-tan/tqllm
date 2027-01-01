@@ -19,7 +19,7 @@ static_assert(std::is_nothrow_destructible_v<tqllm_cuda::DevBuf>);
 int main() {
     int failures = 0;
     auto check = [&](bool ok, const char * what) { std::printf("%-62s %s\n", what, ok ? "ok" : "FAIL"); failures += !ok; };
-    auto mem = tqllm::make_cuda_kv_memory(nullptr);
+    auto mem = tqllm::make_kv_memory(nullptr);
     const size_t n = size_t(64) << 20, before = tqllm_cuda::dev_bytes();
     void * p = mem->device_alloc(n);
     check(p != nullptr, "device_alloc of 64 MiB");

@@ -58,6 +58,10 @@ inline bool x3_record_valid(const X3Record & r) {
 // svh) 0 mod 256, so the byte count alone tells the two apart.
 inline constexpr size_t X3_SLOT_HEADER = 128;
 
+// Words per 16x16 tile of the mul1 widths: K 1.0 to 6.0 in half steps, and 8.0.
+inline constexpr uint32_t X3_MAX_WORDS = 128;
+inline constexpr bool x3_mul1_words_ok(size_t words) { return words % 8 == 0 && words >= 16 && (words <= 96 || words == X3_MAX_WORDS); }
+
 inline size_t x3_trellis_bytes(int rows, int cols, uint32_t words) {
     return size_t(rows / 16) * size_t(cols / 16) * size_t(words) * 2u;
 }
@@ -74,7 +78,7 @@ inline uint32_t x3_padded_slot_words(int rows, int cols, size_t bytes) {
     const size_t head = x3_slot_trellis_offset(rows, cols), unit = x3_trellis_bytes(rows, cols, 8);
     if (bytes <= head || (bytes - head) % unit) return 0;
     const size_t steps = (bytes - head) / unit;
-    return steps <= 12 ? uint32_t(steps * 8) : 0;  // K <= 6
+    return x3_mul1_words_ok(steps * 8) ? uint32_t(steps * 8) : 0;
 }
 
 // The width of the expert a padded slot holds now, 0 when its record does not fit the slot (never filled, or torn).
@@ -84,7 +88,7 @@ inline uint32_t x3_padded_slot_held(const void * slot, size_t bytes, int rows, i
     X3Record r{};
     std::memcpy(&r, slot, sizeof r);
     return x3_record_valid(r) && r.codec == X3_CODEC_MUL1 && r.flags == 0 && int(r.rows) == rows && int(r.cols) == cols &&
-                   r.words % 8 == 0 && r.words >= 16 && r.words <= most ? r.words : 0;
+                   x3_mul1_words_ok(r.words) && r.words <= most ? r.words : 0;
 }
 
 } // namespace tqllm

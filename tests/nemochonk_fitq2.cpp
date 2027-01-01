@@ -1348,6 +1348,14 @@ void test_fitq2_nemochonk_end_to_end() {
 // Mixed FITQ 2.0 trunk + HF-style MXFP4 MTP with read_slice_rows: exercises per-layer MXFP4
 // 6u+6d multi-part HostExpertTier loading across both col-major (CPU lane) and row-major (GPU
 // promote/staging) paths, plus full-VRAM vs partial-VRAM MTP speculative generation parity.
+// Shared memory (GB10): the tier comes out of the banks' own budget, and the small budgets here leave no room for it.
+// The text must match all the same. Every other card must have the tier.
+bool has_tier_or_shared_memory(const NemoChonkCuda & eng) {
+    int shared = 0;
+    CHK(eng.host_tier || (cudaDeviceGetAttribute(&shared, cudaDevAttrIntegrated, 0) == cudaSuccess && shared));
+    return eng.host_tier != nullptr;
+}
+
 void test_mixed_fitq2_mxfp4_host_tier() {
     GgufFile g = make_synthetic_fitq2_nemochonk(/*all_shared_in=*/false);
     g.kv.erase("tqllm.a8.mtp.0.gate_input");
@@ -1453,48 +1461,50 @@ void test_mixed_fitq2_mxfp4_host_tier() {
                            part_mtp_budget, size_t(64) << 20, nullptr, 0, /*enable_mtp=*/true, false);
     CHK(gpu_part.mtp.loaded && gpu_part.mtp.layer.moe_idx == 3);
     gpu_part.fit_host_tier();
-    CHK(gpu_part.host_tier != nullptr && gpu_part.host_tier->blocks() > 0);
+    const bool has_tier = has_tier_or_shared_memory(gpu_part); bool expect_col_down = false;
+    if (has_tier) {
+        CHK(gpu_part.host_tier->blocks() > 0);
+        // Verify assembled multi-part MXFP4 payloads in both col-major (admitted) and row-major (streamed) modes.
+        const int mtp_mi = gpu_part.mtp.layer.moe_idx;
+        const WeightFormat * mxfp4_wf = weight_format(GGML_MXFP4);
+        CHK(mxfp4_wf != nullptr);
+        const size_t u_w = size_t(mtp_ff) * size_t(latent / 2);
+        const size_t u_a = size_t(mtp_ff) * size_t(latent / 32);
+        const size_t d_w = size_t(latent) * size_t(mtp_ff / 2);
+        const size_t d_a = size_t(latent) * size_t(mtp_ff / 32);
+        const size_t slot_b = u_w + u_a + d_w + d_a;
+        CHK(gpu_part.host_tier->block_bytes(mtp_mi) >= slot_b);
 
-    // Verify assembled multi-part MXFP4 payloads in both col-major (admitted) and row-major (streamed) modes.
-    const int mtp_mi = gpu_part.mtp.layer.moe_idx;
-    const WeightFormat * mxfp4_wf = weight_format(GGML_MXFP4);
-    CHK(mxfp4_wf != nullptr);
-    const size_t u_w = size_t(mtp_ff) * size_t(latent / 2);
-    const size_t u_a = size_t(mtp_ff) * size_t(latent / 32);
-    const size_t d_w = size_t(latent) * size_t(mtp_ff / 2);
-    const size_t d_a = size_t(latent) * size_t(mtp_ff / 32);
-    const size_t slot_b = u_w + u_a + d_w + d_a;
-    CHK(gpu_part.host_tier->block_bytes(mtp_mi) >= slot_b);
+        std::vector<char> ref_row(slot_b, 0), ref_col(slot_b, 0);
+        Mat dummy{};
+        CHK(mxfp4_wf->load_into(up_raw[0].data(), up_raw[0].size(), mtp_ff, latent,
+                                ref_row.data(), u_w, ref_row.data() + u_w, u_a, dummy));
+        CHK(mxfp4_wf->load_into(dn_raw[0].data(), dn_raw[0].size(), latent, mtp_ff,
+                                ref_row.data() + u_w + u_a, d_w, ref_row.data() + u_w + u_a + d_w, d_a, dummy));
+        ref_col = ref_row;
+        cpu::mxfp4_raw_to_col_rows(reinterpret_cast<const uint8_t *>(dn_raw[0].data()), latent, mtp_ff, 0, latent,
+                                   reinterpret_cast<uint8_t *>(ref_col.data() + u_w + u_a),
+                                   reinterpret_cast<uint8_t *>(ref_col.data() + u_w + u_a + d_w));
 
-    std::vector<char> ref_row(slot_b, 0), ref_col(slot_b, 0);
-    Mat dummy{};
-    CHK(mxfp4_wf->load_into(up_raw[0].data(), up_raw[0].size(), mtp_ff, latent,
-                            ref_row.data(), u_w, ref_row.data() + u_w, u_a, dummy));
-    CHK(mxfp4_wf->load_into(dn_raw[0].data(), dn_raw[0].size(), latent, mtp_ff,
-                            ref_row.data() + u_w + u_a, d_w, ref_row.data() + u_w + u_a + d_w, d_a, dummy));
-    ref_col = ref_row;
-    cpu::mxfp4_raw_to_col_rows(reinterpret_cast<const uint8_t *>(dn_raw[0].data()), latent, mtp_ff, 0, latent,
-                               reinterpret_cast<uint8_t *>(ref_col.data() + u_w + u_a),
-                               reinterpret_cast<uint8_t *>(ref_col.data() + u_w + u_a + d_w));
+        expect_col_down = size_t(mtp_mi) < gpu_part.moe_cpu_desc.size() &&
+                                     gpu_part.moe_cpu_desc[size_t(mtp_mi)].down_col_major;
+        HostExpertTier::ReadIntoJob job_admit{};
+        std::vector<char> stage_admit(slot_b, char(0xCC));
+        gpu_part.host_tier->begin_read_into(mtp_mi, {8}, stage_admit.data(), slot_b, /*admit_free=*/true, job_admit);
+        gpu_part.host_tier->finish_read_into(job_admit);
+        CHK(job_admit.ptrs.size() == 1u && job_admit.ptrs[0] != nullptr);
+        const std::vector<char> & exp_admit = (expect_col_down && !job_admit.ptr_row_major[0]) ? ref_col : ref_row;
+        CHK(std::memcmp(job_admit.ptrs[0], exp_admit.data(), slot_b) == 0);
+        gpu_part.host_tier->unpin_ext_blocks(mtp_mi, job_admit.ext_blocks);
 
-    const bool expect_col_down = size_t(mtp_mi) < gpu_part.moe_cpu_desc.size() &&
-                                 gpu_part.moe_cpu_desc[size_t(mtp_mi)].down_col_major;
-    HostExpertTier::ReadIntoJob job_admit{};
-    std::vector<char> stage_admit(slot_b, char(0xCC));
-    gpu_part.host_tier->begin_read_into(mtp_mi, {8}, stage_admit.data(), slot_b, /*admit_free=*/true, job_admit);
-    gpu_part.host_tier->finish_read_into(job_admit);
-    CHK(job_admit.ptrs.size() == 1u && job_admit.ptrs[0] != nullptr);
-    const std::vector<char> & exp_admit = (expect_col_down && !job_admit.ptr_row_major[0]) ? ref_col : ref_row;
-    CHK(std::memcmp(job_admit.ptrs[0], exp_admit.data(), slot_b) == 0);
-    gpu_part.host_tier->unpin_ext_blocks(mtp_mi, job_admit.ext_blocks);
-
-    HostExpertTier::ReadIntoJob job_raw{};
-    std::vector<char> stage_raw(slot_b, char(0xDD));
-    gpu_part.host_tier->begin_read_into(mtp_mi, {16}, stage_raw.data(), slot_b, /*admit_free=*/false, job_raw);
-    gpu_part.host_tier->finish_read_into(job_raw);
-    CHK(job_raw.ptrs.size() == 1u && job_raw.ptrs[0] == stage_raw.data());
-    if (expect_col_down) CHK(job_raw.ptr_row_major[0] == 1u);
-    CHK(std::memcmp(stage_raw.data(), ref_row.data(), slot_b) == 0);
+        HostExpertTier::ReadIntoJob job_raw{};
+        std::vector<char> stage_raw(slot_b, char(0xDD));
+        gpu_part.host_tier->begin_read_into(mtp_mi, {16}, stage_raw.data(), slot_b, /*admit_free=*/false, job_raw);
+        gpu_part.host_tier->finish_read_into(job_raw);
+        CHK(job_raw.ptrs.size() == 1u && job_raw.ptrs[0] == stage_raw.data());
+        if (expect_col_down) CHK(job_raw.ptr_row_major[0] == 1u);
+        CHK(std::memcmp(stage_raw.data(), ref_row.data(), slot_b) == 0);
+    }
 
     // End-to-end speculative generation parity on mixed FITQ2 trunk + partial-VRAM MXFP4 MTP.
     std::vector<uint32_t> prompt(20);
@@ -1505,11 +1515,9 @@ void test_mixed_fitq2_mxfp4_host_tier() {
     const auto tok_full = gpu_full.generate_spec(prompt, 8, 3, stats_full);
     const auto tok_part = gpu_part.generate_spec(prompt, 8, 3, stats_part);
     CHK(tok_full.size() == 8u && tok_part == tok_full);
-    if (host_tier_os_direct_io_supported()) {
-        CHK(partial_row_calls->load(std::memory_order_relaxed) > 0);
-    }
-    std::printf("  mixed FITQ2+MXFP4 HostTier multi-part OK (partial_row_calls=%d, col_down=%d)\n",
-                partial_row_calls->load(std::memory_order_relaxed), int(expect_col_down));
+    if (has_tier && host_tier_os_direct_io_supported()) CHK(partial_row_calls->load(std::memory_order_relaxed) > 0);
+    std::printf("  mixed FITQ2+MXFP4 HostTier multi-part OK (tier=%d, partial_row_calls=%d, col_down=%d)\n",
+                int(has_tier), partial_row_calls->load(std::memory_order_relaxed), int(expect_col_down));
 }
 
 void test_fitq2_bf16_read_write_close_calls() {
@@ -1781,13 +1789,15 @@ void test_mixed_code_fitq2_compact_host_tier() {
     NemoChonkCuda gpu_part(g, cfg, 256, {0, uint32_t(cfg.n_layer)}, nullptr,
                            part_budget, size_t(64) << 20, nullptr, 0, /*enable_mtp=*/false, false);
     gpu_part.fit_host_tier();
-    CHK(gpu_part.host_tier != nullptr && gpu_part.host_tier->has_expert_classes());
-    CHK(gpu_part.host_tier->classes() == 3);
-    CHK(gpu_part.host_tier->layer_backing_bytes(0) < gpu_part.moe_slot_bytes[0] * size_t(n_exp));
+    const bool has_tier = has_tier_or_shared_memory(gpu_part);
+    if (has_tier) {
+        CHK(gpu_part.host_tier->has_expert_classes() && gpu_part.host_tier->classes() == 3);
+        CHK(gpu_part.host_tier->layer_backing_bytes(0) < gpu_part.moe_slot_bytes[0] * size_t(n_exp));
+    }
     CHK(gpu_part.moe_bank[0].sized != nullptr &&
         gpu_part.mean_moe_slot_bytes(0) < gpu_part.moe_slot_bytes[0] &&
         gpu_part.mean_moe_slot_bytes(0) == gpu_part.moe_bank[0].sized->mean_bytes());
-    if (HostTierCpuExec::default_threads() > 0) CHK(gpu_part.moe_cpu_desc[0].compact_sized != nullptr);
+    if (has_tier && HostTierCpuExec::default_threads() > 0) CHK(gpu_part.moe_cpu_desc[0].compact_sized != nullptr);
 
     // Defensive contracts on prepare_shared_a8 (null array, count < 2, stray mask bits >= count).
     {
@@ -1877,8 +1887,8 @@ void test_mixed_code_fitq2_compact_host_tier() {
         gpu_full.a8_dense_ws_bytes = saved_d;
     }
     std::printf("  mixed-code FITQ2 compact HostTier OK (classes=%d, backing=%.2f vs widest=%.2f MiB, cos=%.6f)\n",
-                gpu_part.host_tier->classes(),
-                double(gpu_part.host_tier->layer_backing_bytes(0)) / double(size_t(1) << 20),
+                has_tier ? gpu_part.host_tier->classes() : 0,
+                double(has_tier ? gpu_part.host_tier->layer_backing_bytes(0) : 0u) / double(size_t(1) << 20),
                 double(gpu_part.moe_slot_bytes[0] * size_t(n_exp)) / double(size_t(1) << 20),
                 mp.cosine);
 
@@ -1946,15 +1956,14 @@ void test_mixed_code_fitq2_compact_host_tier() {
         NemoChonkCuda part_m_eng(gm, cfg_m, 256, {0, uint32_t(cfg_m.n_layer)}, nullptr,
                                  part_m, size_t(64) << 20, nullptr, 0, /*enable_mtp=*/false, false);
         part_m_eng.fit_host_tier();
-        CHK(part_m_eng.host_tier != nullptr && part_m_eng.host_tier->has_expert_classes());
-        CHK(part_m_eng.host_tier->layer_has_compact_blocks(0) &&
-            !part_m_eng.host_tier->layer_has_compact_blocks(1) &&
-            part_m_eng.host_tier->layer_has_compact_blocks(2));
+        const bool tier_m = has_tier_or_shared_memory(part_m_eng);
+        const auto compact = [&](int mi) { return part_m_eng.host_tier->layer_has_compact_blocks(mi); };
+        if (tier_m) CHK(part_m_eng.host_tier->has_expert_classes() && compact(0) && !compact(1) && compact(2));
         CHK(part_m_eng.moe_bank[0].sized != nullptr && part_m_eng.moe_bank[1].sized != nullptr);
         uint64_t expect_vram_b = 0;
         for (int mi = 0; mi < 3; ++mi) {
             const int sl = part_m_eng.bank->slots(mi);
-            expect_vram_b += (mi == 1)
+            expect_vram_b += (mi == 1 || !tier_m)  // without a tier every slot counts in the widest unit
                 ? uint64_t(sl) * uint64_t(part_m_eng.moe_slot_bytes[size_t(mi)])
                 : uint64_t(part_m_eng.moe_bank[size_t(mi)].sized->bytes(std::min(sl, n_exp)));
         }

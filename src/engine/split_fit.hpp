@@ -125,9 +125,16 @@ public:
         for (size_t r = 0; r < last_fail_.size(); ++r) {
             const auto & x = last_fail_[r];
             char buf[200];
-            if (!x.loaded)
-                std::snprintf(buf, sizeof buf, "; rank %zu: out of memory while loading its layers (%.2f GB device)", r, double(x.total_b) / 1e9);
-            else if (x.free_b < margin_)
+            if (!x.loaded) {
+                if (x.total_b > 0)
+                    std::snprintf(buf, sizeof buf,
+                                  "; rank %zu: card has too little free memory (out of memory while loading, %.2f GB free of %.2f GB)",
+                                  r, double(x.free_b) / 1e9, double(x.total_b) / 1e9);
+                else
+                    std::snprintf(buf, sizeof buf,
+                                  "; rank %zu: card has too little free memory (out of memory while loading its layers)",
+                                  r);
+            } else if (x.free_b < margin_)
                 std::snprintf(buf, sizeof buf, "; rank %zu: %.2f GB free after loading, needs %.2f GB (-fitt margin)", r,
                               double(x.free_b) / 1e9, double(margin_) / 1e9);
             else

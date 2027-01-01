@@ -33,6 +33,15 @@ void builtins() {
 }
 }  // namespace
 
+KvFormatInfo KvFormat::info() const {
+    KvFormatInfo out;
+    out.name = name() ? name() : "";
+    out.codecs = codecs();
+    out.loss = KvLossKind::Unmeasured;
+    out.caps.selected = selected_ok();
+    return out;
+}
+
 void KvFormat::attend_selected(const KvSelected &) const {
     throw std::runtime_error(std::string("KV format ") + name() + " has no selected-position attention");
 }
@@ -50,6 +59,14 @@ const KvFormat * kv_format(const std::string & name) {
 }  // namespace tqllm
 
 namespace tqllm {
+std::vector<const KvFormat *> kv_formats() {
+    builtins();
+    std::vector<const KvFormat *> v;
+    v.reserve(table().size());
+    for (const auto & kv : table()) v.push_back(kv.second.get());
+    return v;
+}
+
 std::vector<std::string> kv_format_names() {
     builtins();
     std::vector<std::string> v;

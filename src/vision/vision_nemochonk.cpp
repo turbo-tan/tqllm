@@ -157,7 +157,7 @@ void read_tekken_sentinel_ids(const fs::path & dir, int & break_id, int & end_id
 
 class NemoChonkVision final : public VisionEncoder {
 public:
-    NemoChonkVision(cudaStream_t s) : st(s), use_bf16(has_mma_m16n8()) {
+    NemoChonkVision(cudaStream_t s) : st(s), use_bf16(has_bf16()) {
         (void)cudaGetDevice(&dev);
         cb(cublasCreate(&blas.h));
         cb(cublasSetStream(blas, st));

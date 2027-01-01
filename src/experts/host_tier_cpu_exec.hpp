@@ -229,6 +229,17 @@ struct HostTierMissPartition {
     std::vector<int> cpu_idx;  // indices into `tok_counts` assigned to CPU lane
 };
 
+// Single source of truth for estimating one expert's CPU-lane execution time (ms) for `nt` tokens,
+// using calibrated timing when valid and the structural 4-token-pass model otherwise.
+inline double host_tier_estimate_cpu_ms(int nt, size_t slot_bytes, int cpu_threads,
+                                        const HostTierCpuTiming * cpu_cost = nullptr) {
+    const int k = std::max(1, nt);
+    if (cpu_cost && cpu_cost->valid()) return cpu_cost->estimate_ms(k);
+    const double cpu_scale = (double(slot_bytes) / 12.0e6) * (8.0 / double(std::max(1, cpu_threads)));
+    const int passes = (k + 3) / 4;
+    return cpu_scale * (0.60 * double(passes) + 0.14 * double(k));
+}
+
 // Partition RAM-resident cold misses between GPU transient scratch (PCIe H2D + GPU compute) and CPU lane
 // (DDR + SIMD) to minimize combined makespan max(T_gpu, T_cpu, T_ddr). Assigns highest-token-count experts to
 // GPU first because multi-token experts amortize PCIe DMA while scaling linearly on CPU. When `ddr_gbps > 0`,
@@ -250,16 +261,9 @@ inline HostTierMissPartition host_tier_partition_cpu_gpu_misses(
     const double eff_pcie = std::clamp(pcie_gbps > 0.0 ? pcie_gbps : 13.0, 4.0, 128.0);
     const double eff_ddr = ddr_gbps > 0.0 ? std::clamp(ddr_gbps, 4.0, 2000.0) : 0.0;
     const double bytes_mb = double(slot_bytes) / 1.0e6;
-    const double cpu_scale = (double(slot_bytes) / 12.0e6) * (8.0 / double(std::max(1, cpu_threads)));
-    const bool use_cal = cpu_cost && cpu_cost->valid();
     // Ping-pong GPU transient scratch hides compute behind PCIe DMA (one-time ~0.05 ms wave launch + ~0.006 ms/tok).
     auto t_gpu = [&](int nt) { return (bytes_mb / eff_pcie) + 0.006 * double(std::max(1, nt)); };
-    auto t_cpu = [&](int nt) {
-        if (use_cal) return cpu_cost->estimate_ms(nt);
-        const int k = std::max(1, nt);
-        const int passes = (k + 3) / 4;
-        return cpu_scale * (0.60 * double(passes) + 0.14 * double(k));
-    };
+    auto t_cpu = [&](int nt) { return host_tier_estimate_cpu_ms(nt, slot_bytes, cpu_threads, cpu_cost); };
 
     std::vector<int> order(static_cast<size_t>(n));
     for (int i = 0; i < n; ++i) order[size_t(i)] = i;

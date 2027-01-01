@@ -16,9 +16,9 @@ import pathlib, subprocess, sys
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 MAX_LINES = 2000
 SKIP = ("third_party/", "archive/", "licenses/")
-CODE = (".cpp", ".hpp", ".cu", ".cuh", ".h", ".c", ".inc", ".mm", ".m", ".comp", ".metal", ".py", ".sh", ".cmake", ".ps1")
+CODE = (".cpp", ".hpp", ".cu", ".cuh", ".hip", ".h", ".c", ".inc", ".mm", ".m", ".comp", ".metal", ".py", ".sh", ".cmake", ".ps1")
 TEXT = CODE + (".md", ".txt", ".yaml", ".yml", ".json", ".toml", ".cfg", ".html", ".css", ".js", ".jinja")
-SOURCE = (".cpp", ".hpp", ".cu", ".cuh", ".h", ".c", ".inc", ".mm", ".m", ".comp", ".metal")
+SOURCE = (".cpp", ".hpp", ".cu", ".cuh", ".hip", ".h", ".c", ".inc", ".mm", ".m", ".comp", ".metal")
 NAMED = ("CMakeLists.txt", "Dockerfile", "Makefile")
 
 

@@ -13,6 +13,7 @@
 #include <future>
 #include <memory>
 #include <cstdio>
+#include <utility>
 #include <vector>
 
 namespace tqllm {
@@ -106,6 +107,11 @@ public:
     void set_loader_miss_pipeline(bool enabled);
     // Opt in for 16-row x 4-block lane-contiguous tiled bank layout on loader/GPU-repack paths.
     void set_tiled_experts(bool enabled);
+    // Rearranges the bank of `layer`, which has a slot for every expert, into tiles in place. From then on every load of this
+    // cache writes tiles too, so a bank that a long prompt borrowed comes back as the kernels read it. A layer with a
+    // prepacked source needs `retile_source`, which rewrites that source as tiles (called on an idle device); without it this
+    // throws. Returns the projections that were tiled and those in a format without tiles.
+    std::pair<int, int> tile_resident_bank(int layer, const std::function<void()> & retile_source = {});
     // Opt in for dual-timescale scan-resistant victim policy (ARC-Heat, expert_heat_policy.hpp).
     void set_adaptive_heat(bool enabled);
     // Padded slots (GgufTensor::slot_bytes): `layouts` names what each expert of the projection stores. The bank and
@@ -159,21 +165,30 @@ public:
     void commit_verify_heat(int layer, const std::vector<int> & committed_ids, int n_committed) {
         commit_verify_heat(layer, committed_ids.data(), committed_ids.size(), n_committed);
     }
-    // Account for decode/verify misses executed on the CPU host-tier lane and return at most `max_promote`
-    // expert IDs that warrant VRAM promotion (empty slots, or strictly hotter than the coldest resident
-    // with hysteresis). Returned IDs are NOT accounted here so the caller can hand them to prepare()/prepare_verify().
+    // Account for decode/verify misses executed on the CPU host-tier lane and return expert IDs that warrant
+    // synchronous VRAM promotion: empty-slot fills (up to available empty slots, or `max_empty_sync` when >= 0),
+    // or on a full bank at most `max_promote` candidates strictly hotter than the coldest resident with hysteresis.
+    // Returned IDs are NOT accounted here so the caller can hand them to prepare()/prepare_verify().
+    // `gpu_hit_count`: number of unique GPU-resident experts this step will prepare alongside returned promotions
+    // (0 means no GPU prepare() runs unless promotions are returned).
     // `require_in_tier`: restrict full-bank replacements to experts currently resident in HostExpertTier RAM.
     // `require_empty_in_tier`: also restrict empty-slot fills to RAM-resident experts (avoids NVMe stalls on
     // partial-RAM HostTier while keeping non-RAM misses on the async CPU lane).
     // When `async_promote` is non-null and the bank is full on a split host-tier GPU, hot replacement candidates
     // are placed into `*async_promote` (and accounted here) so the caller can execute them on the CPU/scratch
-    // lane immediately and call `promote_async()` after layer compute with zero stall.
+    // lane immediately and call `promote_async()` / `promote_async_batch()` at the step boundary.
+    // When `max_empty_sync >= 0`, caps synchronous empty-slot promotions per call (prioritizing highest-reuse
+    // misses in `cpu_miss_ids`) and routes surplus RAM-resident empty-slot fills into `*async_promote` when
+    // `max_promote > 0` and async promotion is available (setting `*async_promote_empty_only = true` so execution
+    // skips rather than evicting if slots fill before flush), pacing cold-start PCIe bursts alongside the CPU lane.
     std::vector<int> plan_cpu_lane_promotions(int layer, const std::vector<int> & cpu_miss_ids,
-                                              int n_tokens, bool defer_heat, bool has_gpu_hits,
+                                              int n_tokens, bool defer_heat, int gpu_hit_count,
                                               int max_promote = 1, bool require_in_tier = false,
                                               std::vector<int> * async_promote = nullptr,
                                               float * async_promote_gain = nullptr,
-                                              bool require_empty_in_tier = false);
+                                              bool require_empty_in_tier = false,
+                                              int max_empty_sync = -1,
+                                              bool * async_promote_empty_only = nullptr);
     // Deterministic placement: async copies count as landed only after the epoch that issued them
     // (one det_tick per routed-MoE call), then the host waits for them, so residency never depends on DMA timing.
     // `tier_lag` overrides the foreground tier_poll epoch lag (0 = default std::max(1, layers)); s.drip keeps full-pass lag.
@@ -185,6 +200,7 @@ public:
         int layer = -1;
         int expert_id = -1;
         bool defer_heat = false;
+        bool empty_only = false;  // fill an empty fitting slot only; skip instead of evicting residents
     };
     // Queue non-blocking background D2H+H2D VRAM promotions for RAM-resident `expert_ids` on `layer` after
     // compute on `stream` finishes. Keeps at most one async promotion in flight across the cache; returns count issued.
@@ -381,6 +397,7 @@ public:
     void reset_usage();                  // forgets the expert frequencies (victim policy), keeps the banks
     void reserve_staging(int min_cap = 0);  // staging for a whole bank (at least min_cap experts), so no prepare grows it mid-request
     bool resident(int layer, int expert) const;  // in the layer's bank now (no side effects)
+    bool has_empty_slots(int layer) const;       // bank exists and has at least one unoccupied slot (no side effects)
     std::vector<int> resident_experts(int layer) const;
     std::vector<int> hot_resident_experts(int layer) const;  // resident experts ordered hottest first
     // every expert of the layer sits in its bank with no copy pending: slot_of[expert] = its slot (no side effects)
@@ -399,4 +416,68 @@ public:
 // what it applied; a no-op when neither exists.
 void apply_layer_slots(MixedExpertCache & cache, const std::string & experts_path, int slots,
                        const char * env = "TQFN_LAYER_SLOTS");
+
+// Single source of truth for a projection's per-slot byte layout in MixedExpertCache (slot formats, 1-zero-row
+// load_into probe, and optional host-only zero-matrix load() probe matching MixedExpertCache::create()).
+// Returns true and sets out_mat/out_stride/out_aux_stride (with device pointers cleared); does not allocate GPU memory.
+inline bool probe_expert_bank_projection(uint32_t type, int rows, int cols, size_t raw_bytes,
+                                         bool allow_slot_layout, bool allow_full_load,
+                                         Mat & out_mat, size_t & out_stride, size_t & out_aux_stride,
+                                         bool * out_is_slot = nullptr) {
+    if (out_is_slot) *out_is_slot = false;
+    const auto * format = expert_weight_format(type);
+    if (!format || format->basis() != Basis::Plain || rows <= 0 || cols <= 0 || raw_bytes == 0) return false;
+    size_t slot = 0;
+    if (format->expert_slot_layout(type, rows, cols, raw_bytes, slot)) {
+        if (!allow_slot_layout || !slot || slot > UINT32_MAX) return false;
+        out_mat = {nullptr, type, rows, cols, nullptr, format, nullptr, uint32_t(slot)};
+        out_stride = slot;
+        out_aux_stride = 0;
+        if (out_is_slot) *out_is_slot = true;
+        return true;
+    }
+    if (format->has_load_into() && (raw_bytes % size_t(rows)) == 0) {
+        const size_t w_rb = format->row_bytes(cols), a_rb = format->aux_row_bytes(cols);
+        if (w_rb) {
+            std::vector<char> one_raw(raw_bytes / size_t(rows), 0), one_w(w_rb, 0), one_a(a_rb, 0);
+            Mat pm{};
+            if (format->load_into(one_raw.data(), one_raw.size(), 1, cols,
+                                  one_w.data(), w_rb, a_rb ? one_a.data() : nullptr, a_rb, pm) &&
+                pm.fmt && pm.fmt->basis() == Basis::Plain &&
+                pm.fmt->row_bytes(cols) == w_rb && pm.fmt->aux_row_bytes(cols) == a_rb) {
+                pm.p = nullptr; pm.aux = nullptr; pm.rows = rows; pm.cols = cols;
+                out_mat = pm;
+                out_stride = w_rb * size_t(rows);
+                out_aux_stride = a_rb * size_t(rows);
+                return true;
+            }
+        }
+    }
+    if (!allow_full_load) return false;
+    std::vector<char> zeros(raw_bytes, 0);
+    std::vector<std::vector<char>> held;
+    std::vector<std::pair<const void *, size_t>> allocs;
+    held.reserve(4);
+    Upload keep = [&](const void * data, size_t bytes) -> const void * {
+        if (!bytes) { held.emplace_back(); allocs.emplace_back(nullptr, 0); return nullptr; }
+        if (!data) return nullptr;
+        const auto * src = static_cast<const char *>(data);
+        held.emplace_back(src, src + bytes);
+        allocs.emplace_back(held.back().data(), bytes);
+        return held.back().data();
+    };
+    Mat m = format->load(zeros, rows, cols, keep, nullptr);
+    if (!m.fmt || m.fmt->basis() != Basis::Plain || !m.fmt->row_bytes(cols)) return false;
+    const size_t stride = m.fmt->row_bytes(cols) * size_t(rows);
+    const size_t aux_stride = m.fmt->aux_row_bytes(cols) * size_t(rows);
+    auto matches = [&](const void * ptr, size_t bytes) {
+        return ptr && std::any_of(allocs.begin(), allocs.end(), [&](const auto & a) { return a.first == ptr && a.second == bytes; });
+    };
+    if (!stride || !matches(m.p, stride) || (aux_stride && !matches(m.aux, aux_stride))) return false;
+    m.p = nullptr; m.aux = nullptr;
+    out_mat = m;
+    out_stride = stride;
+    out_aux_stride = aux_stride;
+    return true;
+}
 } // namespace tqllm

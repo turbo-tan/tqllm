@@ -1,6 +1,7 @@
 // QSA selection rule (src/formats/kv/qsa_rules.hpp, no CUDA) at the shapes engines use: which positions a query attends to
 // for any block ratio, against a second, set-based statement of the rule; and the raw-key ring size.
 #include "formats/kv/qsa_rules.hpp"
+#include "formats/kv/qsa_gather_state.hpp"
 #include <cstdio>
 #include <random>
 #include <set>
@@ -49,6 +50,27 @@ int main() {
     }
     check(qsa_key_ring_cells(true, 32768) == 32768 && qsa_key_ring_cells(false, 32768) == 0,
           "QSA key ring + host mirror on discrete GPUs only (GB10: the full array, no mirror)");
+    // 4-way set-associative cache set mapping: exact 4-to-1 bijection on [0, 4 * sets), disperses stride-16384 blocks,
+    // and stripes aligned 4-token QSA blocks across 4 distinct consecutive sets.
+    for (int sets : {1, 3, 4, 16, 65, 4096, 8192}) {
+        std::vector<int> counts(size_t(sets), 0);
+        bool in_range = true;
+        for (int c = 0; c < 4 * sets; ++c) {
+            const int s = tqllm_cuda::qsa_cache_set(c, sets);
+            if (s < 0 || s >= sets) { in_range = false; break; }
+            ++counts[size_t(s)];
+        }
+        bool exact_four = in_range;
+        for (int cnt : counts) if (cnt != 4) exact_four = false;
+        check(exact_four, "qsa_cache_set 4-to-1 bijection at sets " + std::to_string(sets));
+    }
+    {
+        std::set<int> stride_sets, block_sets;
+        for (int k = 0; k < 16; ++k) stride_sets.insert(tqllm_cuda::qsa_cache_set(40 + k * 16384, 4096));
+        for (int j = 0; j < 4; ++j) block_sets.insert(tqllm_cuda::qsa_cache_set(4096 * 7 + 120 + j, 4096));
+        check(stride_sets.size() == 16, "qsa_cache_set disperses stride-16384 cells across 16 distinct sets");
+        check(block_sets.size() == 4, "qsa_cache_set stripes 4-token aligned QSA block across 4 distinct sets");
+    }
     std::puts(failures ? "QSA_RULES FAIL" : "QSA_RULES PASS");
     return failures ? 1 : 0;
 }

@@ -4,7 +4,9 @@
 #include <memory>
 namespace tqllm { class ExpertParallel; }
 namespace tqllm { class TpComm; }
+#include "core/tp_comm_rules.hpp"
 #include "debug.hpp"
+#include "core/env_flags.hpp"
 #include "cuda_recover.hpp"
 #include "graph_capture.hpp"
 #include "dev_alloc.cuh"
@@ -14,6 +16,7 @@ namespace tqllm { class TpComm; }
 #include "kv_store.hpp"
 #include "kv_format.hpp"
 #include "decode_rules.hpp"
+#include "memory_plan.hpp"
 #include "layer_split.hpp"
 #include "qwen4exp.hpp"
 #include "dequant.hpp"
@@ -58,7 +61,7 @@ namespace tqllm { class TpComm; }
 inline void apply_layer_slots(tqllm::MixedExpertCache & cache, const std::string & experts_path, int slots,
                               const std::string & manifest_slots = "", int min_slots = 0) {
     std::string text, from;
-    if (const char * v = std::getenv("TQFN_LAYER_SLOTS"); v && *v) { text = v; from = "TQFN_LAYER_SLOTS"; }
+    if (const std::string v = tqllm::env_string("TQFN_LAYER_SLOTS"); !v.empty()) { text = v; from = "TQFN_LAYER_SLOTS"; }
     else if (!manifest_slots.empty()) { text = manifest_slots; from = "manifest layer_slots"; }
     else if (!experts_path.empty()) {
         std::ifstream f(experts_path + ".slots");
@@ -83,7 +86,16 @@ inline void ck(cudaError_t rc, const char * file = __builtin_FILE(), int line = 
     if (rc == cudaSuccess) return;
     if (rc != cudaErrorMemoryAllocation) dump_expert_links(cudaGetErrorString(rc));
     const char * base = std::strrchr(file, '/');
-    throw std::runtime_error(std::string(cudaGetErrorString(rc)) + " (" + (base ? base + 1 : file) + ":" + std::to_string(line) + ")");
+    const std::string site = std::string(base ? base + 1 : file) + ":" + std::to_string(line);
+    if (rc == cudaErrorMemoryAllocation) {
+        size_t fr = 0, tot = 0;
+        if (cudaMemGetInfo(&fr, &tot) != cudaSuccess) {
+            (void) cudaGetLastError();
+            fr = tot = 0;
+        }
+        throw std::runtime_error(tqllm::format_card_oom_error(fr, tot, site.c_str()));
+    }
+    throw std::runtime_error(std::string(cudaGetErrorString(rc)) + " (" + site + ")");
 }
 inline void require(bool ok, const std::string & why) { if (!ok) throw std::runtime_error(why); }
 inline bool exact_f32() { return false; }  // the fp32 reference path is for tests only
@@ -182,7 +194,7 @@ struct SideBranch {
         release_aborted_frees();
     }
     // The calling stream took memory from the pool while the branch is open: that memory is valid behind this point of the calling
-    // stream only (it may still be written by work queued there), so the branch waits for the point.
+    // stream only (it may still be written by work queued there), so the branch waits for the point. upload() needs the same.
     void after_alloc() { ck(cudaEventRecord(alloc_e, cudaStreamPerThread)); ck(cudaStreamWaitEvent(s, alloc_e, 0)); }
     cudaStream_t fork() { ck(cudaEventRecord(fork_e, cudaStreamPerThread)); ck(cudaStreamWaitEvent(s, fork_e, 0)); open = true; tl_branch_frees = &frees; hold_back(); return s; }
     // a point of the branch the calling stream waits for before the join (work forked first, read before the rest is done)
@@ -195,6 +207,22 @@ struct SideBranch {
         frees.clear();
     }
 };
+// Host bytes to the device on the calling thread's stream. The call may return before a small copy has landed: the calling stream
+// is ordered behind it, an open side branch is not, and a weight uploaded on its first use there was read before it arrived (NaN
+// from the shared expert in ~3 % of the first steps on a GB10). So the branch waits for this point of the calling stream.
+// With TQLLM_DEBUG=side_delay:MS the bytes land late while a branch is open, so that a missing wait shows every time.
+inline void upload(void * dst, const void * src, size_t bytes) {
+    SideBranch * const b = tl_branch_frees ? &SideBranch::instance() : nullptr;
+    static int late = 4 * tqllm::debug_int("side_delay");
+    if (b && late > 0 && bytes) {
+        void * tmp = nullptr; ck(cudaMallocAsync(&tmp, bytes, cudaStreamPerThread));
+        ck(cudaMemcpy(tmp, src, bytes, cudaMemcpyHostToDevice)); ck(cudaMemsetAsync(dst, 0, bytes, cudaStreamPerThread));
+        ck(cudaStreamSynchronize(cudaStreamPerThread));
+        ck(cudaLaunchHostFunc(cudaStreamPerThread, [](void * t) { std::this_thread::sleep_for(std::chrono::milliseconds(*static_cast<int *>(t))); }, &late));
+        ck(cudaMemcpyAsync(dst, tmp, bytes, cudaMemcpyDeviceToDevice, cudaStreamPerThread)); ck(cudaFreeAsync(tmp, cudaStreamPerThread));
+    } else ck(cudaMemcpy(dst, src, bytes, cudaMemcpyHostToDevice));
+    if (b) b->after_alloc();
+}
 struct SideBranchAbortGuard {
     bool ok = false;
     ~SideBranchAbortGuard() noexcept { if (!ok) SideBranch::abort_capture(); }
@@ -224,12 +252,15 @@ struct FnTune { int chunk = 16384, sub = 2048, stage = 192, dense_min = 256, bor
 struct FnConfig {
     FnTune tune;
     bool exact = false;  // --exact on: no CPU miss pool (CPU-served experts make greedy text vary run to run)
-    bool exact_strict = false;  // --exact strict: keep BF16 KV and disable default-on SM12x MXFP8 prefill/head GEMMs
+    bool exact_strict = false;  // --exact strict: keep BF16 KV (MXFP8 prefill/head GEMMs already need --exact off, #517)
+    int prefill_mxfp8_override = -1;  // TQFN_PREFILL_MXFP8: -1 auto/plan, 0 off, 1 force on
     bool tree = true;    // --no-tree: chain verify instead of tree verify with DFlash2
     bool gdn_state_f16 = false;  // --gdn-state f16: opt-in FP16 GDN recurrent state storage
     // slots=auto on a card with < 16 GB free after the dense weights (12 / 16 GB cards): CPU expert pool, small MTP bank and
     // banks sized up to a 512 MB keep (fn_engine_load); TQFN_* variables still override each part
     bool small_card = false;
+    bool one_stream = false;     // EXL3 weights: their kernels share one scratch, so a layer's work stays on one stream
+    int kv_host_keep = -1;       // < 0: baseline default_kv_host_keep; >= 0: memory-plan device K/V window
     bool parallel = false;  // --np > 1: several requests share the card (a small card then runs no CPU expert pool)
     bool trunk_cpu_fmt = true;   // owned trunk layers have expert formats supported by CpuMissPool
     bool trunk_cpu_auto = true;  // owned trunk layers auto-enable CpuMissPool when TQFN_CPU_MISS is unset
@@ -315,6 +346,9 @@ struct FnRuntime {
     // it); the trim costs 60-100 ms of idle GPU, so a request whose refill fits without it skips it
     size_t trim_below = SIZE_MAX;
     DenseHalfCache dhc;
+    bool fp8_allow_alloc = true;  // disabled during start-up warm-up so slots=auto keeps clean start-up VRAM
+    bool fp8_planned = false;
+    tqllm::flashnext::Fp8PrefillPlan fp8_plan{};
     // pilot hot / cold split (hot_map=) and TQLLM_DEBUG=keep_map (expert pruning: per trunk layer [experts] device mask,
     // 0 kept, -inf pruned); null when off
     const std::vector<int32_t> * hot_map = nullptr;
@@ -402,7 +436,7 @@ template<class T> struct Device {
     }
     void put(const std::vector<T> & v) {
         require(v.size() == count, "device upload size differs");
-        ck(cudaMemcpy(p, v.data(), count * sizeof(T), cudaMemcpyHostToDevice));
+        upload(p, v.data(), count * sizeof(T));
     }
     std::vector<T> get() const {
         std::vector<T> values(count); ck(cudaMemcpy(values.data(), p, count * sizeof(T), cudaMemcpyDeviceToHost)); return values;

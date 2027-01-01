@@ -34,7 +34,7 @@ std::string class_name(const HostTierCpuLayerDesc & d) {
                            d.down_type == GGML_FITQ2_EXPS);
     char name[256];
     std::snprintf(name, sizeof name, "%s_%u_%u_%u_%u_%u_%08x_%zu_%zu_%zu_%zu_%zu_%zu",
-                  is_fitq2 ? "class_fq2k3" : "class", d.gate_type, d.up_type, d.down_type,
+                  is_fitq2 ? "class_fq2k4" : "class", d.gate_type, d.up_type, d.down_type,
                   unsigned(d.activation), unsigned(d.down_col_major), clamp_bits, d.piece[0], d.piece[1], d.piece[2], d.piece[3],
                   d.piece[4], d.piece[5]);
     std::string s = name;

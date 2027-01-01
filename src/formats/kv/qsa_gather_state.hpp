@@ -8,6 +8,43 @@
 
 namespace tqllm_cuda {
 
+#if defined(__CUDACC__) || defined(TQLLM_DEVICE_CODE)
+#define TQLLM_QSA_HD __host__ __device__
+#else
+#define TQLLM_QSA_HD
+#endif
+
+// Maps host cell c >= 0 onto [0, sets) for QsaGather's 4-way set-associative LRU cache:
+//   - Within every aligned slice [q * sets, (q + 1) * sets), c -> set is a cyclic bijection, so at most 4 cells in
+//     [0, 4 * sets) = [0, cache_rows) ever share a 4-way set (zero conflict misses whenever host_cells <= cache_rows).
+//   - Periodic strides of `sets` or `cache_rows` (distinct quotients q = c / sets) receive golden-ratio shifts,
+//     breaking power-of-2 modulo aliasing across long host K/V prefixes.
+//   - Aligned 4-token QSA blocks share q when sets % 4 == 0 and stripe across 4 consecutive distinct sets.
+TQLLM_QSA_HD inline int qsa_cache_set(int c, int sets) noexcept {
+    if (sets <= 1) return 0;
+    const uint32_t u = uint32_t(c), s = uint32_t(sets);
+    if ((s & (s - 1u)) == 0u) {
+#if defined(__CUDA_ARCH__)
+        const int sh = __ffs(int(s)) - 1;
+#elif defined(__GNUC__) || defined(__clang__)
+        const int sh = __builtin_ctz(s);
+#else
+        int sh = 0;
+        while ((1u << sh) < s) ++sh;
+#endif
+        const uint32_t q = u >> sh, r = u & (s - 1u);
+        uint32_t m = q * 0x9e3779b9u;
+        m ^= m >> 16;
+        return int((r + m) & (s - 1u));
+    }
+    const uint32_t q = u / s, r = u % s;
+    uint32_t m = q * 0x9e3779b9u;
+    m ^= m >> 16;
+    return int((r + m) % s);
+}
+
+#undef TQLLM_QSA_HD
+
 struct QsaScratchState {
     int cells = 0, rows = 0;
     size_t row_k_bytes = 0, row_v_bytes = 0, temp_bytes = 0, retired_bytes = 0;

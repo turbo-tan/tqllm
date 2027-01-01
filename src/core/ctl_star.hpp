@@ -1,9 +1,10 @@
 #pragma once
 // The host control network of a multi-GPU run (one process per GPU, TpComm): rank 0 listens on a TCP port and every
 // other rank connects to it (a star). The start-up handshake checks that all ranks agree on the world size and build,
-// hands rank 0's bootstrap bytes (the NCCL unique id) to everyone and tells each rank how many ranks share its host.
+// hands rank 0's optional bootstrap bytes to everyone and tells each rank how many ranks share its host.
 // Then: point-to-point bytes between rank 0 and a rank, rank 0 to every rank, and an all-gather through rank 0.
 // No CUDA / NCCL: tests/ctl_star.cpp runs three ranks in threads over loopback.
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -29,6 +30,8 @@ public:
     void fan_out(const void * p, size_t n);  // rank 0: the same bytes to every other rank
     // every rank's `bytes` from `mine`, in rank order, into `all` (world x bytes) on every rank
     void all_gather(const void * mine, void * all, size_t bytes);
+    // bounded, hangup-aware 1-byte clean-stop barrier across all ranks; returns false on timeout, hangup, or cancel
+    bool wait_clean_barrier(uint8_t byte, int timeout_ms, const std::atomic<bool> * cancel = nullptr);
     std::vector<std::intptr_t> fds() const;  // the open control sockets (rank 0: one per other rank; others: the one to rank 0)
     void shutdown_all();           // wake every rank blocked on these sockets (a rank went away)
     std::string peer_ip(int r) const;  // rank 0: the address rank r connected from

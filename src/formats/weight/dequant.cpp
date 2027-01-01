@@ -445,9 +445,9 @@ void dequantize_host(uint32_t type, const void * src, float * dst, int64_t n) {
             for (int64_t b = 0; b < n / 128; ++b) {
                 const uint8_t * blk = s + b * 76; float g; std::memcpy(&g, blk, 4);
                 for (int grp = 0; grp < 8; ++grp) {
-                    const float d = e4m3_to_float(blk[4 + grp]) * g;
+                    const float sc = e4m3_to_float(blk[4 + grp]);
                     for (int i = 0; i < 8; ++i) { const uint8_t q = blk[12 + grp * 8 + i]; float * o = dst + b * 128 + grp * 16 + 2 * i;
-                                                  o[0] = e2m1[q & 15] * d; o[1] = e2m1[q >> 4] * d; }
+                                                  o[0] = (e2m1[q & 15] * sc) * g; o[1] = (e2m1[q >> 4] * sc) * g; }
                 }
             }
             return;
@@ -533,7 +533,9 @@ void dequantize_host(uint32_t type, const void * src, float * dst, int64_t n) {
         }
         case GGML_FNT4: case GGML_FNT5: case GGML_FNT6: case GGML_FNT7:
         case GGML_FNT4X: case GGML_FNT5X: case GGML_FNT6X: case GGML_FNT7X: case GGML_FNT2: case GGML_FNT3: case GGML_FNT2G512: case GGML_FNT3G512:
-        case GGML_FNT4G512: case GGML_FNT5G512: case GGML_FNT6G512: case GGML_FNT7G512: case GGML_FNT8G512: {
+        case GGML_FNT4G512: case GGML_FNT5G512: case GGML_FNT6G512: case GGML_FNT7G512: case GGML_FNT8G512:
+        case GGML_FNT2G768: case GGML_FNT3G768: case GGML_FNT4G768: case GGML_FNT5G768:
+        case GGML_FNT6G768: case GGML_FNT7G768: case GGML_FNT8G768: {
             // docs/reference/formats.md "FNT" (fnt-c2w16-v1): decoded, scaled (FP32 product), for FNT-kX unmixed across the
             // group's 5 blocks (fnt.cu mix5: FMA chain in block order) and rotated back to the plain basis with fnt.cu's
             // butterfly order (stages h = 1, 2, ..., 64, then / sqrt(128) and the TQ4 signs)
@@ -553,7 +555,7 @@ void dequantize_host(uint32_t type, const void * src, float * dst, int64_t n) {
                 const uint8_t * blk = s + g * (2 + nb * sb);
                 uint16_t hs; std::memcpy(&hs, blk, 2);
                 const float d = half_to_float(hs);
-                float v[5][128];
+                float v[6][128];
                 for (int b = 0; b < nb; ++b) {
                     const uint8_t * B = blk + 2 + b * sb;
                     uint8_t E[68];  // the stream (k * 8 bytes, 64 at k = 8) + its first 4 bytes again (the windows wrap inside the block)

@@ -195,6 +195,8 @@ struct DecodeModel {
         for (size_t l = 0; l <= att.size(); ++l)
             if (auto & a = l < att.size() ? att[l] : mtp_att; a.k && a.v && a.k->vmm && (a.k->any_host() || a.v->any_host())) layers.push_back(l);
         tqllm::flashnext::kv_gathers_after_prompt(host_gather_oom(), moved_mid_prompt, layers, [&](size_t l) { make_host_gather(cp, int(l)); });
+        // the K/V move and the buffers released since then raised kv_epoch
+        for (const size_t l : layers) refresh_host_gather(cp, int(l), (l < att.size() ? att[l] : mtp_att).k->p);
     }
     size_t kv_device_bytes() const {
         size_t total = 0;
@@ -286,7 +288,7 @@ struct DecodeModel {
     struct FullStepGraphs {
         static constexpr int kMaxN = tqllm::flashnext::kFullStepMaxN;
         static constexpr int kStepInInts = 1 + tqllm_cuda::kPleMetaInts + kMaxN;
-        using Key = std::tuple<int, int, uintptr_t, uintptr_t>;
+        using Key = std::tuple<int, uint64_t, uintptr_t, uintptr_t>;
         struct Epoch {
             int bank_epoch = -1;
             uint64_t kv_epoch_gen = 0;
@@ -480,7 +482,7 @@ struct DecodeModel {
     const uint64_t graph_owner = tqllm::flashnext::next_graph_owner();
     static std::set<const void *> & finished_models() { static std::set<const void *> s; return s; }
     ~DecodeModel() { release_multi_graphs(this); clear_accept_graphs(); full_graphs.clear(); mtp_graphs.clear(); release_decode_graphs(graph_owner); if (tqllm::debug_on("graphs")) finished_models().insert(this);
-                     if (accept_stream) { cudaStreamSynchronize(accept_stream); cudaStreamDestroy(accept_stream); }
+                     if (accept_stream) { cudaStreamSynchronize(accept_stream); tqllm_cuda::fn_gdn_release_stream(accept_stream); cudaStreamDestroy(accept_stream); }
                      if (accept_fork) cudaEventDestroy(accept_fork); if (accept_done) cudaEventDestroy(accept_done);
                      if (copy_stream) { cudaStreamSynchronize(copy_stream); cudaStreamDestroy(copy_stream); }
                      if (miss_stream) { experts.release_miss_stream(miss_stream); if (mtp_experts) mtp_experts->release_miss_stream(miss_stream);

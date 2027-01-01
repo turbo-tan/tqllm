@@ -273,7 +273,7 @@ struct NemoChonkSuperWork {
                   int scr_half, size_t max_expert_slot_bytes,
                   bool in_vram_streams, bool want_cpu_stage, __half * shared_pinned_cpu_x,
                   int n_subs, bool allow_streams_alt = false, int local_ranks = 1,
-                  const WeightFormat * all_a8_wf = nullptr) {
+                  const WeightFormat * all_a8_wf = nullptr, size_t alt_need_pad = 0, size_t shared_floor = 0) {
         const int W = tokens;
         owner_stream = stream;
         this->stage = &cache;
@@ -317,21 +317,6 @@ struct NemoChonkSuperWork {
                 if (!h_stage_ready)
                     for (int b = 0; b < 2; ++b) { cache.h_in[size_t(b)].reset(); cache.h_out[size_t(b)].reset(); }
             }
-            if ((h_host_reg || h_stage_ready) && allow_streams_alt && n_subs >= 2) {
-                void * p_alt = nullptr;
-                if (cudaMalloc(&p_alt, stage_bytes) == cudaSuccess && p_alt) {
-                    NemoChonkAlloc tmp_alt(p_alt);
-                    bool ev_ok = true;
-                    for (int b = 0; b < 2 && ev_ok; ++b)
-                        ev_ok = dev_h2d[size_t(b)].try_create() && dev_comp[size_t(b)].try_create() && dev_d2h[size_t(b)].try_create();
-                    if (ev_ok) {
-                        streams_alt_mem = std::move(tmp_alt);
-                        streams_alt = static_cast<float *>(streams_alt_mem.get());
-                    }
-                } else {
-                    (void)cudaGetLastError();
-                }
-            }
         }
 
         pinned_ids = cache.pinned_ids.reserve(size_t(W) * size_t(K), "nemochonk: allocating super-window pinned routed IDs");
@@ -352,7 +337,7 @@ struct NemoChonkSuperWork {
                 (cache.cpu_out.host.size() >= need_out) ? 0u : (std::min(size_t(W), cap_asg) * size_t(L) * sizeof(float));
             const size_t need_host = (add_b + f32_headroom) * size_t(std::max(1, local_ranks));
             constexpr size_t kSwCpuHostSpare = size_t(512) << 20;
-            const bool host_ok = (add_b == 0u) || (host_available_ram_bytes() >= need_host + kSwCpuHostSpare);
+            const bool host_ok = (add_b == 0u) || (host_available_ram_bytes() >= need_host + std::max(kSwCpuHostSpare, shared_floor));
             if (host_ok && (reuse_lat || cache.cpu_lat.try_reserve(need_lat)) &&
                 cache.cpu_out.try_take(need_out) && cache.cpu_asg.try_reserve(cap_asg)) {
                 h_lat_h = reuse_lat ? shared_pinned_cpu_x : cache.cpu_lat.data();
@@ -424,6 +409,27 @@ struct NemoChonkSuperWork {
             }
         }
 
+        // Allocate optional streams_alt only after the mandatory device arena has been reserved.
+        if (!in_vram_streams && (h_host_reg || h_stage_ready) && allow_streams_alt && n_subs >= 2) {
+            const size_t stage_bytes = size_t(chunk) * size_t(S) * size_t(H) * sizeof(float);
+            const size_t free_after_arena = device_free_bytes();
+            if (free_after_arena > alt_need_pad && free_after_arena - alt_need_pad > stage_bytes) {
+                void * p_alt = nullptr;
+                if (cudaMalloc(&p_alt, stage_bytes) == cudaSuccess && p_alt) {
+                    NemoChonkAlloc tmp_alt(p_alt);
+                    bool ev_ok = true;
+                    for (int b = 0; b < 2 && ev_ok; ++b)
+                        ev_ok = dev_h2d[size_t(b)].try_create() && dev_comp[size_t(b)].try_create() && dev_d2h[size_t(b)].try_create();
+                    if (ev_ok) {
+                        streams_alt_mem = std::move(tmp_alt);
+                        streams_alt = static_cast<float *>(streams_alt_mem.get());
+                    }
+                } else {
+                    (void)cudaGetLastError();
+                }
+            }
+        }
+
         if (scr_half > 0 && max_expert_slot_bytes > 0) {
             const size_t stride = (max_expert_slot_bytes + 4095u) & ~size_t(4095u);
             const int target_wave = std::max(scr_half, 24);
@@ -432,6 +438,7 @@ struct NemoChonkSuperWork {
                 if (cap == tried) continue;
                 tried = cap;
                 if (cache.nvme_holds(cap, stride)) break;
+                if (shared_floor && !nemochonk_shared_room(host_available_ram_bytes(), 2u * size_t(cap) * stride, shared_floor)) continue;
                 if (try_take_all(cache.nvme, size_t(cap) * stride)) {  // else the ring of an earlier turn stays
                     cache.nvme_stride = stride;
                     cache.nvme_cap = cap;

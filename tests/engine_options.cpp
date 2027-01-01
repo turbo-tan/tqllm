@@ -51,6 +51,8 @@ int main() {
         expect(parse({}).split_at.empty(), "--split-at default: by free memory");
         expect(throws({"--tp-world", "1"}) && throws({"--split-at", "20,x"}), "bad --tp-world / --split-at rejected");
     }
+    expect(d.prompt_cache_or(true) && !d.prompt_cache_or(false) && !parse({"--prompt-cache", "off"}).prompt_cache_or(true) &&
+           parse({"--prompt-cache", "on"}).prompt_cache_or(false), "--prompt-cache given wins over an engine's default");
     expect(throws({"--prefill-chunk", "100"}), "--prefill-chunk below 256 rejected");
     expect(throws({"--prefill-sub", "8"}), "--prefill-sub below 16 rejected");
     expect(throws({"--prefill-stage", "0"}), "--prefill-stage below 1 rejected");
@@ -81,7 +83,13 @@ int main() {
     static const char * (*mxfp8_off)(const char *) = [](const char * n) -> const char * { return std::strcmp(n, "TQFN_PREFILL_MXFP8") ? nullptr : "0"; };
     static const char * (*fn_kv_q8)(const char *) = [](const char * n) -> const char * { return std::strcmp(n, "TQFN_KV") ? nullptr : "qsa-q8"; };
     static const char * (*fn_kv_bf16)(const char *) = [](const char * n) -> const char * { return std::strcmp(n, "TQFN_KV") ? nullptr : "bf16"; };
+    static const char * (*fn_kv_bf16_pair)(const char *) = [](const char * n) -> const char * { return std::strcmp(n, "TQFN_KV") ? nullptr : "bf16/bf16"; };
+    static const char * (*fn_kv_f16_bf16)(const char *) = [](const char * n) -> const char * { return std::strcmp(n, "TQFN_KV") ? nullptr : "f16/bf16"; };
     expect(tqllm::exact_conflicts(parse({}), false, false, no_env).empty(), "exact alone: no conflict");
+    expect(tqllm::exact_conflicts(parse({"--kv", "bf16/bf16"}), true, false, no_env).empty() &&
+           tqllm::exact_conflicts(parse({"--kv", "f16/bf16"}), true, false, no_env).empty() &&
+           tqllm::exact_conflicts(parse({"--kv", "f16"}), true, false, no_env).empty(),
+           "exact + canonical BF16 aliases: no conflict");
     expect(tqllm::exact_conflicts(parse({"--exact", "off", "--prefill-int8", "on"}), false, false, no_env).empty(), "--exact off: never a conflict");
     expect(tqllm::exact_conflicts(parse({"--prefill-int8", "on"}), false, false, no_env).size() == 1, "exact + --prefill-int8 on");
     expect(tqllm::exact_conflicts(parse({"-ctk", "q8"}), false, false, no_env).size() == 1, "exact + lossy KV");
@@ -100,12 +108,35 @@ int main() {
            "exact + --draft-history on vs off");
     expect(tqllm::exact_conflicts(parse({}), true, false, cpu_miss).size() == 1 &&
            tqllm::exact_conflicts(parse({}), false, false, cpu_miss).empty(), "TQFN_* only for Flash-Next");
+    static const char * mxfp8_word = nullptr;
+    static const char * (*mxfp8_words)(const char *) = [](const char * n) -> const char * { return std::strcmp(n, "TQFN_PREFILL_MXFP8") ? nullptr : mxfp8_word; };
+    for (const char * w : {"on", "true", "yes", "ON"}) {
+        mxfp8_word = w;
+        expect(tqllm::exact_conflicts(parse({}), true, false, mxfp8_words).size() == 1, "TQFN_PREFILL_MXFP8 on / true / yes conflicts like 1");
+    }
+    for (const char * w : {"off", "false", "no", ""}) {
+        mxfp8_word = w;
+        expect(tqllm::exact_conflicts(parse({}), true, false, mxfp8_words).empty(), "TQFN_PREFILL_MXFP8 off / false / no does not conflict");
+    }
     expect(tqllm::exact_conflicts(parse({}), true, false, mxfp8_on).size() == 1 &&
            tqllm::exact_conflicts(parse({}), true, false, mxfp8_off).empty() &&
            tqllm::exact_conflicts(parse({}), false, false, mxfp8_on).empty(),
            "TQFN_PREFILL_MXFP8=1 conflicts on Flash-Next, =0 or other engines do not");
+    // the same parsing as the engine: "1x" switches nothing on there, 4294967296 (0 as a 32-bit int) switches INT8 on
+    static const char * raw = nullptr;
+    static const char * (*approx)(const char *) = [](const char * n) -> const char * { return std::strcmp(n, "TQFN_KV") ? raw : nullptr; };
+    for (const char * off : {"", "0", "1x", "-1", "bad"}) {
+        raw = off;
+        expect(tqllm::exact_conflicts(parse({}), true, false, approx).empty(), "unset, zero or invalid TQFN_* integers do not conflict");
+    }
+    for (const char * on : {"1", " 2 ", "+4", "4294967296"}) {
+        raw = on;
+        expect(tqllm::exact_conflicts(parse({}), true, false, approx).size() == 4, "every positive TQFN_* integer conflicts");
+    }
     expect(tqllm::exact_conflicts(parse({}), true, false, fn_kv_q8).size() == 1 &&
            tqllm::exact_conflicts(parse({}), true, false, fn_kv_bf16).empty() &&
+           tqllm::exact_conflicts(parse({}), true, false, fn_kv_bf16_pair).empty() &&
+           tqllm::exact_conflicts(parse({}), true, false, fn_kv_f16_bf16).empty() &&
            tqllm::exact_conflicts(parse({}), false, false, fn_kv_q8).empty(),
            "TQFN_KV lossy only for Flash-Next");
     expect(tqllm::exact_conflicts(parse({"--prompt-cache", "on"}), true, false, no_env, 4).empty() &&

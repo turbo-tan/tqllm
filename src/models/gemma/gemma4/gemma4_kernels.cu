@@ -725,14 +725,21 @@ __global__ void __launch_bounds__(kAttnThreads) attention_swa_direct_k(
     const int * dpos,
     int kv_cap,
     int sliding_window,
-    float scale
+    float scale,
+    int k_min_pos,
+    const int * d_k_min_pos
 ) {
     __shared__ float smem[4];
     const int h = blockIdx.x;
     const int row = blockIdx.y;
     const int kv_h = (h * n_head_kv) / n_head;
     const int q_pos = *dpos + row;
-    const int k_start = (sliding_window > 0 && q_pos + 1 > sliding_window) ? (q_pos + 1 - sliding_window) : 0;
+    int k_start = (sliding_window > 0 && q_pos + 1 > sliding_window) ? (q_pos + 1 - sliding_window) : 0;
+    const int raw_min = (d_k_min_pos != nullptr) ? *d_k_min_pos : k_min_pos;
+    const int eff_min = (raw_min > 0 && q_pos >= raw_min) ? raw_min : 0;
+    if (eff_min > k_start) {
+        k_start = eff_min;
+    }
 
     const size_t q_off = (static_cast<size_t>(row) * static_cast<size_t>(n_head) + static_cast<size_t>(h)) *
                          static_cast<size_t>(head_dim);
@@ -807,18 +814,25 @@ __global__ void __launch_bounds__(kAttnThreads) attention_swa_split_p1_k(
     int kv_cap,
     int sliding_window,
     float scale,
-    int n_splits
+    int n_splits,
+    int k_min_pos,
+    const int * d_k_min_pos
 ) {
     __shared__ float smem[4];
     const int sp = blockIdx.x;
     const int h = blockIdx.y;
     const int kv_h = (h * n_head_kv) / n_head;
     const int q_pos = *dpos;
-    const int k_start = (sliding_window > 0 && q_pos + 1 > sliding_window) ? (q_pos + 1 - sliding_window) : 0;
-    const int n_keys = q_pos - k_start + 1;
+    int k_start = (sliding_window > 0 && q_pos + 1 > sliding_window) ? (q_pos + 1 - sliding_window) : 0;
+    const int raw_min = (d_k_min_pos != nullptr) ? *d_k_min_pos : k_min_pos;
+    const int eff_min = (raw_min > 0 && q_pos >= raw_min) ? raw_min : 0;
+    if (eff_min > k_start) {
+        k_start = eff_min;
+    }
+    const int n_keys = max(0, q_pos - k_start + 1);
     const int chunk = (n_keys + n_splits - 1) / n_splits;
-    const int s_beg = k_start + sp * chunk;
-    const int s_end = min(q_pos + 1, s_beg + chunk);
+    const int s_beg = (chunk > 0) ? (k_start + sp * chunk) : (q_pos + 1);
+    const int s_end = (chunk > 0) ? min(q_pos + 1, s_beg + chunk) : (q_pos + 1);
 
     const size_t rec_stride = static_cast<size_t>(head_dim) + 2u;
     float * rec = part + (static_cast<size_t>(h) * static_cast<size_t>(n_splits) + static_cast<size_t>(sp)) * rec_stride;
@@ -958,7 +972,9 @@ __global__ void attention_swa_decode_gqa_k(
     int kv_cap,
     int sliding_window,
     float scale,
-    int n_splits
+    int n_splits,
+    int k_min_pos,
+    const int * __restrict__ d_k_min_pos
 ) {
     constexpr int VECS = HD / 256;   // 1 for HD=256, 2 for HD=512 (each uint4 = 8 bf16, 32 lanes = 256 bf16)
     constexpr int ELEMS = HD / 32;   // 8 for HD=256, 16 for HD=512
@@ -973,11 +989,16 @@ __global__ void attention_swa_decode_gqa_k(
     }
     const int h = kv_h * gqa + warp;
     const int q_pos = *dpos;
-    const int k_start = (sliding_window > 0 && q_pos + 1 > sliding_window) ? (q_pos + 1 - sliding_window) : 0;
-    const int n_keys = q_pos - k_start + 1;
+    int k_start = (sliding_window > 0 && q_pos + 1 > sliding_window) ? (q_pos + 1 - sliding_window) : 0;
+    const int raw_min = (d_k_min_pos != nullptr) ? *d_k_min_pos : k_min_pos;
+    const int eff_min = (raw_min > 0 && q_pos >= raw_min) ? raw_min : 0;
+    if (eff_min > k_start) {
+        k_start = eff_min;
+    }
+    const int n_keys = max(0, q_pos - k_start + 1);
     const int chunk = (n_keys + n_splits - 1) / n_splits;
-    const int s_beg = k_start + sp * chunk;
-    const int s_end = min(q_pos + 1, s_beg + chunk);
+    const int s_beg = (chunk > 0) ? (k_start + sp * chunk) : (q_pos + 1);
+    const int s_end = (chunk > 0) ? min(q_pos + 1, s_beg + chunk) : (q_pos + 1);
 
     const size_t rec_stride = static_cast<size_t>(HD) + 2u;
     float * rec = DIRECT_OUT ? nullptr : (part + (static_cast<size_t>(h) * static_cast<size_t>(n_splits) + static_cast<size_t>(sp)) * rec_stride);
@@ -1101,7 +1122,9 @@ __global__ void __launch_bounds__(256) attention_swa_prefill_gqa_k(
     const int * __restrict__ dpos,
     int kv_cap,
     int sliding_window,
-    float scale
+    float scale,
+    int k_min_pos,
+    const int * __restrict__ d_k_min_pos
 ) {
     constexpr int VECS = HD / 256;
     constexpr int ELEMS = HD / 32;
@@ -1126,15 +1149,22 @@ __global__ void __launch_bounds__(256) attention_swa_prefill_gqa_k(
     const int base_pos = *dpos;
     const int blk_qpos_min = base_pos + q_row_base;
     const int blk_qpos_max = base_pos + min(rows - 1, q_row_base + q_per_blk - 1);
-    const int blk_k_start = (sliding_window > 0 && blk_qpos_min + 1 > sliding_window)
-                                ? (blk_qpos_min + 1 - sliding_window)
-                                : 0;
+    const int raw_min = (d_k_min_pos != nullptr) ? *d_k_min_pos : k_min_pos;
+    int blk_k_start = (sliding_window > 0 && blk_qpos_min + 1 > sliding_window)
+                          ? (blk_qpos_min + 1 - sliding_window)
+                          : 0;
     const int blk_k_end = blk_qpos_max + 1;
+    if (raw_min > 0 && blk_qpos_min >= raw_min && raw_min > blk_k_start) {
+        blk_k_start = min(raw_min, blk_k_end);
+    }
 
     const int my_q_pos = base_pos + row;
-    const int my_k_start = (sliding_window > 0 && my_q_pos + 1 > sliding_window)
-                               ? (my_q_pos + 1 - sliding_window)
-                               : 0;
+    int my_k_start = (sliding_window > 0 && my_q_pos + 1 > sliding_window)
+                         ? (my_q_pos + 1 - sliding_window)
+                         : 0;
+    if (raw_min > 0 && my_q_pos >= raw_min && raw_min > my_k_start) {
+        my_k_start = raw_min;
+    }
 
     float qv[ELEMS];
     float acc[ELEMS];
@@ -1566,7 +1596,9 @@ void attention_swa(
     float * split_part,
     int max_splits,
     int seq_hint,
-    cudaStream_t stream
+    cudaStream_t stream,
+    int k_min_pos,
+    const int * d_k_min_pos
 ) {
     if (rows <= 0 || n_head <= 0 || head_dim <= 0) {
         return;
@@ -1578,10 +1610,7 @@ void attention_swa(
         throw std::invalid_argument("gemma4 attention_swa: n_head must be divisible by n_head_kv");
     }
 
-    int effective_seq = seq_hint;
-    if (sliding_window > 0 && (effective_seq <= 0 || effective_seq > sliding_window)) {
-        effective_seq = sliding_window;
-    }
+    const int effective_seq = attention_swa_effective_seq(seq_hint, sliding_window, k_min_pos);
     const int gqa = n_head / n_head_kv;
     const bool aligned16 = ((reinterpret_cast<uintptr_t>(q) | reinterpret_cast<uintptr_t>(kc) |
                              reinterpret_cast<uintptr_t>(vc) | reinterpret_cast<uintptr_t>(out)) & 15u) == 0;
@@ -1599,10 +1628,10 @@ void attention_swa(
                 const dim3 grid_p1(static_cast<unsigned>(n_splits), static_cast<unsigned>(n_head_kv));
                 if (head_dim == 256) {
                     attention_swa_decode_gqa_k<256, false><<<grid_p1, threads, 0, stream>>>(
-                        q, kc, vc, split_part, nullptr, n_head, n_head_kv, dpos, kv_cap, sliding_window, scale, n_splits);
+                        q, kc, vc, split_part, nullptr, n_head, n_head_kv, dpos, kv_cap, sliding_window, scale, n_splits, k_min_pos, d_k_min_pos);
                 } else {
                     attention_swa_decode_gqa_k<512, false><<<grid_p1, threads, 0, stream>>>(
-                        q, kc, vc, split_part, nullptr, n_head, n_head_kv, dpos, kv_cap, sliding_window, scale, n_splits);
+                        q, kc, vc, split_part, nullptr, n_head, n_head_kv, dpos, kv_cap, sliding_window, scale, n_splits, k_min_pos, d_k_min_pos);
                 }
                 attention_swa_split_p2_k<<<static_cast<unsigned>(n_head), kAttnThreads, 0, stream>>>(
                     split_part, out, head_dim, n_splits);
@@ -1612,10 +1641,10 @@ void attention_swa(
         const dim3 grid_d(1u, static_cast<unsigned>(n_head_kv));
         if (head_dim == 256) {
             attention_swa_decode_gqa_k<256, true><<<grid_d, threads, 0, stream>>>(
-                q, kc, vc, nullptr, out, n_head, n_head_kv, dpos, kv_cap, sliding_window, scale, 1);
+                q, kc, vc, nullptr, out, n_head, n_head_kv, dpos, kv_cap, sliding_window, scale, 1, k_min_pos, d_k_min_pos);
         } else {
             attention_swa_decode_gqa_k<512, true><<<grid_d, threads, 0, stream>>>(
-                q, kc, vc, nullptr, out, n_head, n_head_kv, dpos, kv_cap, sliding_window, scale, 1);
+                q, kc, vc, nullptr, out, n_head, n_head_kv, dpos, kv_cap, sliding_window, scale, 1, k_min_pos, d_k_min_pos);
         }
         return;
     }
@@ -1626,10 +1655,10 @@ void attention_swa(
                           static_cast<unsigned>((rows + q_per_blk - 1) / q_per_blk));
         if (head_dim == 256) {
             attention_swa_prefill_gqa_k<256, 16><<<grid_p, 256, 0, stream>>>(
-                q, kc, vc, out, rows, n_head, n_head_kv, dpos, kv_cap, sliding_window, scale);
+                q, kc, vc, out, rows, n_head, n_head_kv, dpos, kv_cap, sliding_window, scale, k_min_pos, d_k_min_pos);
         } else {
             attention_swa_prefill_gqa_k<512, 8><<<grid_p, 256, 0, stream>>>(
-                q, kc, vc, out, rows, n_head, n_head_kv, dpos, kv_cap, sliding_window, scale);
+                q, kc, vc, out, rows, n_head, n_head_kv, dpos, kv_cap, sliding_window, scale, k_min_pos, d_k_min_pos);
         }
         return;
     }
@@ -1642,7 +1671,7 @@ void attention_swa(
         if (n_splits > 1) {
             const dim3 grid_p1(static_cast<unsigned>(n_splits), static_cast<unsigned>(n_head));
             attention_swa_split_p1_k<<<grid_p1, kAttnThreads, 0, stream>>>(
-                q, kc, vc, split_part, n_head, n_head_kv, head_dim, dpos, kv_cap, sliding_window, scale, n_splits);
+                q, kc, vc, split_part, n_head, n_head_kv, head_dim, dpos, kv_cap, sliding_window, scale, n_splits, k_min_pos, d_k_min_pos);
             attention_swa_split_p2_k<<<static_cast<unsigned>(n_head), kAttnThreads, 0, stream>>>(
                 split_part, out, head_dim, n_splits);
             return;
@@ -1651,7 +1680,7 @@ void attention_swa(
 
     const dim3 grid(static_cast<unsigned>(n_head), static_cast<unsigned>(rows));
     attention_swa_direct_k<<<grid, kAttnThreads, 0, stream>>>(
-        q, kc, vc, out, n_head, n_head_kv, head_dim, dpos, kv_cap, sliding_window, scale);
+        q, kc, vc, out, n_head, n_head_kv, head_dim, dpos, kv_cap, sliding_window, scale, k_min_pos, d_k_min_pos);
 }
 
 void bf16_to_f16(const bf16 * x, __half * y, size_t n, cudaStream_t stream) {

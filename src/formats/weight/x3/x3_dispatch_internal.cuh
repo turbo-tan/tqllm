@@ -47,7 +47,7 @@ void x3_testscalar_dequant_rows_range(half* W, int ld, const uint16_t* T, const 
 void x3_testscalar_dequant_rows_i8(int8_t* W, int ld, const uint16_t* T, const half* suh, const half* svh, int rows,
                                    int cols, const float* sc, cudaStream_t stream);
 
-// Dense window GEMV (x3_window.cu; KH in {3, 4, 5, 6, 7, 8, 10, 12})
+// Dense window GEMV (x3_window.cu; KH in {3, 4, 5, 6, 7, 8, 10, 12, 16})
 template <int KH>
 void x3_mul1_window(const XwList& L, const half* x, __nv_bfloat16* y, int ldy, cudaStream_t stream);
 template <int KH>

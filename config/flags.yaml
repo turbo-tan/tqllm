@@ -59,6 +59,10 @@ flags:
     kind: user
     default: "auto"
     doc: "DeepSeek-V4.1 / NemoChonk: elastic pinned host RAM tier for cold experts (auto: up to 60 % of host RAM, or when routed experts exceed host RAM up to 84 % with direct I/O / 75 % without direct I/O including NemoChonk and Windows, in 512 MiB chunks on discrete GPUs, off under WSL; NemoChonk on one GPU pins no more than the experts missing in VRAM need; off / 0: disable; N: cap at N GiB)"
+  - name: TQLLM_HOST_TIER_RESERVE
+    kind: user
+    default: "auto"
+    doc: "DeepSeek-V4.1 / NemoChonk: host RAM kept available beside pinned HostTier chunks (auto: 5 % of host RAM clamped to engine bounds, or 9 % for oversized direct-I/O models; N: explicit reserve in GiB >= 1.0, clamped to 4096; unified-memory GPUs keep their system floor)"
   - name: TQLLM_DS41_SUFFIX_DRAFT
     kind: user
     default: "auto"
@@ -289,6 +293,10 @@ flags:
     kind: debug
     default: "7"
     doc: "Draft node budget (1..15) for DFlash2 tree verification (total verify tokens = budget + 1)"
+  - name: TQFN_KEEP_MTP_WITH_DFLASH
+    kind: debug
+    default: "0"
+    doc: "1: keep the MTP expert bank loaded alongside DFlash2 under --drafter auto on full-resident Ampere+ GPUs"
   - name: TQFN_COPY_MIN
     kind: debug
     default: "6"
@@ -344,7 +352,7 @@ flags:
   - name: TQFN_LOOP_BREAK
     kind: user
     default: "0"
-    doc: "M: when the sampled output ends in three back-to-back copies of a block of >= M tokens, the token that would start a fourth copy is dropped from the candidates (runs with a shorter period, and text repeated later with other text between, are never touched); 0 = off. Greedy requests are unchanged"
+    doc: "M: when the sampled output ends in three back-to-back copies of a block of >= M tokens, the token that would start a fourth copy is dropped from the candidates (0 = off; clamped to 0..16384, greedy requests unchanged). Runs with a shorter period and text repeated with other text between are never touched. If every filtered candidate is dropped (including top_k=1 or a single GPU-filtered candidate) or has zero mass left after penalties, the row is rebuilt from full logits over non-banned tokens; if no non-banned token exists, sampling is left unchanged"
   - name: TQFN_TAIL_SKIP
     kind: retired
     default: "-"
@@ -354,3 +362,7 @@ flags:
     kind: debug
     default: "k3"
     doc: "k3 / u4h / 0: quantized top-16 candidate verify head with exact Q6_K rescore (0 disables)"
+  - name: TQLLM_MONGREL_KV_HMAC_KEY
+    kind: user
+    default: "-"
+    doc: "HMAC-SHA256 shared secret for verifying MongrelKV page manifests (mutually exclusive with --mongrel-kv-hmac-key-file; requires --enable-mongrel-kv-dir or --allow-mongrel-kv-inline)"

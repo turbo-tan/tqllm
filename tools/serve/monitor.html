@@ -42,9 +42,19 @@ form#auth small{color:var(--muted);width:100%}
 .stat{background:var(--panel);padding:7px 10px;min-width:0}
 .stat .label{color:var(--muted);font-size:11px;letter-spacing:.06em;text-transform:uppercase}
 .stat strong{display:block;font-weight:600;font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.stat .track{height:3px;background:var(--line);margin-top:5px;border-radius:2px;overflow:hidden}
-.stat .track b{display:block;height:100%;width:0;background:var(--live);transition:width .4s}
-.stat .track b.warn{background:var(--prefill)}.stat .track b.hot{background:var(--bad)}
+.stat .track,.gpu-card .track{height:3px;background:var(--line);border-radius:2px;overflow:hidden}
+.stat .track{margin-top:5px}.gpu-card .track{margin:8px 0}
+.stat .track b,.gpu-card .track b{display:block;height:100%;width:0;background:var(--live);transition:width .4s}
+.stat .track b.warn,.gpu-card .track b.warn{background:var(--prefill)}.stat .track b.hot,.gpu-card .track b.hot{background:var(--bad)}
+.gpu-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,260px),1fr));gap:10px;margin-top:10px}
+.gpu-card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:12px 14px;min-width:0}
+.gpu-card-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.gpu-card-title{font-weight:600;font-size:13px;overflow-wrap:anywhere}
+.gpu-card-meta{color:var(--muted);font-size:11px;font-family:var(--mono);margin-top:2px;overflow-wrap:anywhere}
+.gpu-metrics{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin-top:6px}
+.gpu-metrics div{min-width:0}
+.gpu-metrics small{display:block;color:var(--muted);font-size:10px;letter-spacing:.06em;text-transform:uppercase}
+.gpu-metrics strong{display:block;font:600 12px var(--mono);font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 /* chart */
 .chart{background:var(--panel);border:1px solid var(--line);border-radius:4px;padding:8px 11px}
 .chart .head{display:flex;justify-content:space-between;color:var(--muted);font-size:11px;letter-spacing:.06em;text-transform:uppercase}
@@ -261,6 +271,7 @@ body[data-cluster="true"] .left{border-right:0}
     <div class="stat"><div class="label">device</div><strong id="device">--</strong></div>
     <div class="stat"><div class="label">hardware sample</div><strong id="hardwareAge">--</strong></div>
   </div>
+  <div id="gpuDevices" class="gpu-grid" aria-label="Per-GPU hardware" hidden></div>
   </section>
   <div class="chart"><div class="head"><span>output tokens / s, last 60 s</span><span id="chartStart">--</span></div>
     <svg viewBox="0 0 600 78" preserveAspectRatio="none" aria-label="Throughput, last 60 seconds"><line class="grid" x1="0" y1="39" x2="600" y2="39"/><line class="grid" x1="0" y1="77" x2="600" y2="77"/><path id="chartFill" d=""/><path id="chartLine" d=""/></svg></div>
@@ -286,6 +297,10 @@ const number = (v, d = 0) => typeof v === 'number' && Number.isFinite(v) ? v.toL
 const terminal = p => ['complete', 'failed', 'cancelled'].includes(p);
 const text = (id, value) => { if ($(id).textContent !== String(value)) $(id).textContent = value; };
 let focusedId = null, pinnedRequest = null, currentRows = [];
+// A pressed button must live until its click: the request table is not redrawn while the pointer is down in it.
+let tablePressed = false;
+$('requests').addEventListener('pointerdown', () => { tablePressed = true; });
+for (const type of ['pointerup', 'pointercancel', 'blur']) window.addEventListener(type, () => { tablePressed = false; });
 const COLUMNS = ['id', 'phase', 'in / out', 'first out', 'tok/s', 'elapsed'];
 let key = '', timer = null, instance = null, samples = [], previous = null, lastSuccess = null, generation = 0;
 
@@ -332,13 +347,19 @@ function renderCluster(data) {
     card.dataset.status = stale ? 'stale' : n.status;
     return card;
   }));
+  const hwFresh = typeof data.hardware?.sample_age_ms === 'number' && data.hardware.sample_age_ms < 10000;
   $('clusterDevices').replaceChildren(...(c.devices.length ? c.devices.map(d => {
-    const layers = d.layer_start == null ? '—' : d.layer_end == null ? 'from ' + d.layer_start :
-      d.layer_start + '–' + (d.layer_end - 1);
-    return clusterCard(d.name || 'GPU rank ' + d.rank, 'Rank ' + d.rank, d.bus || 'Device identity unavailable', [
-      ['Layers', layers], ['VRAM used', clusterMemory(d.used_bytes)],
-      ['VRAM free', clusterMemory(d.total_bytes != null && d.used_bytes != null ? Math.max(0, d.total_bytes - d.used_bytes) : null)],
+    const identity = [d.host, d.bus].filter(Boolean).join(' · ') || 'Device identity unavailable';
+    const used = hwFresh ? d.used_bytes : null;
+    const util = hwFresh ? d.gpu_percent : null;
+    const hasTemp = hwFresh && typeof d.gpu_celsius === 'number', hasPower = hwFresh && typeof d.gpu_watts === 'number';
+    const thermal = hasTemp || hasPower ? [hasTemp ? number(d.gpu_celsius) + ' C' : '—', hasPower ? number(d.gpu_watts) + ' W' : '—'].join(' · ') : '—';
+    return clusterCard(d.name || 'GPU rank ' + d.rank, 'Rank ' + d.rank, identity, [
+      ['Layers', layerRange(d) || '—'], ['VRAM used', clusterMemory(used)],
+      ['VRAM free', clusterMemory(d.total_bytes != null && used != null ? Math.max(0, d.total_bytes - used) : null)],
       ['VRAM total', clusterMemory(d.total_bytes)],
+      ['GPU load', typeof util === 'number' ? number(util) + '%' : '—'],
+      ['Temp / Power', thermal],
     ]);
   }) : [clusterElement('p', 'No GPU placement reported.', 'cluster-caption')]));
   const label = id => c.nodes[id]?.label || 'Node ' + id;
@@ -365,6 +386,7 @@ function notice(message) { $('notice').hidden = !message; text('notice', message
 function clearLive() {
   text('clusterSample', 'Telemetry unavailable');
   for (const id of ['clusterNodes', 'clusterDevices', 'clusterRoutes']) $(id).replaceChildren();
+  $('gpuDevices').replaceChildren(); $('gpuDevices').hidden = true;
   text('clusterLink', '');
   text('lensPhase', 'Snapshot unavailable'); $('pinRequest').disabled = true; $('followLatest').disabled = true;
   $('prefillStatus').hidden = true;
@@ -388,11 +410,85 @@ function chart() {
   for (const point of pts) { if (point[1] === null) close(); else segment.push(point); }
   close(); $('chartFill').setAttribute('d', fill.trim());
 }
-function budget(label, bar, used, total, bytes) {
+function setBar(el, share) {
+  el.style.width = (share * 100).toFixed(1) + '%';
+  el.className = share > .92 ? 'hot' : share > .75 ? 'warn' : '';
+}
+function budget(label, bar, used, total, bytes, suffix = '') {
   const ok = typeof used === 'number' && typeof total === 'number' && total > 0;
-  text(label, ok ? number(bytes ? used / 2 ** 30 : used, bytes ? 1 : 0) + ' / ' + number(bytes ? total / 2 ** 30 : total, bytes ? 1 : 0) : 'unavailable');
-  const share = ok ? Math.min(1, used / total) : 0, b = $(bar);
-  b.style.width = (share * 100).toFixed(1) + '%'; b.className = share > .92 ? 'hot' : share > .75 ? 'warn' : '';
+  text(label, ok ? number(bytes ? used / 2 ** 30 : used, bytes ? 1 : 0) + ' / ' + number(bytes ? total / 2 ** 30 : total, bytes ? 1 : 0) + suffix : 'unavailable');
+  setBar($(bar), ok ? Math.min(1, used / total) : 0);
+}
+function layerRange(d, prefix = '') {
+  if (d.layer_start == null) return null;
+  return d.layer_end == null ? (prefix ? prefix + d.layer_start + '+' : 'from ' + d.layer_start) : prefix + d.layer_start + '–' + (d.layer_end - 1);
+}
+function uniquePhysicalDevices(devices) {
+  const out = [], seen = new Map();
+  for (const d of devices) {
+    const bus = String(d.bus || '').trim().toLowerCase();
+    if (!bus) { out.push({...d, ranks: [d.rank]}); continue; }
+    const k = (d.host || '') + '|' + bus;
+    const prev = seen.get(k);
+    if (!prev) {
+      const entry = {...d, ranks: [d.rank]};
+      seen.set(k, entry); out.push(entry);
+    } else {
+      prev.ranks.push(d.rank);
+    }
+  }
+  return out;
+}
+function deviceSummary(devices, fallback) {
+  if (!Array.isArray(devices) || devices.length <= 1) return {text: devices?.[0]?.name || fallback, title: devices?.[0]?.name || fallback};
+  const counts = new Map();
+  for (const d of devices) if (d.name) counts.set(d.name, (counts.get(d.name) || 0) + 1);
+  const title = counts.size ? [...counts.entries()].map(([n, c]) => (c > 1 ? c + 'x ' : '') + n).join(' · ') : devices.length + ' GPUs';
+  const same = counts.size === 1 && counts.values().next().value === devices.length;
+  return {text: same ? title : devices.length + ' GPUs', title};
+}
+function renderGpuCards(devices, localHost, fresh) {
+  const container = $('gpuDevices');
+  if (!Array.isArray(devices) || devices.length <= 1) {
+    container.hidden = true;
+    container.replaceChildren();
+    return;
+  }
+  container.hidden = false;
+  container.replaceChildren(...devices.map(d => {
+    const card = clusterElement('article', '', 'gpu-card');
+    const head = clusterElement('div', '', 'gpu-card-head');
+    const title = clusterElement('span', 'GPU ' + d.rank + (d.name ? ' · ' + d.name : ''), 'gpu-card-title');
+    const badgeText = d.ranks && d.ranks.length > 1 ? 'Ranks ' + d.ranks.join(', ') : (layerRange(d, 'Layers ') || ('Rank ' + d.rank));
+    const badge = clusterElement('span', badgeText, 'cluster-tag');
+    head.append(title, badge);
+    const metaParts = [];
+    if (d.host && d.host !== localHost) metaParts.push(d.host);
+    if (d.bus) metaParts.push(d.bus);
+    const meta = clusterElement('div', metaParts.join(' · ') || 'Device identity unavailable', 'gpu-card-meta');
+    const hasUsed = fresh && typeof d.used_bytes === 'number';
+    const hasTotal = typeof d.total_bytes === 'number' && d.total_bytes > 0;
+    const track = clusterElement('div', '', 'track');
+    const fill = document.createElement('b');
+    setBar(fill, hasUsed && hasTotal ? Math.min(1, d.used_bytes / d.total_bytes) : 0);
+    track.append(fill);
+    const vramText = hasUsed && hasTotal
+      ? number(d.used_bytes / 2 ** 30, 1) + ' / ' + number(d.total_bytes / 2 ** 30, 1) + ' GiB'
+      : hasTotal ? '-- / ' + number(d.total_bytes / 2 ** 30, 1) + ' GiB' : '--';
+    const metrics = clusterElement('div', '', 'gpu-metrics');
+    for (const [k, v] of [
+      ['vram', vramText],
+      ['load', fresh && typeof d.gpu_percent === 'number' ? number(d.gpu_percent) + '%' : '--'],
+      ['temp', fresh && typeof d.gpu_celsius === 'number' ? number(d.gpu_celsius) + ' C' : '--'],
+      ['power', fresh && typeof d.gpu_watts === 'number' ? number(d.gpu_watts) + ' W' : '--'],
+    ]) {
+      const cell = document.createElement('div');
+      cell.append(clusterElement('small', k), clusterElement('strong', v));
+      metrics.append(cell);
+    }
+    card.append(head, meta, track, metrics);
+    return card;
+  }));
 }
 const seconds = value => Number.isFinite(value) ? number(value / 1000, 2) + ' s' : '--';
 function requestLens() {
@@ -489,7 +585,7 @@ function render(data) {
   text('acceptance', drafted ? number(accepted / drafted * 100, 1) + '% of ' + number(drafted) : '--');
   text('requestCount', rows.length ? rows.length + ' retained' : 'none yet');
   const requestFocus = $('requests').contains(document.activeElement) ? document.activeElement.getAttribute('aria-label') : null;
-  $('requests').replaceChildren(...rows.slice(-14).reverse().map(r => {
+  if (!tablePressed) $('requests').replaceChildren(...rows.slice(-14).reverse().map(r => {
     const tr = document.createElement('tr');
     const cells = [r.id, r.phase, number(r.prompt_tokens) + ' / ' + number(r.output_tokens), typeof r.first_output_ms === 'number' ? number(r.first_output_ms) + ' ms' : '--',
       typeof (r.phase === 'prefill' ? r.prefill_tokens_per_second : r.decode_tokens_per_second) === 'number' ? number(r.phase === 'prefill' ? r.prefill_tokens_per_second : r.decode_tokens_per_second, 1) : '--', number(r.elapsed_ms / 1000, 1) + ' s'];
@@ -501,6 +597,8 @@ function render(data) {
         button.setAttribute('aria-pressed', String(r.id === (focusedId ?? latest?.id)));
         button.addEventListener('click', () => {
           if (document.body.dataset.connection !== 'live') return;
+          // a button held over a redraw can name a request that is gone, or one of an earlier server
+          if (instance !== data.instance_id || !currentRows.some(row => row.id === r.id)) return;
           focusedId = focusedId === r.id ? null : r.id; requestLens();
           for (const b of $('requests').querySelectorAll('button')) b.setAttribute('aria-pressed', String(b.textContent === String(focusedId ?? currentRows.at(-1)?.id)));
         });
@@ -519,13 +617,41 @@ function render(data) {
   }
   budget('context', 'contextBar', active.length ? Math.max(...active.map(r => r.context_tokens || 0)) : 0, data.engine.context_per_slot, false);
   const h = data.hardware || {}, fresh = typeof h.sample_age_ms === 'number' && h.sample_age_ms < 10000;
-  budget('gpuMemory', 'gpuMemoryBar', fresh ? h.gpu_used_bytes : null, h.gpu_total_bytes, true);
+  const devs = Array.isArray(data.cluster?.devices) ? data.cluster.devices : [];
+  const phys = uniquePhysicalDevices(devs), multi = phys.length > 1;
+  const memDevs = multi && fresh ? phys.filter(d => typeof d.used_bytes === 'number' && typeof d.total_bytes === 'number' && d.total_bytes > 0) : [];
+  const memScope = memDevs.length > 0 && memDevs.length < phys.length ? ' (' + memDevs.length + '/' + phys.length + ')' : '';
+  budget('gpuMemory', 'gpuMemoryBar',
+    memDevs.length ? memDevs.reduce((s, d) => s + d.used_bytes, 0) : (fresh ? h.gpu_used_bytes : null),
+    memDevs.length ? memDevs.reduce((s, d) => s + d.total_bytes, 0) : h.gpu_total_bytes, true, memScope);
   budget('ramMemory', 'ramMemoryBar', fresh ? h.ram_used_bytes : null, h.ram_total_bytes, true);
   text('cpu', fresh && h.cpu_percent != null ? number(h.cpu_percent) + '%' : '--');
-  text('gpu', fresh && h.gpu_percent != null ? number(h.gpu_percent) + '%' : '--');
-  text('temperature', fresh && h.gpu_celsius != null ? number(h.gpu_celsius) + ' C' : '--');
-  text('power', fresh && h.gpu_watts != null ? number(h.gpu_watts) + ' W' : '--');
-  text('device', h.device_name || data.engine.device_id || 'unknown');
+  const hasLoad = multi && fresh && phys.some(d => typeof d.gpu_percent === 'number');
+  if (hasLoad) {
+    const loads = phys.map(d => d.gpu_percent).filter(v => typeof v === 'number');
+    text('gpu', phys.length <= 4
+      ? phys.map(d => typeof d.gpu_percent === 'number' ? number(d.gpu_percent) + '%' : '--').join(' / ')
+      : (loads.length > 1 ? number(Math.min(...loads)) + '–' + number(Math.max(...loads)) + '%' : number(loads[0]) + '%'));
+  } else {
+    text('gpu', fresh && h.gpu_percent != null ? number(h.gpu_percent) + '%' : '--');
+  }
+  const hasTemp = multi && fresh && phys.some(d => typeof d.gpu_celsius === 'number');
+  if (hasTemp) {
+    const temps = phys.map(d => d.gpu_celsius).filter(v => typeof v === 'number');
+    text('temperature', phys.length <= 4
+      ? phys.map(d => typeof d.gpu_celsius === 'number' ? number(d.gpu_celsius) : '--').join(' / ') + ' C'
+      : number(Math.max(...temps)) + ' C max');
+  } else {
+    text('temperature', fresh && h.gpu_celsius != null ? number(h.gpu_celsius) + ' C' : '--');
+  }
+  const pwrDevs = multi && fresh ? phys.filter(d => typeof d.gpu_watts === 'number') : [];
+  text('power', pwrDevs.length
+    ? number(pwrDevs.reduce((s, d) => s + d.gpu_watts, 0)) + ' W' + (pwrDevs.length < phys.length ? ' (' + pwrDevs.length + '/' + phys.length + ')' : '')
+    : (fresh && h.gpu_watts != null ? number(h.gpu_watts) + ' W' : '--'));
+  const ds = deviceSummary(phys, h.device_name || data.engine.device_id || 'unknown');
+  text('device', ds.text);
+  $('device').title = ds.title;
+  renderGpuCards(phys, data.engine.host || '', fresh);
   text('hardwareAge', typeof h.sample_age_ms === 'number' ? (fresh ? number(h.sample_age_ms / 1000, 1) + ' s old' : 'stale, ' + number(h.sample_age_ms / 1000, 0) + ' s old') : 'no sample');
   text('sample', 'snapshot ' + new Date().toLocaleTimeString());
   connection('live', 'Connected'); notice(''); lastSuccess = now; monitorPanels.update(data); renderCluster(data);

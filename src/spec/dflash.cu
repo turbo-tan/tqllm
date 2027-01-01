@@ -187,7 +187,7 @@ __global__ void __launch_bounds__(128) dflash_conv_v8_fq4_k(
     int C,
     int group
 ) {
-    __shared__ alignas(16) uint32_t sm_w[4][64];
+    __shared__ __align__(16) uint32_t sm_w[4][64];
     const int t = int(blockIdx.y);
     const int c0 = (int(blockIdx.x) * 128 + int(threadIdx.x)) * 8;
     if (c0 >= C) return;
@@ -377,17 +377,22 @@ __global__ void dflash_lattice_k(const uint32_t * cand, const float * unary, con
         if (anchor_dev) anchor_dev += a;
     }
     const int i = blockIdx.x + 1, j = blockIdx.y, r = threadIdx.x;
+    const bool act = r < rank;
     const uint32_t p = i == 1 ? (anchor_dev ? *anchor_dev : anchor) : cand[(i - 1) * 16 + j];
-    const float cond = sel_at<Q4K>(prev, p, rank, r) * __bfloat162float(gate[int64_t(i) * gs + r]);
+    const bool p_ok = act && p != 0xffffffffu;
+    const float cond = p_ok ? sel_at<Q4K>(prev, p, rank, r) * __bfloat162float(gate[int64_t(i) * gs + r]) : 0.f;
+    const int nwarps = (rank + 31) / 32;
     for (int k = 0; k < 16; ++k) {
-        float v = sel_at<Q4K>(next, cand[i * 16 + k], rank, r) * cond;
+        const uint32_t ck = cand[i * 16 + k];
+        const bool c_ok = ck != 0xffffffffu;
+        float v = (p_ok && c_ok) ? sel_at<Q4K>(next, ck, rank, r) * cond : 0.f;
         for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
         if (r % 32 == 0) red[r / 32] = v;
         __syncthreads();
         if (r == 0) {
             float t = 0.f;
-            for (int w = 0; w < rank / 32; ++w) t += red[w];
-            score[(int64_t(i) * 16 + j) * 16 + k] = t + unary[i * 16 + k];
+            for (int w = 0; w < nwarps; ++w) t += red[w];
+            score[(int64_t(i) * 16 + j) * 16 + k] = c_ok ? (t + unary[i * 16 + k]) : -CUDART_INF_F;
         }
         __syncthreads();
     }
@@ -404,7 +409,10 @@ __global__ void gather_rows_k(const uint8_t * src, uint8_t * dst, const uint32_t
 }
 __global__ void map_ids_k(uint32_t * idx, const uint32_t * ids, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) idx[i] = ids[idx[i]];
+    if (i < n) {
+        const uint32_t id = idx[i];
+        idx[i] = (id != 0xffffffffu) ? ids[id] : 0xffffffffu;
+    }
 }
 } // namespace
 
@@ -454,13 +462,17 @@ void dflash_lattice(const uint32_t * cand, const float * unary, const __nv_bfloa
                     float * score, cudaStream_t s, const uint32_t * anchor_dev) {
     if (n < 2) return;
     if (next.q4k != prev.q4k) throw std::runtime_error("dflash_lattice: selector tables in different formats");
+    if (rank <= 0 || rank > 1024 || (next.q4k && (rank % 256) != 0) ||
+        !cand || !unary || !gate || !next.p || !prev.p || !score)
+        throw std::invalid_argument("dflash_lattice: invalid rank or pointer");
     const dim3 grid(n - 1, 16);
+    const unsigned threads = unsigned(((rank + 31) / 32) * 32);
     if (next.q4k)
-        dflash_lattice_k<true><<<grid, rank, 0, s>>>(cand, unary, gate, gate_stride, next.p, prev.p, anchor, anchor_dev,
-                                                     rank, score);
+        dflash_lattice_k<true><<<grid, threads, 0, s>>>(cand, unary, gate, gate_stride, next.p, prev.p, anchor, anchor_dev,
+                                                        rank, score);
     else
-        dflash_lattice_k<false><<<grid, rank, 0, s>>>(cand, unary, gate, gate_stride, next.p, prev.p, anchor, anchor_dev,
-                                                      rank, score);
+        dflash_lattice_k<false><<<grid, threads, 0, s>>>(cand, unary, gate, gate_stride, next.p, prev.p, anchor, anchor_dev,
+                                                         rank, score);
 }
 
 void dflash_lattice_multi(const uint32_t * cand, const float * unary, const __nv_bfloat16 * gate,
@@ -469,13 +481,17 @@ void dflash_lattice_multi(const uint32_t * cand, const float * unary, const __nv
                           const uint32_t * anchor_dev, int S, cudaStream_t s) {
     if (n < 2 || S <= 0) return;
     if (next.q4k != prev.q4k) throw std::runtime_error("dflash_lattice_multi: selector tables in different formats");
+    if (rank <= 0 || rank > 1024 || (next.q4k && (rank % 256) != 0) ||
+        !cand || !unary || !gate || !next.p || !prev.p || !score)
+        throw std::invalid_argument("dflash_lattice_multi: invalid rank or pointer");
     const dim3 grid(unsigned(n - 1), 16u, unsigned(S));
+    const unsigned threads = unsigned(((rank + 31) / 32) * 32);
     if (next.q4k)
-        dflash_lattice_k<true><<<grid, rank, 0, s>>>(cand, unary, gate, gate_stride, next.p, prev.p, 0, anchor_dev,
-                                                     rank, score, cand_seq_stride, gate_seq_stride, score_seq_stride);
+        dflash_lattice_k<true><<<grid, threads, 0, s>>>(cand, unary, gate, gate_stride, next.p, prev.p, 0, anchor_dev,
+                                                        rank, score, cand_seq_stride, gate_seq_stride, score_seq_stride);
     else
-        dflash_lattice_k<false><<<grid, rank, 0, s>>>(cand, unary, gate, gate_stride, next.p, prev.p, 0, anchor_dev,
-                                                      rank, score, cand_seq_stride, gate_seq_stride, score_seq_stride);
+        dflash_lattice_k<false><<<grid, threads, 0, s>>>(cand, unary, gate, gate_stride, next.p, prev.p, 0, anchor_dev,
+                                                         rank, score, cand_seq_stride, gate_seq_stride, score_seq_stride);
 }
 
 namespace {
@@ -497,15 +513,24 @@ __global__ void gather_path_k(const tqllm_cuda::PathGather * g, const int * cols
 }  // namespace
 
 namespace {
+// Max finite score across non-sentinel candidates in a 16-entry lattice row.
+__device__ __forceinline__ bool row_max_finite(const float * row, const uint32_t * ids, float & mx) {
+    mx = -CUDART_INF_F;
+    bool any = false;
+    for (int k = 0; k < 16; ++k) {
+        if (ids[k] != 0xffffffffu && isfinite(row[k])) {
+            mx = any ? fmaxf(mx, row[k]) : row[k];
+            any = true;
+        }
+    }
+    return any;
+}
+
 // A lattice row of a sampled request: val[k] = log softmax over its 16 candidates of sharp * (score / T + noise), the noise
 // of the target's own draw at output index `index`; -inf for a candidate below the cut. Returns the best candidate, or -1 if none survives.
 __device__ int coupled_row(const float * row, const uint32_t * ids, const TreeNoise & w, uint32_t index, float sharp, float * val) {
     float mx = -CUDART_INF_F;
-    bool any_fin = false;
-    for (int k = 0; k < 16; ++k) {
-        if (isfinite(row[k])) { mx = any_fin ? fmaxf(mx, row[k]) : row[k]; any_fin = true; }
-    }
-    if (!any_fin) {
+    if (!row_max_finite(row, ids, mx)) {
         for (int k = 0; k < 16; ++k) val[k] = -CUDART_INF_F;
         return -1;
     }
@@ -513,7 +538,7 @@ __device__ int coupled_row(const float * row, const uint32_t * ids, const TreeNo
     int b = -1;
     for (int k = 0; k < 16; ++k) {
         val[k] = -CUDART_INF_F;
-        if (!isfinite(row[k])) continue;
+        if (ids[k] == 0xffffffffu || !isfinite(row[k])) continue;
         const float l = (row[k] - mx) * w.inv_temp;
         if (!isfinite(l) || l < w.log_cut) continue;
         const float u = (float(tqllm::gumbel_bits(key, ids[k])) + 0.5f) * tqllm::kGumbelUnit;
@@ -552,6 +577,8 @@ __global__ void dflash_tree_k(const uint32_t * idx, const float * score, const u
     tok[0] = anc, par[0] = -1, dep[0] = 0, nlp[0] = 0.f, ncand[0] = 0, ndep[0] = 0;
     if (path_prob) path_prob[0] = 1.f;
     for (int i = 1; i <= budget && i < MAXN; ++i) {
+        tok[i] = 0u;
+        par[i] = 0;
         dep[i] = -1;
         if (path_prob) path_prob[i] = 0.f;
     }
@@ -568,14 +595,16 @@ __global__ void dflash_tree_k(const uint32_t * idx, const float * score, const u
             }
             return;
         }
-        float mx = row[0];
-        for (int k = 1; k < 16; ++k) mx = fmaxf(mx, row[k]);
+        float mx = -CUDART_INF_F;
+        if (!row_max_finite(row, idx + d * 16, mx)) return;
         float z = 0.f;
-        for (int k = 0; k < 16; ++k) z += expf((row[k] - mx) * inv_temp);
+        for (int k = 0; k < 16; ++k)
+            if (idx[d * 16 + k] != 0xffffffffu && isfinite(row[k])) z += expf((row[k] - mx) * inv_temp);
         const float lz = logf(z);
-        for (int k = 0; k < 16 && np < POOL; ++k, ++np) {
+        for (int k = 0; k < 16 && np < POOL; ++k) {
+            if (idx[d * 16 + k] == 0xffffffffu || !isfinite(row[k])) continue;
             plp[np] = nlp[node] + (row[k] - mx) * inv_temp - lz;
-            pd[np] = d, pc[np] = k, pp[np] = node;
+            pd[np] = d, pc[np] = k, pp[np] = node, ++np;
         }
     };
     if (budget > 0) push(0);
@@ -599,19 +628,40 @@ __global__ void dflash_tree_k(const uint32_t * idx, const float * score, const u
         int pred = 0;
         float cum_lp = 0.f;
         for (int d = 1; d <= max_c && d < MAXN; ++d) {
+            int first_valid = -1;
+            for (int k = 0; k < 16; ++k) {
+                if (idx[d * 16 + k] != 0xffffffffu) { first_valid = k; break; }
+            }
+            if (first_valid < 0) {
+                // Empty sentinel row: zero-fill remaining chain entries instead of leaving stale/sentinel tokens.
+                for (int d2 = d; d2 <= max_c && d2 < MAXN; ++d2) {
+                    if (chain_tok) chain_tok[d2] = 0u;
+                    if (chain_prob) chain_prob[d2] = 0.f;
+                }
+                break;
+            }
             const float * row = score + (int64_t(d) * 16 + pred) * 16;
-            int best = 0;
+            int best = -1;
             if (noise.on) {
                 best = coupled_row(row, idx + d * 16, noise, noise.base + uint32_t(d - 1), inv_temp, val);
                 if (best < 0) break;
                 cum_lp += val[best];
             } else {
-                for (int k = 1; k < 16; ++k)
-                    if (row[k] > row[best]) best = k;
-                const float mx = row[best];
-                float z = 0.f;
-                for (int k = 0; k < 16; ++k) z += expf((row[k] - mx) * inv_temp);
-                cum_lp += -logf(z);
+                for (int k = 0; k < 16; ++k) {
+                    if (idx[d * 16 + k] == 0xffffffffu || !isfinite(row[k])) continue;
+                    if (best < 0 || row[k] > row[best]) best = k;
+                }
+                if (best >= 0) {
+                    const float mx = row[best];
+                    float z = 0.f;
+                    for (int k = 0; k < 16; ++k)
+                        if (idx[d * 16 + k] != 0xffffffffu && isfinite(row[k])) z += expf((row[k] - mx) * inv_temp);
+                    cum_lp += -logf(z);
+                } else {
+                    // Valid IDs exist, but every score is non-finite: pick first non-sentinel ID with prob 0.
+                    best = first_valid;
+                    cum_lp = -CUDART_INF_F;
+                }
             }
             if (chain_tok) chain_tok[d] = idx[d * 16 + best];
             if (chain_prob) chain_prob[d] = expf(cum_lp);
@@ -633,11 +683,13 @@ __global__ void dflash_chain_k(const uint32_t * idx, const float * score, int wa
     int pred = 0;
     for (int i = 1; i <= want; ++i) {
         const float * row = score + (int64_t(i) * 16 + pred) * 16;
-        int b = 0;
-        for (int k = 1; k < 16; ++k)
-            if (row[b] < row[k]) b = k;
-        pred = b;
-        tok[i - 1] = idx[i * 16 + b];
+        int b = -1;
+        for (int k = 0; k < 16; ++k) {
+            if (idx[i * 16 + k] == 0xffffffffu) continue;
+            if (b < 0 || row[b] < row[k]) b = k;
+        }
+        pred = (b >= 0) ? b : 0;
+        tok[i - 1] = (b >= 0) ? idx[i * 16 + b] : 0u;
     }
 }
 }  // namespace
@@ -649,20 +701,28 @@ __global__ void dflash_chain_coupled_k(const uint32_t * idx, const float * score
     int pred = 0;
     for (int i = 1; i <= want; ++i) {
         const float * row = score + (int64_t(i) * 16 + pred) * 16;
-        float top = row[0];
-        for (int k = 1; k < 16; ++k) top = fmaxf(top, row[k]);
+        float top = -CUDART_INF_F;
+        const bool any_fin = row_max_finite(row, idx + i * 16, top);
         const uint64_t key = tqllm::gumbel_key(seed, base + uint32_t(i - 1));
         int b = -1; float best = -CUDART_INF_F;
-        for (int k = 0; k < 16; ++k) {
-            const float l = (row[k] - top) * inv_temp;
-            if (l < log_cut) continue;  // the cut stands in for the target's top-k / top-p (decode_rules coupled_draft_log_cut)
-            const uint32_t t = idx[i * 16 + k];
-            const float u = (float(tqllm::gumbel_bits(key, t)) + 0.5f) * tqllm::kGumbelUnit;
-            const float v = l - logf(-logf(u));
-            if (b < 0 || v > best || (v == best && t < idx[i * 16 + b])) best = v, b = k;
+        if (any_fin) {
+            for (int k = 0; k < 16; ++k) {
+                const uint32_t t = idx[i * 16 + k];
+                if (t == 0xffffffffu || !isfinite(row[k])) continue;
+                const float l = (row[k] - top) * inv_temp;
+                if (!isfinite(l) || l < log_cut) continue;  // the cut stands in for the target's top-k / top-p (decode_rules coupled_draft_log_cut)
+                const float u = (float(tqllm::gumbel_bits(key, t)) + 0.5f) * tqllm::kGumbelUnit;
+                const float v = l - logf(-logf(u));
+                if (isfinite(v) && (b < 0 || v > best || (v == best && t < idx[i * 16 + b]))) best = v, b = k;
+            }
         }
-        pred = b;
-        tok[i - 1] = idx[i * 16 + b];
+        if (b < 0) {
+            for (int k = 0; k < 16; ++k) {
+                if (idx[i * 16 + k] != 0xffffffffu) { b = k; break; }
+            }
+        }
+        pred = (b >= 0) ? b : 0;
+        tok[i - 1] = (b >= 0) ? idx[i * 16 + b] : 0u;
     }
 }
 }  // namespace
@@ -763,8 +823,8 @@ __device__ float dfl_block_sum(float v, float * sh) {
     for (int i = 0; i < nw; ++i) t += sh[i];
     return t;
 }
-__global__ void __launch_bounds__(32) dfl_rms_128_v8_k(const __nv_bfloat16 * __restrict__ x, int xts, int xrs,
-                                                       const float * __restrict__ w, __nv_bfloat16 * __restrict__ y,
+__global__ void __launch_bounds__(32) dfl_rms_128_v8_k(const __nv_bfloat16 * x, int xts, int xrs,
+                                                       const float * __restrict__ w, __nv_bfloat16 * y,
                                                        int yts, int yrs, int rows, float eps) {
     const int i = int(blockIdx.x) / rows, r = int(blockIdx.x) % rows, lane = int(threadIdx.x);
     const __nv_bfloat16 * xr = x + int64_t(i) * xts + int64_t(r) * xrs;
@@ -772,7 +832,7 @@ __global__ void __launch_bounds__(32) dfl_rms_128_v8_k(const __nv_bfloat16 * __r
     float v[4];
     float ss = 0.f;
     if (lane < 16) {
-        const uint4 ux = __ldg(reinterpret_cast<const uint4 *>(xr) + lane);
+        const uint4 ux = reinterpret_cast<const uint4 *>(xr)[lane];
         const __nv_bfloat16 * bx = reinterpret_cast<const __nv_bfloat16 *>(&ux);
         const float4 w0 = __ldg(reinterpret_cast<const float4 *>(w) + lane * 2);
         const float4 w1 = __ldg(reinterpret_cast<const float4 *>(w) + lane * 2 + 1);
@@ -807,7 +867,7 @@ __global__ void __launch_bounds__(256) dfl_rms_v8_fq4_k(
     float eps
 ) {
     __shared__ float sh[8];
-    __shared__ alignas(16) uint32_t sm_w[8][64];
+    __shared__ __align__(16) uint32_t sm_w[8][64];
     const int i = int(blockIdx.x);
     const int tid = int(threadIdx.x);
     const int warp = tid >> 5;
@@ -852,8 +912,8 @@ __global__ void __launch_bounds__(256) dfl_rms_v8_fq4_k(
     }
 }
 
-__global__ void __launch_bounds__(256) dfl_rms_v8_k(const __nv_bfloat16 * __restrict__ x, int xts, int xrs,
-                                                    const float * __restrict__ w, __nv_bfloat16 * __restrict__ y,
+__global__ void __launch_bounds__(256) dfl_rms_v8_k(const __nv_bfloat16 * x, int xts, int xrs,
+                                                    const float * __restrict__ w, __nv_bfloat16 * y,
                                                     int yts, int yrs, int len, int rows, float eps) {
     __shared__ float sh[8];
     const int i = int(blockIdx.x) / rows, r = int(blockIdx.x) % rows, tid = int(threadIdx.x);
@@ -863,14 +923,14 @@ __global__ void __launch_bounds__(256) dfl_rms_v8_k(const __nv_bfloat16 * __rest
     const int n8 = len >> 3;
     float ss = 0.f;
     for (int j = tid; j < n8; j += 256) {
-        const uint4 ux = __ldg(xv + j);
+        const uint4 ux = xv[j];
         const __nv_bfloat16 * bx = reinterpret_cast<const __nv_bfloat16 *>(&ux);
 #pragma unroll
         for (int k = 0; k < 8; ++k) { const float v = __bfloat162float(bx[k]); ss += v * v; }
     }
     const float inv = rsqrtf(dfl_block_sum(ss, sh) / float(len) + eps);
     for (int j = tid; j < n8; j += 256) {
-        const uint4 ux = __ldg(xv + j);
+        const uint4 ux = xv[j];
         const __nv_bfloat16 * bx = reinterpret_cast<const __nv_bfloat16 *>(&ux);
         const float4 w0 = __ldg(wv + j * 2);
         const float4 w1 = __ldg(wv + j * 2 + 1);
@@ -962,7 +1022,7 @@ __global__ void __launch_bounds__(256) dfl_swiglu_v8_fq4_k(
     DflFq4ActGrp * __restrict__ fq4_meta,
     int valid_n
 ) {
-    __shared__ alignas(16) uint32_t sm_w[8][64];
+    __shared__ __align__(16) uint32_t sm_w[8][64];
     const int tkn = int(blockIdx.y);
     const int f8 = int(blockIdx.x) * 256 + int(threadIdx.x);
     if (f8 >= F8) return;

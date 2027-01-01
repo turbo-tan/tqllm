@@ -435,14 +435,14 @@ void glm_mla_attn(const float * qabs, const float * lat, float * kv, int heads, 
                   int tokens, const int * d_pos) {
     // with d_pos, n is the largest position count the caller allows (shared memory is sized for it)
     const size_t sh = size_t(R + n + tokens - 1) * sizeof(float);
-    if (sh > 48 * 1024) throw std::invalid_argument("glm_mla_attn: context beyond the dense MLA path");
+    if (!tqllm_dev::fits_default_smem(mla_attn_k<float>, sh)) throw std::invalid_argument("glm_mla_attn: context beyond the dense MLA path");
     mla_attn_k<float><<<dim3(heads, tokens), 256, sh, s>>>(qabs, lat, kv, R, n, scale, d_pos);
     check_launch();
 }
 void glm_mla_attn(const float * qabs, const __half * lat, float * kv, int heads, int R, int n, float scale, cudaStream_t s,
                   int tokens, const int * d_pos) {
     const size_t sh = size_t(R + n + tokens - 1) * sizeof(float);
-    if (sh > 48 * 1024) throw std::invalid_argument("glm_mla_attn: context beyond the dense MLA path");
+    if (!tqllm_dev::fits_default_smem(mla_attn_k<__half>, sh)) throw std::invalid_argument("glm_mla_attn: context beyond the dense MLA path");
     mla_attn_k<__half><<<dim3(heads, tokens), 256, sh, s>>>(qabs, lat, kv, R, n, scale, d_pos);
     check_launch();
 }

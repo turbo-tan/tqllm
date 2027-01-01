@@ -1,5 +1,5 @@
-# Re-run a macos run once when GitHub never gave a job a machine ("The job was not acquired by Runner ...").
-# Only that case is retried: a job that ran and failed stays failed. One retry per run (first attempt only).
+# Re-run a macos run while GitHub gives a job no machine ("The job was not acquired by Runner ..."), up to 10 times.
+# Only that case is retried: a job that ran and failed stays failed. One retry job follows the run from its first attempt.
 name: retry unassigned
 on:
   workflow_run:
@@ -12,6 +12,7 @@ jobs:
   retry:
     if: github.event.workflow_run.conclusion == 'failure' && github.event.workflow_run.run_attempt == 1
     runs-on: ubuntu-latest
+    timeout-minutes: 350
     env:
       GH_TOKEN: ${{ github.token }}
       RUN: ${{ github.event.workflow_run.id }}
@@ -19,15 +20,45 @@ jobs:
     steps:
       - name: Re-run when no machine was assigned
         run: |
-          unassigned=0
-          for job in $(gh api "repos/$REPO/actions/runs/$RUN/jobs" --jq '.jobs[] | select(.conclusion == "failure" or .conclusion == "cancelled") | .id'); do
-            if gh api "repos/$REPO/check-runs/$job/annotations" --jq '.[].message' | grep -q 'was not acquired by Runner'; then
-              unassigned=1
-            fi
+          # One API read, tried 5 times; a lookup that keeps failing ends this job red instead of counting as "nothing to do".
+          api() {
+            local out n
+            for n in 1 2 3 4 5; do
+              if out=$(gh api "$@"); then printf '%s\n' "$out"; return 0; fi
+              sleep 60
+            done
+            echo "GitHub API failed 5 times: $1" >&2
+            return 1
+          }
+          # Sets id to a job that got no machine, or to nothing.
+          find_unassigned() {
+            local jobs job notes
+            id=
+            jobs=$(api "repos/$REPO/actions/runs/$RUN/jobs" --jq '.jobs[] | select(.conclusion == "failure" or .conclusion == "cancelled") | .id') || exit 1
+            for job in $jobs; do
+              notes=$(api "repos/$REPO/check-runs/$job/annotations" --jq '.[].message') || exit 1
+              case "$notes" in *'was not acquired by Runner'*) id=$job; return 0;; esac
+            done
+          }
+          find_unassigned
+          for try in $(seq 1 10); do
+            if [ -z "$id" ]; then echo "No job without a machine is left: nothing to retry."; exit 0; fi
+            before=$(api "repos/$REPO/actions/runs/$RUN" --jq .run_attempt) || exit 1
+            echo "$(date -u +%T) Job $id got no machine: re-running it (retry $try of 10)."
+            # only this job and what depends on it: a job that ran and failed is not touched
+            started=
+            for n in 1 2 3 4 5; do
+              gh run rerun -R "$REPO" --job "$id" || echo "re-run request refused"
+              sleep 60
+              now=$(api "repos/$REPO/actions/runs/$RUN" --jq .run_attempt) || exit 1
+              if [ "$now" -gt "$before" ]; then started=1; break; fi
+            done
+            if [ -z "$started" ]; then echo "GitHub did not start a new attempt after 5 requests."; exit 1; fi
+            while :; do
+              status=$(api "repos/$REPO/actions/runs/$RUN" --jq .status) || exit 1
+              if [ "$status" = completed ]; then break; fi
+              sleep 60
+            done
+            find_unassigned
           done
-          if [ "$unassigned" = 1 ]; then
-            echo "A job got no machine: re-running the failed jobs of run $RUN once."
-            gh run rerun "$RUN" -R "$REPO" --failed
-          else
-            echo "The failure is not a missing machine: nothing to retry."
-          fi
+          if [ -n "$id" ]; then echo "Still no machine after 10 retries."; exit 1; fi

@@ -669,7 +669,7 @@ struct IQ4_NL final : WeightFormat {
     const WeightFormat * runtime_expert_format() const override { return iq4l; }
     int expert_kernel_id() const override { return iq4l->expert_kernel_id(); }
     int gemm_f32_id() const override { return iq4l->gemm_f32_id(); }
-    // IQ4L native layout applies only when cols % 128 == 0; narrower matrices fall back to Q8_0 in load().
+    // Banks loaded in place (caches, row splits) take 128-column rows only; load() also keeps multiples of 64 as IQ4L.
     size_t row_bytes(int cols) const override { return (cols > 0 && (cols % 128) == 0) ? iq4l->row_bytes(cols) : 0; }
     size_t aux_row_bytes(int cols) const override { return (cols > 0 && (cols % 128) == 0) ? iq4l->aux_row_bytes(cols) : 0; }
     bool has_load_into() const override { return true; }
@@ -687,7 +687,9 @@ struct IQ4_NL final : WeightFormat {
                                  128, 32, 18u, 16u, 2u, ID_IQ4L, iq4l, out, repack_block);
     }
     Mat load(const std::vector<char> & raw, int rows, int cols, const Upload & up, cudaStream_t s) const override {
-        if (cols % 128) {  // the IQ4L kernels need 128-column rows: the same values as Q8_0 (block scale x int8 table value)
+        // The tensor-core kernels step 64 columns; the others need 128-column rows and get the same values as Q8_0 (block scale x
+        // int8 table value), 1.9 times the size.
+        if (cols % tqllm::iq4nl_col_align(tqllm::has_mma_m16n8())) {
             if (cols % 32) throw std::runtime_error("IQ4_NL needs a multiple of 32 columns");
             static const int8_t kv[16] = {
 #include "kvalues_iq4nl.inc"

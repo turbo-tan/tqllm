@@ -1,6 +1,7 @@
 #pragma once
 // Flash-Next per-sequence state: GDN recurrent state, attention K/V buffers and QSA indexer keys.
 #include "fn_checkpoint.hpp"
+#include "fn_kv_format.hpp"
 #include "core/pinned_host.hpp"
 #include "decode_rules.hpp"
 #include "memory_plan.hpp"
@@ -21,7 +22,7 @@ struct KvBuf;
 inline bool kv_host_enabled(const Checkpoint * cp = nullptr);
 struct KvBuf {
     __nv_bfloat16 * p = nullptr; size_t bytes = 0, page = 0, span = 0; std::vector<uint8_t> on_host; bool vmm = false;
-    static tqllm::KvMemory & mem() { static auto m = tqllm::make_cuda_kv_memory(nullptr); return *m; }
+    static tqllm::KvMemory & mem() { static auto m = tqllm::make_kv_memory(nullptr); return *m; }
     static void * staging(size_t n) { static tqllm::PinnedArray<char> page; return page.reserve(n, "attention K/V page move"); }  // one pinned page
     char * at(size_t i) const { return reinterpret_cast<char *>(p) + i * page; }
     // the pages are mapped outside the async pool: blocks the pool keeps after their free (a prefill's temporaries) go
@@ -260,7 +261,7 @@ inline bool kv_host_enabled(const Checkpoint * cp) {
     static const bool on = [] {
         int dev = 0, unified = 0; cudaGetDevice(&dev);
         if (cudaDeviceGetAttribute(&unified, cudaDevAttrPageableMemoryAccessUsesHostPageTables, dev) != cudaSuccess) unified = 0;
-        return tqllm::flashnext::kv_host_on(std::getenv("TQFN_KV_HOST"), KvBuf::mem().granule() != 0, unified != 0);
+        return tqllm::flashnext::kv_host_on(tqllm::env_string("TQFN_KV_HOST").c_str(), KvBuf::mem().granule() != 0, unified != 0);
     }();
     return on;
 }
@@ -269,10 +270,7 @@ inline bool kv_host_enabled(const Checkpoint * cp) {
 inline const tqllm::KvFormat & kv_fmt(const Checkpoint * cp = nullptr) {
     if (cp && cp->rt.kv_fmt) return *cp->rt.kv_fmt;
     static const tqllm::KvFormat * f = [] {
-        const std::string resolved = tqllm::flashnext::resolve_fn_kv_name(std::getenv("TQFN_KV"));
-        const tqllm::KvFormat * x = tqllm::kv_format(resolved);
-        if (!x->selected_ok()) throw std::runtime_error(std::string("Flash-Next: KV format ") + x->name() + " has no selected-position attention");
-        return x;
+        return tqllm::flashnext::fn_resolve_kv_format(tqllm::env_string("TQFN_KV"));
     }();
     return *f;
 }
@@ -296,23 +294,21 @@ inline const tqllm::KvFormat & attn_kv_fmt(const Checkpoint & cp, int layer) {
     static const tqllm::KvFormat * bf16 = tqllm::kv_format("bf16");
     return layer >= cp.trunk_state_slots() ? *bf16 : kv_fmt(&cp);
 }
-inline tqllm_cuda::QsaKvKind fn_kv_kind(const tqllm::KvFormat & f, bool is_key) {
-    const char * n = f.name();
-    if (std::string(n) == "qsa-q8") return tqllm_cuda::QsaKvKind::Q8;
-    if (std::string(n) == "qsa-q8q4") return is_key ? tqllm_cuda::QsaKvKind::Q8 : tqllm_cuda::QsaKvKind::Q4;
-    return tqllm_cuda::QsaKvKind::Bf16;
-}
 inline int fn_kv_host_keep(const Checkpoint & cp) {
     const auto & kf = kv_fmt(&cp);
     const size_t kv_pos = kf.key_bytes(1, cp.attention_kvheads, cp.attention_dim) +
                           kf.value_bytes(1, cp.attention_kvheads, cp.attention_dim);
-    return tqllm::flashnext::default_kv_host_keep(cp.run.small_card, std::getenv("TQFN_KV_HOST_KEEP"), kv_pos);
+    const int base = cp.run.kv_host_keep >= 0
+        ? cp.run.kv_host_keep
+        : tqllm::flashnext::default_kv_host_keep(cp.run.small_card, nullptr, kv_pos);
+    return int(tqllm::parse_env_int(tqllm::env_string("TQFN_KV_HOST_KEEP").c_str(), base, 0, INT_MAX));
 }
 // The device rows of a K/V buffer of `cap` rows: the running prompt's planned rows (rt.kv_plan_rows) when set, never
 // below the decode share kv_device_rows; at most the buffer. Every KvBuf site (attention_core, the batched attention,
 // mtp_kv_prefill, state import) and DecodeModel::apply_kv_plan_rows use it.
 inline size_t kv_init_device_rows(const Checkpoint & cp, size_t cap, size_t kv_keep) {
-    return std::min(cap, std::max(tqllm::flashnext::kv_device_rows(kv_keep), cp.rt.kv_plan_rows));
+    const int world = tqllm::flashnext::kv_world(bool(cp.run.split), cp.run.small_card, cp.run.ranges.size());
+    return tqllm::flashnext::kv_alloc_buffer_rows(cap, kv_keep, world, cp.rt.kv_plan_rows);
 }
 struct AttentionState { std::unique_ptr<KvBuf> k, v;
                         std::unique_ptr<Device<__nv_bfloat16>> dense_k, dense_v; int dense_read_cap = 0, dense_alloc_cap = 0;

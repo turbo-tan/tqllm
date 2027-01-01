@@ -2,8 +2,11 @@
 // pos_embed with xy swap, GELU-erf MLP, 2x2 pixel_shuffle, bias-free adapter, projection, weightless
 // RMSNorm) GPU vs independent CPU FP32 oracle parity test, plus chunked MuseEngine multimodal
 // injection test across rows_ chunk boundaries.
+#include "gguf.hpp"
 #include "vision.hpp"
+#if TQLLM_WITH_CUDA
 #include "muse_engine.hpp"
+#endif
 #include "platform/os_file.hpp"
 #include "tools/serve/session.hpp"
 #include "tools/serve/vision_expand.hpp"
@@ -549,6 +552,7 @@ std::vector<float> cpu_muse_vision_ref(const SynthVisionWeights & sw, const Visi
     return pr;
 }
 
+#if TQLLM_WITH_CUDA
 std::vector<char> encode_bf16_vec(const std::vector<float> & vals) {
     std::vector<char> out(vals.size() * 2u);
     auto * dst = reinterpret_cast<uint16_t *>(out.data());
@@ -573,6 +577,7 @@ std::vector<float> det_vals(size_t n, uint32_t seed, float scale) {
     }
     return out;
 }
+#endif
 
 struct GgufMemBuilder {
     struct TensorEntry {
@@ -664,6 +669,7 @@ void check(bool cond, const char * msg) {
     if (!cond) ++fails;
 }
 
+#if TQLLM_WITH_CUDA
 void test_chunked_muse_engine_injection(const fs::path & base, const std::vector<float> & vis_emb,
                                         int nx, int ny, cudaStream_t st) {
     // Build a synthetic Muse-Glimmer GGUF with H=128, NH=1, NKV=1, HD=128, FF=256, L=2, context=1536.
@@ -858,6 +864,7 @@ void test_chunked_muse_engine_injection(const fs::path & base, const std::vector
 
     cudaFree(d_vis);
 }
+#endif
 
 std::string make_bmp_data_uri(int w, int h) {
     const int row_stride = (w * 3 + 3) & ~3;
@@ -1092,8 +1099,10 @@ int main() {
         }
     }
 
+#if TQLLM_WITH_CUDA
     std::vector<float> last_emb;
     int last_nx = 0, last_ny = 0;
+#endif
 
     auto verify_loader = [&](const char * label, const std::string & path) {
         auto enc = VisionEncoder::load(path, st);
@@ -1147,9 +1156,11 @@ int main() {
         check(capped.w % enc->align() == 0 && capped.h % enc->align() == 0 && tok_cnt >= 1 && tok_cnt <= 6,
               "smart_resize aligns unaligned dimensions and respects max_image_tokens");
 
+#if TQLLM_WITH_CUDA
         last_emb = std::move(got);
         last_nx = nx;
         last_ny = ny;
+#endif
     };
 
     verify_loader("native-hf", hf_dir.string());
@@ -1181,7 +1192,9 @@ int main() {
         check(per_patch < 5500u, "large images: the MLP and input buffers do not grow with the image");
     }
 
+#if TQLLM_WITH_CUDA
     test_chunked_muse_engine_injection(base, last_emb, last_nx, last_ny, st);
+#endif
     test_muse_vision_expand(hf_dir.string(), st);
     test_muse_channels_parsing(base);
 

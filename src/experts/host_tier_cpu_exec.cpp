@@ -154,7 +154,7 @@ bool is_uniform_x3_kslice_layer(const HostTierCpuLayerDesc & desc, int hidden, i
 }
 
 int proj_vec_width(const ResolvedProj & rp, size_t w_bytes, int rows, int cols) {
-    if (rp.kind == ProjKind::Fitq2) return 4;
+    if (rp.kind == ProjKind::Fitq2) return 6;
     if (rp.kind == ProjKind::X3) {
         return kslice_kh_ok(cpu::x3_body_kh(rows, cols, w_bytes)) ? 6 : 5;
     }

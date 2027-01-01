@@ -987,7 +987,7 @@ bool u4h_pair_matvec_f32(int fmt, bool dt, const uint8_t * wa, const void * auxa
                          const __half * xh, int k, int ncols, cudaStream_t s) {
     if (!tqllm::has_mma_m16n8() || ncols < 1 || k % 64) return false;
     if ((fmt == 6 || fmt == 7) && k % 256) return false;
-    if (fmt != 6 && fmt != 7 && k % (fmt == 14 || fmt == 16 ? 128 : fmt == 15 || fmt == 18 || fmt == 0 ? 64 : 256)) return false;
+    if (fmt != 6 && fmt != 7 && k % (fmt == 16 ? 128 : fmt == 14 || fmt == 15 || fmt == 18 || fmt == 0 ? 64 : 256)) return false;
     if (ncols > 16) {
         for (int c0 = 0; c0 < ncols; c0 += 16) {
             if (!u4h_pair_matvec_f32(fmt, dt, wa, auxa, rows_a, ya + int64_t(c0) * rows_a,

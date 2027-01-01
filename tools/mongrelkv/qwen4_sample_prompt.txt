@@ -1,0 +1,23 @@
+<|im_start|>system
+Reasoning effort is set to off.<|im_end|>
+<|im_start|>user
+Read the following technical specification. I will ask factual questions about it next.
+
+# Helios Archive Service (HAS) Technical Specification
+
+## 1. Overview and Release Identity
+The Helios Archive Service (HAS) is an append-only object archive for telemetry, build artifacts, and immutable audit logs across multi-rack storage clusters. The current production milestone carries the internal release codename KESTREL-742 and targets Linux x86-64 and ARM64 nodes running kernel 6.6 or newer. Each node writes to a local NVMe journal and replicates sealed segments asynchronously across two failure domains.
+
+## 2. Segment Layout and Write Path
+Incoming payloads are framed into fixed 64 KiB records with monotonic 64-bit sequence numbers and a tenant namespace header. Writers append records until a segment reaches 128 MiB or the 45-second flush deadline expires. Closed segments are frozen, indexed by a sparse key table sampled every 256 records, and queued for erasure coding.
+
+## 3. Replication Control Plane
+Cluster membership, lease renewal, and shard placement are coordinated by the replication control plane. Nodes exchange signed heartbeats on TCP port 41927 over mutual TLS 1.3 with node certificates rotated every 12 hours. The control plane uses an 1850 millisecond heartbeat interval, marks peers suspect after 3 missed intervals, and caps quorum catch-up retries at 7 attempts before escalating an alert.
+
+## 4. Compaction and Retention
+Retention policies apply per tenant bucket at segment granularity rather than per record, avoiding random in-place rewrites on flash media. Expired segments are unlinked only after two consecutive scrub cycles confirm no active snapshot pin references them.
+
+## 5. Cold-Tier Verification
+Sealed segments promoted to the cold tier use Reed-Solomon erasure coding with parity layout RS(14, 5) over 384 KiB stripe blocks. During nightly integrity scrubs, each daemon recomputes rolling segment digests initialized with the hexadecimal checksum seed 0x9D4E2B17 and checks them against the signed catalog manifest. Any mismatch quarantines the stripe and triggers reconstruction from parity shards.<|im_end|>
+<|im_start|>assistant
+<think></think>Understood. I am ready to answer questions about the Helios Archive Service specification.<|im_end|>

@@ -1785,7 +1785,15 @@ void test_cuda_vision_memory_loans(const std::filesystem::path & hf_dir) {
 
 }  // namespace
 
-int main() {
+// Without an argument every part runs. A part's name runs that part alone (the CPU reference checks always run):
+//   exl3 (Flash-style files and EXL3 folders), formats (GGUF / HF / MTP / images / NVFP4 / trellis experts), preload
+int main(int argc, char ** argv) {
+    const std::string only = argc > 1 ? argv[1] : "";
+    auto part = [&](const char * name) { return only.empty() || only == name; };
+    if (!only.empty() && only != "exl3" && only != "formats" && only != "preload") {
+        std::fprintf(stderr, "unknown part %s (exl3, formats, preload)\n", only.c_str());
+        return 2;
+    }
     {   // the 2-GPU parts below must not take a port that another program listens on
         const int busy = test_port();
         const sock::fd_t held = sock::tcp();
@@ -1880,9 +1888,10 @@ int main() {
     }
 
     // 5. Flash-style canonical GGUF (4-D experts, Q8_0 dense + fusion, logit bias, decay_min=-20, post-attention MTP)
-    run_nemochonk_flash_ref_tests(dir, ids);
+    if (part("exl3")) run_nemochonk_flash_ref_tests(dir, ids);
 
 #ifdef NEMOCHONK_TEST_CUDA
+    if (part("formats")) {
     // Non-MTP checkpoint must reject --mtp cleanly; --mtp + --no-mtp together must also be refused.
     for (auto [chk, no_m] : {std::pair{fx.gguf_llama, false}, std::pair{fx_mtp.gguf_llama, true}}) {
         EngineOptions bad_mtp;
@@ -1904,7 +1913,9 @@ int main() {
     test_cuda_prefix_reuse_parity(fx_mtp.hf_dir, dir);
     test_cuda_vision_memory_loans(fx_mtp.hf_dir);
     run_nemochonk_nvfp4g_parity_test(dir);
-    run_nemochonk_preload_tests(dir, fx_mtp.hf_dir);
+    run_nemochonk_trellis_expert_tests(dir);
+    }
+    if (part("preload")) run_nemochonk_preload_tests(dir, fx_mtp.hf_dir);
 #endif
 
     std::filesystem::remove_all(dir);

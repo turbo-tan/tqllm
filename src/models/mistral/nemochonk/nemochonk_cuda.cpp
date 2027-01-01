@@ -53,6 +53,10 @@ void NemoChonkCuda::synchronize() {
     check_expert_slots();
 }
 
+std::vector<Model::RankDevice> NemoChonkCuda::rank_devices() const {
+    return tp ? tp->ranks() : std::vector<Model::RankDevice>{};
+}
+
 void NemoChonkCuda::set_sampling(float temperature, float top_p, int top_k, uint64_t seed, float presence) {
     samp.temperature = temperature > 0.0f ? temperature : 0.0f;
     samp.top_p = (top_p > 0.0f && top_p <= 1.0f) ? top_p : 1.0f;
@@ -1403,10 +1407,12 @@ std::unique_ptr<Engine> make_nemochonk_engine(const GgufFile & g, NemoChonkConfi
                                               bool enable_mtp, bool prompt_cache,
                                               int prefill_int8,
                                               NemoChonkDenseQuant dense_quant,
-                                              SplitFitHint * fit_hint) {
+                                              SplitFitHint * fit_hint,
+                                              int chunk_override, int super_max_override) {
     return std::make_unique<NemoChonkCuda>(g, std::move(cfg), context, range, std::move(comm),
                                            expert_budget, keep_free, planned_experts, host_avail,
-                                           enable_mtp, prompt_cache, prefill_int8, dense_quant, fit_hint);
+                                           enable_mtp, prompt_cache, prefill_int8, dense_quant, fit_hint,
+                                           chunk_override, super_max_override);
 }
 
 void nemochonk_calibrate_cpu_lane(Engine & engine) {

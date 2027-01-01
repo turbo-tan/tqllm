@@ -21,8 +21,13 @@
 #include "expert_read_pool.hpp"
 #include "expert_fetch_queue.hpp"
 #include "fn_host_tier.hpp"
+#include "host_staging.hpp"
+#if TQLLM_ENABLE_MONGRELKV
+#include "mongrelkv_cache.hpp"
+#endif
 #include "core/pinned_host.hpp"
 #include <atomic>
+#include <list>
 #include <thread>
 
 namespace tqllm::flashnext {
@@ -40,7 +45,66 @@ struct FnServe {
         if (dfl_d_ids) { (void) cudaFree(dfl_d_ids); dfl_d_ids = nullptr; dfl_d_ids_cap = 0; }
         if (dfl_h_ids) { (void) cudaFreeHost(dfl_h_ids); dfl_h_ids = nullptr; dfl_h_ids_cap = 0; }
     }
-    ~FnServe() { release_dfl_ids(); }
+#if TQLLM_ENABLE_MONGRELKV
+    struct MkQsaGpuSlab {
+        uint32_t layer_id = 0;
+        size_t k_bytes = 0;
+        size_t v_bytes = 0;
+        std::unique_ptr<Device<uint16_t>> k;
+        std::unique_ptr<Device<uint16_t>> v;
+        bool has_indexer = false;
+        int normalized_blocks = 0;
+        bool pass_pooled = false;
+        bool pass_normalized = false;
+        std::vector<float> idx_raw_host;
+        std::vector<float> idx_pooled_host;
+    };
+    struct MkGdnGpuSlab {
+        uint32_t layer_id = 0;
+        size_t state_bytes = 0;
+        size_t conv_bytes = 0;
+        std::unique_ptr<Device<float>> state;
+        std::unique_ptr<Device<float>> conv;
+    };
+    struct MkGpuCacheEntry {
+        tqllm::MongrelKvGpuCacheKey key;
+        int n_pos = 0;
+        std::vector<uint32_t> tok_hist;
+        std::vector<MkQsaGpuSlab> qsa;
+        std::vector<MkGdnGpuSlab> gdn;
+        bool has_ple = false;
+        uint32_t ple_index = 0;
+        size_t ple_bytes = 0;
+        std::unique_ptr<Device<float>> ple_conv;
+        size_t total_device_bytes = 0;
+    };
+    tqllm::StripedCopy mk_upload_;
+    std::list<MkGpuCacheEntry> mk_gpu_cache_;
+    size_t mk_gpu_cache_bytes_ = 0;
+    tqllm::MongrelKvGpuCacheLimits mk_gpu_cache_limits_{
+        tqllm::kMongrelKvGpuCacheMaxEntries, tqllm::kMongrelKvGpuCacheMaxBytes, tqllm::kMongrelKvGpuCacheMinFreeBytes};
+    tqllm::MongrelKvGpuCacheStats mk_gpu_cache_stats_{};
+    int mk_test_fault_ = 0;
+#endif
+    struct LastPlanDiag {
+        bool planned = false;
+        bool from_budget = false;
+        size_t room = 0;
+        size_t have = 0;
+        int chunk = 0;
+        int block = 0;
+        size_t raw_plan_need = 0;
+        size_t ledger_plan_need = 0;
+    };
+    LastPlanDiag last_plan_diag_{};
+    ~FnServe() {
+#if TQLLM_ENABLE_MONGRELKV
+        mk_gpu_cache_.clear();
+        mk_gpu_cache_bytes_ = 0;
+        mk_upload_.reset();
+#endif
+        release_dfl_ids();
+    }
     std::string layer_slots;  // manifest layer_slots=: per-layer expert slots when no experts file carries a .slots plan
     std::string loop_adapter; int loop_passes = 0; float loop_cd_omega = -1.f; bool self_spec = false;
     std::unique_ptr<ColdExpertStore> cold_store;
@@ -76,7 +140,7 @@ struct FnServe {
     bool tier_settled(uint64_t need);  // fit_tier(need, false) would change nothing; `need` is then the running request's
     uint64_t fit_tier(uint64_t need, bool attach = false);  // the tier's elastic chunks to the RAM available (host_expert_tier.hpp fit_tier_chunks); returns what is available then
 };
-class FlashNextEngine final : public tqllm::Engine, public tqllm::ConversationStates, public tqllm::MemoryLoans {
+class FlashNextEngine final : public tqllm::Engine, public tqllm::ConversationStates, public tqllm::MemoryLoans, public tqllm::MongrelKvInjector {
     FnServe f_; uint32_t context_;
     const char * vision_mode_error() const;
     const char * vision_model_error() const;
@@ -105,7 +169,7 @@ class FlashNextEngine final : public tqllm::Engine, public tqllm::ConversationSt
         // presence penalty (OpenAI presence_penalty, sampling only): subtracted from the logit of every token in the
         // penalty window of the output (TQFN_PRESENCE_LASTN, default 64; 0 = the whole output, as vLLM / OpenAI);
         // pen_seen_ marks the tokens of out_[0, pen_upto_) for the whole-output window
-        float presence_ = 0.f; std::vector<uint8_t> pen_seen_; size_t pen_upto_ = 0; uint64_t loop_breaks_ = 0;  // TQFN_LOOP_BREAK interventions (this request)
+        float presence_ = 0.f; std::vector<uint8_t> pen_seen_; size_t pen_upto_ = 0; uint64_t loop_breaks_ = 0; bool loop_breaks_reported_ = false;  // TQFN_LOOP_BREAK interventions (this request)
         // sampled requests: Gumbel noise keyed by (seed_, output index) for the target's draw and the coupled draft pick;
         // loose_draws_ numbers the draws made without an output index (their own keys, above every output index)
         uint64_t seed_ = 0x9e3779b97f4a7c15ull; uint32_t loose_draws_ = 0;
@@ -156,6 +220,10 @@ class FlashNextEngine final : public tqllm::Engine, public tqllm::ConversationSt
         struct PendingImages { std::vector<tqllm::ImageSpanKey> spans; std::vector<float> emb; };
         PendingImages img_pending_;
         int req_drafts_ = 0;
+        bool mk_no_spec_ = false;
+        std::string cache_salt_;
+        tqllm::MongrelKvSpecGuard mk_guard_;
+        std::vector<uint32_t> mk_tok_hist_;
     };
     // prompts that are not chat prompts keep their state kTail before the end. Such a reused prompt is not byte-identical
     // to an uncached one at any tail (10de944a: 256, both chunks layer-major, still differed): the prefill kernels are not
@@ -212,15 +280,31 @@ class FlashNextEngine final : public tqllm::Engine, public tqllm::ConversationSt
     std::unique_ptr<tqllm::ConversationStateStore> park_; uint64_t conv_clock_ = 0; uint64_t use_clock_ = 0;
     void park_init();
     size_t park_budget(size_t reclaim_bytes = 0) const;
-    int park_best(const std::vector<uint32_t> & prompt, const std::vector<tqllm::ImageSpanKey> & cur_imgs, uint64_t * conv) const;
+    int park_best(const std::vector<uint32_t> & prompt, const std::vector<tqllm::ImageSpanKey> & cur_imgs, const std::string & entity, uint64_t * conv) const;
     void park_swap(const std::vector<uint32_t> & prompt, const std::vector<tqllm::ImageSpanKey> & cur_imgs, uint32_t count);  // spec_begin, before the slot's own reuse is decided
     bool park_out(SlotState & sl, bool consume_slot = false);  // a slot's kept state into the park (true if saved), optionally releasing host state
     bool park_out(bool consume_slot = false) { return park_out(S(), consume_slot); }
     // Park or release idle done_ slots LRU-first while short_now(fr) > 0; returns updated device_free_bytes().
     size_t reclaim_idle_cached_slots(size_t fr, const std::function<size_t(size_t)> & short_now);
+    size_t mk_gpu_cache_bytes() const noexcept;
+    size_t reclaim_mk_gpu_cache(size_t target_bytes = SIZE_MAX);
+    void reclaim_mk_gpu_cache_for_plan(size_t plan_need, size_t headroom, size_t extra_free);
     void park_note(const char * what, tqllm::ConversationStateStore::Put put) const;
 public:
+    FnServe::LastPlanDiag last_plan_diag() const noexcept { return f_.last_plan_diag_; }
+    size_t plan_budget() const noexcept { return f_.plan_budget; }
+    void make_prefill_room(size_t short_bytes);
     tqllm::ConversationStates * conversation_states() override { return this; }
+    tqllm::MongrelKvInjector * mongrel_kv_injector() override;
+    tqllm::MongrelKvCapabilities mongrel_kv_capabilities() const override;
+    tqllm::MongrelKvGpuCacheStats mongrel_kv_gpu_cache_stats() const override;
+    void set_mongrel_kv_gpu_cache_limits(const tqllm::MongrelKvGpuCacheLimits & limits) override;
+    void inject_mongrel_kv_test_fault(int mode) override;
+    std::string inject_mongrel_kv(int slot, const tqllm::MongrelKvVerifiedPage & page) override;
+    void clear_mongrel_kv(int slot) noexcept override;
+    void set_cache_salt(int slot, const std::string & salt) override;
+    int prepare_mk_begin(bool has_imgs);
+    void assign_mk_ids(const std::vector<uint32_t> & prompt, std::vector<int> & ids) const;
     std::unique_ptr<StateBlob> export_state(int slot) override;
     std::string import_state(int slot, const StateBlob & blob) override;
     std::unique_ptr<StateBlob> export_state_for(const std::vector<uint32_t> & prompt, const std::string & entity) override;
@@ -275,7 +359,14 @@ private:
     // parents / depths: the block is a draft tree. Row i then draws output index pos0 + depths[i], as it would without a
     // drafter, and only the rows on the drawn path are filled (the others stay -1)
     std::vector<int> pick(const float * rows, int n, const int * block = nullptr, int64_t pos0 = -1, const std::vector<int> * drafts = nullptr,
-                          const int * parents = nullptr, const int * depths = nullptr);
+                          const int * parents = nullptr, const int * depths = nullptr, std::vector<uint8_t> * loop_broke = nullptr);
+    void report_loop_breaks(SlotState & sl) {
+        if (sl.loop_breaks_ && !sl.loop_breaks_reported_) {
+            sl.loop_breaks_reported_ = true;
+            std::fprintf(stderr, "tqllm: loop guard (TQFN_LOOP_BREAK): %llu tokens steered out of a repeated block\n",
+                         (unsigned long long) sl.loop_breaks_);
+        }
+    }
     // sampled request: the next draft launch for output index `pos` picks by the target's noise (DecodeModel::set_draft_noise)
     void draft_noise(uint32_t pos) {
         S().model_->set_draft_noise(S().temp_ > 0.f, S().seed_, pos, S().temp_, tqllm::flashnext::coupled_draft_log_cut(S().top_k_, S().top_p_));
@@ -283,6 +374,7 @@ private:
     // Guarded single-layer bank refill shared by return_device_memory() and BankLedger ops.refill.
     bool refill_layer_bank(int l, const std::vector<int> & top, size_t tail_count, bool split,
                            bool full_res_needs_model_slots, bool log_slow = false);
+    void move_kv_to_host_and_regrow(bool make_gathers);
     uint64_t idle_tier_need() const;
     bool tier_can_attach_idle() const;
     bool attach_idle_tier(int max_attach);
@@ -322,6 +414,8 @@ public:
         }
         sl.snap_ = sl.live_ = 0; sl.drop_alt(); sl.drop_grid(); sl.drop_block();
         sl.img_pending_ = {}; sl.imgs_.clear(); sl.seq_.clear(); sl.held_seq_.clear(); sl.held_ = 0;
+        sl.mk_no_spec_ = false;
+        sl.mk_guard_.disarm(); sl.mk_tok_hist_.clear();
     }
     // without the prompt cache a finished request's model goes, unless it is small enough to keep for the next one
     bool keep_uncached_model(const SlotState & sl) const {
@@ -353,6 +447,7 @@ public:
         struct Done { FlashNextEngine & e; SlotState & sl; ~Done() { sl.serving_ = false; sl.last_used_ = ++e.use_clock_; e.ep_note_state(); } } done{*this, S()};
         bind();
         while (spec_advance()) {}
+        report_loop_breaks(S());
         if (S().model_ && S().model_->mtp_pending) S().d1_ = S().model_->mtp_batch_end();
         // steps, drafted, accepted drafts, decode us, prefill us (tqserve timings)
         if (stats) reply_timings(stats, S());
@@ -403,7 +498,15 @@ public:
             S().held_ = S().model_->position + 1 == int(S().held_seq_.size()) ? S().model_->position : 0;
         }
         if (!S().held_) S().held_seq_.clear();
-        if (!caching()) {
+        if (S().mk_guard_.active()) {
+            S().live_ = S().snap_ = 0;
+            S().seq_.clear();
+            S().imgs_.clear();
+            S().drop_snapshot(); S().drop_alt(); S().drop_grid(); S().drop_block();
+            S().model_.reset();
+            S().mk_guard_.disarm();
+            S().mk_tok_hist_.clear();
+        } else if (!caching()) {
             S().live_ = S().snap_ = 0;
             S().seq_.clear();
             S().imgs_.clear();
@@ -436,9 +539,9 @@ public:
         return prefix_reuse(s, prompt, {});
     }
     uint32_t prefix_reuse(int s, const std::vector<uint32_t> & prompt, const std::vector<PromptImage> & images) const override {
-        if (!caching() || s < 0 || s >= int(slots_.size())) return 0;
+        if (!caching() || s < 0 || s >= int(slots_.size()) || slots_[size_t(s)].mk_guard_.active()) return 0;
         const auto cur_imgs = tqllm::make_image_span_keys(images);
-        return uint32_t(std::max(reuse(slots_[size_t(s)], prompt, cur_imgs), park_best(prompt, cur_imgs, nullptr)));  // a parked state resumes in any slot
+        return uint32_t(std::max(reuse(slots_[size_t(s)], prompt, cur_imgs), park_best(prompt, cur_imgs, slots_[size_t(s)].cache_salt_, nullptr)));  // a parked state resumes only under matching salt
     }
     int64_t prompt_reused() const override { return reused_; }
     void select_slot(int s) override { require(s >= 0 && s < int(slots_.size()), "Flash-Next slot out of range"); cur_ = s; }
@@ -463,6 +566,11 @@ public:
     const float * verify_logits() const override { return verify_logits_ ? verify_logits_->p : nullptr; }
     const float * logits() const override { return nullptr; }
     void synchronize() override { ck(cudaDeviceSynchronize()); }
+    std::vector<tqllm::Model::RankDevice> rank_devices() const override {
+        if (f_.cp->run.split) return f_.cp->run.split->ranks();
+        if (f_.cp->run.ep) return f_.cp->run.ep->ranks();
+        return {};
+    }
     uint32_t layers() const override { return uint32_t(f_.cp->config.layers); }
     uint32_t hidden() const override { return uint32_t(f_.cp->config.hidden); }
     uint32_t vocab() const override { return uint32_t(f_.cp->head_resident().m.rows); }

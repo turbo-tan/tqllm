@@ -394,7 +394,9 @@ struct Ds41Cuda final : Engine, MemoryLoans, ChunkedPrefill {
         return compute_resume(prompt, make_image_span_keys(images));
     }
     bool first_logits(std::vector<float> &out) const override;
+    bool idle_pending() const override;
     void drain_idle() override;
+    bool drain_idle_collective() const noexcept override { return tp != nullptr; }
     void set_sampling(float temperature, float top_p, int top_k, uint64_t seed, float presence = 0.f) override;
     void set_penalties(float repeat, float frequency) override;
     void set_full_logits(bool flag) override { full_logits_ = flag; }
@@ -403,6 +405,7 @@ struct Ds41Cuda final : Engine, MemoryLoans, ChunkedPrefill {
     const float *logits() const override { return scores; }
     const float *verify_logits() const override { return tp ? nullptr : scores; }  // [n][vocab] of the last verify
     void synchronize() override;
+    std::vector<Model::RankDevice> rank_devices() const override;
     void synchronize_blocking(const char *what);
     uint32_t layers() const override { return cfg.n_layer; }
     uint32_t hidden() const override { return cfg.hidden; }
@@ -455,13 +458,14 @@ struct Ds41Cuda final : Engine, MemoryLoans, ChunkedPrefill {
         std::vector<HostTierCpuAssignment> ram_asgs, miss_asgs;
     } cpu_lane_scratch;
     double drip_bw_bpus = 0.0;        // Fixed calibrated/fallback refill bandwidth (bytes/us)
-    struct PendingAsyncPromote {
-        int local_layer = -1;
-        int expert_id = -1;
-        float gain = 0.0f;
-        bool defer_heat = false;
-    };
+    using PendingAsyncPromote = Ds41PendingAsyncPromote;
     std::vector<PendingAsyncPromote> pending_async_promotes;
+    void drop_unresolved_async_promotes() noexcept {
+        pending_async_promotes.erase(
+            std::remove_if(pending_async_promotes.begin(), pending_async_promotes.end(),
+                           [](const PendingAsyncPromote &c) { return c.defer_heat; }),
+            pending_async_promotes.end());
+    }
     bool force_borrow = false;  // tests (ds41_force_prefill_borrow)
     std::function<void()> first_token_hook;  // set_first_token_hook: streams the first token before the bank refill
     std::exception_ptr deferred_hook_error;  // generate_spec: raised once every rank has run the whole generation
@@ -474,7 +478,7 @@ struct Ds41Cuda final : Engine, MemoryLoans, ChunkedPrefill {
     Ds41SwaPoints swa_points;                    // rows of recent prompt ends, for rewinds past the ring (#294)
     std::vector<std::vector<char>> swa_point_rows;  // per slot: rows x local layers; empty = the ring never wraps
     bool valid = true, ignore_eos = false, first_logits_ready = false, full_logits_ = false;
-    bool unusable = false;  // Unlike an invalid prefix, this also prevents restarting at position zero.
+    std::atomic<bool> unusable{false};  // Unlike an invalid prefix, this also prevents restarting at position zero.
     void require_usable() const {
         if (unusable) throw std::runtime_error("deepseek41: cannot restart after a failed stream drain or split shutdown");
     }
@@ -633,8 +637,11 @@ struct Ds41Cuda final : Engine, MemoryLoans, ChunkedPrefill {
     int host_tier_min_viable_chunks = 0;
     int host_tier_target_chunks = 0;
     bool host_tier_fitted_once = false;
+    Ds41HostTierBlock host_tier_reattach_block = Ds41HostTierBlock::None;
     bool host_tier_enabled_in_bank = false;
     bool host_tier_copy_back = false;
+    bool lent_retry_pending = false;
+    std::atomic<bool> cluster_idle_pending{false};
     std::shared_ptr<std::atomic<bool>> host_tier_discard_pages = std::make_shared<std::atomic<bool>>(false);
     HostPinnedChunkTable host_tier_chunks;
     std::unique_ptr<HostExpertTier> host_tier;
@@ -919,6 +926,14 @@ struct Ds41Cuda final : Engine, MemoryLoans, ChunkedPrefill {
     static void *a8_ws_or_null(void *ws, size_t cap, size_t need, cudaStream_t stream) {
         return tqllm::a8_ws_or_null(ws, cap, need, stream, "deepseek41");
     }
+    const WeightFormat *oa_grouped_a8_fmt(const Ds41Layer &w, int n = 1) const {
+        if (cfg.o_groups <= 1 || int(w.oa.groups.size()) != cfg.o_groups || n <= 0) return nullptr;
+        const WeightFormat *fmt = w.oa.groups[0].fmt;
+        return (fmt && fmt->has_a8() && n <= fmt->max_matvec_cols() &&
+                fmt->grouped_slices_a8_supported(w.oa.groups.data(), cfg.o_groups))
+                   ? fmt
+                   : nullptr;
+    }
     bool a8_exp_ws_fits(int n) const {
         const auto need = tqllm::a8_expert_ws_need(a8_exp_fmt, a8_exp_fmt, cfg.hidden, cfg.ff_exp,
                                                    {nullptr, nullptr, nullptr, n, cfg.n_experts_used}, /*paired=*/true);
@@ -946,6 +961,12 @@ struct Ds41Cuda final : Engine, MemoryLoans, ChunkedPrefill {
     void calibrate_cpu_lane_once();
     void fit_host_tier(size_t extra_host_need = 0, bool allow_reattach = true, int max_chunks_override = -1);
     void fit_host_tier_for_request(size_t extra_host_need = 0);
+    bool host_tier_can_attach_now() const noexcept;
+    bool has_actionable_idle_work(bool include_refill = true) const noexcept;
+    void notify_memory_released(bool freed_resource = true) noexcept;
+    void sync_idle_pending(bool include_refill = true) noexcept;
+    void finish_request_idle() noexcept;
+    void fail_split_idle() noexcept;
     size_t current_peer_drip_budget() const;
     void shrink_host_rows();
     Ds41WorkShape work_shape() const;
@@ -982,8 +1003,12 @@ struct Ds41Cuda final : Engine, MemoryLoans, ChunkedPrefill {
         flush_deferred_async_promotes();
     }
     void release_mm_img_host() noexcept {
-        if (!pf_session.active && pending_images.empty() && mm_img_host.capacity() > 0)
-            std::vector<float>().swap(mm_img_host);
+        if (!pf_session.active && pending_images.empty()) {
+            const bool had_buf = mm_img_host.capacity() > 0;
+            if (had_buf) std::vector<float>().swap(mm_img_host);
+            if (had_buf || host_tier_reattach_block == Ds41HostTierBlock::Ram)
+                notify_memory_released(/*freed_resource=*/had_buf);
+        }
     }
     void clear_session_state() noexcept {
         cached_tokens.clear();
@@ -1058,12 +1083,21 @@ struct Ds41Cuda final : Engine, MemoryLoans, ChunkedPrefill {
                             const float *x_f32, const A8ExpertRoutes &routes, int act_rows,
                             float limit, __nv_bfloat16 *out_b, const A8Act *pre_shared = nullptr,
                             const int *host_counts = nullptr);
+    static bool has_a8_experts(const Mat &g, const Mat &u, const Mat &d) noexcept {
+        return g.fmt && u.fmt && d.fmt && g.fmt == u.fmt && g.fmt->has_expert_a8() && d.fmt->has_expert_a8();
+    }
+    Ds41VerifyDedupCounts upload_a8_verify_dedup(const int *slots, const uint8_t *missed, int n);
+    void project_a8_verify_phase(int local_layer, const Mat &g, const Mat &u, const Mat &d, int n,
+                                 float limit, const A8Act *pre_shared, const Ds41VerifyDedupCounts &dp, bool miss_phase);
+    void run_verify_a8_dedup(int local_layer, const Mat &g, const Mat &u, const Mat &d,
+                             const std::vector<int> &slots, int n, float limit);
     bool can_stage_cpu_x(int local_layer, int n) const noexcept {
         return pinned_cpu_x && cpu_x_ev && cpu_lane_active(local_layer) &&
                n > 0 && n <= std::min(chunk, HostTierCpuExec::kMaxTokens);
     }
     void stage_moe_route_d2h(const __half *xh, int n, bool copy_cpu_x);
     bool run_graphed_layer_pre(const Ds41Layer &w, int layer, int pos, int n);
+    bool can_graph_oa(const Ds41Layer &w, int n, const int *group_map) const;
     bool can_graph_decode_layer(const Ds41Layer &w, int layer, int pos) const;
     bool can_graph_verify_layer(const Ds41Layer &w, int layer, int pos, int n) const;
     void forward_decode_layer_graphed(const Ds41Layer &w, int layer, int pos);

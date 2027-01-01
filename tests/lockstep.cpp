@@ -12,6 +12,7 @@ static void check(bool ok, const char * what) { if (!ok) { std::fprintf(stderr, 
 struct Pipe : tqllm::ByteChannel {
     std::deque<char> q;
     bool closed = false;
+    bool clean_stop = false;
     void send(const void * p, size_t n) override { const auto * c = static_cast<const char *>(p); q.insert(q.end(), c, c + n); }
     void recv(void * p, size_t n) override {
         if (q.size() < n) throw std::runtime_error("pipe empty");
@@ -20,6 +21,7 @@ struct Pipe : tqllm::ByteChannel {
     }
     bool alive() const noexcept override { return !closed; }
     void shutdown() noexcept override { closed = true; }
+    void mark_clean_stop() noexcept override { clean_stop = true; }
 };
 
 struct Log : tqllm::Engine, tqllm::MemoryLoans, tqllm::LoraAdapters, tqllm::ChunkedPrefill {  // writes each call and its arguments as one line
@@ -79,13 +81,20 @@ struct Log : tqllm::Engine, tqllm::MemoryLoans, tqllm::LoraAdapters, tqllm::Chun
     tqllm::ChunkedPrefill * chunked_prefill() override { return this; }
     void spec_prefill_begin(const std::vector<uint32_t> &, uint32_t, int) override {}
     bool spec_prefill_step() override { return false; }
-    void spec_abort(int s) override { o << "abort " << s << '\n'; }
+    void spec_abort(int s) override {
+        o << "abort " << s << '\n';
+        if (throw_on_spec_abort) throw std::runtime_error("spec_abort failed");
+    }
     void spec_step(const int * s, int n, bool * done) override {
         o << "spec_step";
         for (int i = 0; i < n; ++i) o << ' ' << s[i], done[i] = false;
         o << '\n';
     }
-    std::vector<uint32_t> spec_finish(uint64_t *) override { o << "finish\n"; return {7}; }
+    std::vector<uint32_t> spec_finish(uint64_t *) override {
+        o << "finish\n";
+        if (throw_on_spec_finish) throw std::runtime_error("spec_finish failed");
+        return {7};
+    }
     void spec_stop() override { o << "stop\n"; }
     bool prefill_state(const std::vector<uint32_t> & t, uint32_t pos) override {
         o << "prefill " << t.size() << ' ' << pos << '\n';
@@ -102,6 +111,8 @@ struct Log : tqllm::Engine, tqllm::MemoryLoans, tqllm::LoraAdapters, tqllm::Chun
     }
     int idle_left = 2;
     bool throw_on_drain_idle = false;
+    bool throw_on_spec_abort = false;
+    bool throw_on_spec_finish = false;
     bool collective_drain_idle = false;
     void synchronize() override {}
     uint32_t layers() const override { return 64; }
@@ -254,8 +265,8 @@ int main() {
         check(threw && !r.available() && fl->o.str().empty(), "lora: a frame for an engine without adapters closes the link");
     }
 
-    // A follower exception in Op::drain_idle is recoverable for engines without a drain_idle collective (e.g. DS41),
-    // and closes the link only when the engine declares drain_idle_collective() == true (NemoChonk).
+    // A follower exception in Op::drain_idle / Op::spec_abort / Op::spec_finish is recoverable only for engines
+    // without a collective idle sync, and closes the link when drain_idle_collective() == true (NemoChonk, DS41).
     {
         auto p = std::make_shared<Pipe>();
         auto * fl = new Log;
@@ -281,6 +292,23 @@ int main() {
         try { r.follow(); } catch (const std::exception &) { threw = true; }
         check(threw && !r.available() && !r.idle_pending(),
               "collective follower drain_idle exception closes the link and clears availability/idle_pending");
+    }
+    for (const auto op : {tqllm::lockstep::Op::spec_abort, tqllm::lockstep::Op::spec_finish}) {
+        auto p = std::make_shared<Pipe>();
+        auto * fl = new Log;
+        fl->collective_drain_idle = true;
+        fl->throw_on_spec_abort = (op == tqllm::lockstep::Op::spec_abort);
+        fl->throw_on_spec_finish = (op == tqllm::lockstep::Op::spec_finish);
+        tqllm::LockstepEngine r(std::unique_ptr<tqllm::Engine>(fl), p, 1);
+        if (op == tqllm::lockstep::Op::spec_abort)
+            tqllm::lockstep::Writer(op).put(int32_t(0)).send(*p);
+        else
+            tqllm::lockstep::Writer(op).send(*p);
+        tqllm::lockstep::Writer(tqllm::lockstep::Op::stop).send(*p);
+        threw = false;
+        try { r.follow(); } catch (const std::exception &) { threw = true; }
+        check(threw && !r.available() && !r.idle_pending(),
+              "collective follower spec_abort / spec_finish exception closes the link");
     }
 
     // Pure-CPU PrefillCancellation scope checks (runs in CPU CI too)
@@ -347,6 +375,40 @@ int main() {
         check(s0->o.str() == s1->o.str(), "split cancel: rank 1 replayed exact calls in lockstep");
         check(s1->o.str().find("drain_idle\nbegin 20 3 10 11 12\nabort 0\nbegin 20 3 20 21\nadvance\nstop\nfinish\ndrain_idle\ndrain_idle\n") != std::string::npos,
               "split cancel: follower trace shows partial drain -> abort -> mid-decode stop -> finish drain");
+    }
+
+    // Teardown: clean stop marks clean_stop on both ranks; exception unwind shuts down without mark_clean_stop.
+    {
+        auto p_clean = std::make_shared<Pipe>();
+        auto * c0 = new Log;
+        auto * c1 = new Log;
+        {
+            tqllm::LockstepEngine r0(std::unique_ptr<tqllm::Engine>(c0), p_clean, 0);
+            tqllm::LockstepEngine r1(std::unique_ptr<tqllm::Engine>(c1), p_clean, 1);
+            r0.stop_followers();
+            check(p_clean->clean_stop && !p_clean->closed, "clean stop marks channel clean without closing");
+            p_clean->clean_stop = false;
+            r1.follow();
+            check(p_clean->clean_stop && !p_clean->closed, "follower clean exit marks channel clean without closing");
+        }
+        auto p_err = std::make_shared<Pipe>();
+        std::string unwind_order;
+        struct OrderLog : Log {
+            std::string * out = nullptr;
+            explicit OrderLog(std::string * o) : out(o) {}
+            ~OrderLog() override { if (out) *out += "engine_dtor;"; }
+        };
+        try {
+            tqllm::LockstepEngine r0(std::make_unique<OrderLog>(&unwind_order), p_err, 0);
+            r0.attach_cleanup([&] {
+                unwind_order += p_err->closed ? "cleanup_after_shutdown;" : "cleanup_before_shutdown;";
+            });
+            throw std::runtime_error("load failed");
+        } catch (const std::exception &) {}
+        check(p_err->closed && !p_err->clean_stop && p_err->q.empty(),
+              "exception unwind shuts down channel without clean stop or Op::stop frame");
+        check(unwind_order == "cleanup_after_shutdown;engine_dtor;",
+              "exception unwind runs cleanup_ after ch_->shutdown() and before inner engine destruction");
     }
 
     if (failures) { std::fprintf(stderr, "rank 0:\n%s\nrank 1:\n%s", l0->o.str().c_str(), l1->o.str().c_str()); return 1; }

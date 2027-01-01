@@ -6,6 +6,7 @@
 #include "gguf.hpp"
 #include "hf_folder.hpp"
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cstdio>
 #include <fstream>
@@ -13,6 +14,7 @@
 #include <queue>
 #include <stdexcept>
 #include <string_view>
+#include <unordered_set>
 
 namespace tqllm {
 namespace {
@@ -66,7 +68,150 @@ int code_to_byte(uint32_t cp) {
 }
 }
 
+struct Tokenizer::SpecialTrie {
+    struct Edge {
+        uint8_t ch;
+        int32_t next;
+    };
+    struct Node {
+        uint32_t id = UINT32_MAX;
+        bool user_defined = false;
+        uint32_t child_begin = 0;
+        uint32_t child_end = 0;
+    };
+    std::array<int32_t, 256> root{};
+    std::vector<Node> nodes;
+    std::vector<Edge> edges;
+    bool has_user_defined = false;
+    SpecialTrie() { root.fill(-1); }
+
+    static std::shared_ptr<const SpecialTrie> build(
+        const std::unordered_map<std::string, uint32_t> & specials,
+        const std::unordered_set<std::string> & user_defined) {
+        if (specials.empty()) return {};
+        struct BuildNode {
+            uint32_t id = UINT32_MAX;
+            bool user_defined = false;
+            std::vector<Edge> kids;
+        };
+        std::vector<BuildNode> nodes_b(1);
+        bool any_user = false;
+        for (const auto & [sp, id] : specials) {
+            if (sp.empty()) continue;
+            size_t cur = 0;
+            for (unsigned char ch : sp) {
+                int32_t next = -1;
+                for (const auto & e : nodes_b[cur].kids) {
+                    if (e.ch == ch) { next = e.next; break; }
+                }
+                if (next < 0) {
+                    if (nodes_b.size() >= size_t(INT32_MAX))
+                        throw std::runtime_error("tokenizer: special-token trie exceeds index limit");
+                    next = int32_t(nodes_b.size());
+                    nodes_b[cur].kids.push_back({ch, next});
+                    nodes_b.emplace_back();
+                }
+                cur = size_t(next);
+            }
+            nodes_b[cur].id = id;
+            const bool is_user = user_defined.count(sp) != 0;
+            nodes_b[cur].user_defined = is_user;
+            any_user = any_user || is_user;
+        }
+        if (nodes_b.size() == 1) return {};
+        auto trie = std::make_shared<SpecialTrie>();
+        trie->has_user_defined = any_user;
+        for (const auto & e : nodes_b[0].kids) trie->root[e.ch] = e.next;
+        trie->nodes.resize(nodes_b.size());
+        trie->edges.reserve(nodes_b.size());
+        // Root transitions dispatch via root[ch], so node 0 needs no edge list.
+        for (size_t u = 1; u < nodes_b.size(); ++u) {
+            auto & kids = nodes_b[u].kids;
+            std::sort(kids.begin(), kids.end(),
+                      [](const Edge & a, const Edge & b) { return a.ch < b.ch; });
+            trie->nodes[u].id = nodes_b[u].id;
+            trie->nodes[u].user_defined = nodes_b[u].user_defined;
+            trie->nodes[u].child_begin = uint32_t(trie->edges.size());
+            trie->edges.insert(trie->edges.end(), kids.begin(), kids.end());
+            trie->nodes[u].child_end = uint32_t(trie->edges.size());
+        }
+        return trie;
+    }
+
+    // Leftmost + longest-match scan over non-literal segments (O(|text| * L_max), linear for bounded specials).
+    bool find_next(bool user_only, std::string_view text, size_t cursor,
+                   const std::vector<std::pair<size_t, size_t>> & norm_lit, size_t & lit_idx,
+                   size_t & pos, size_t & end, uint32_t & found_id) const {
+        if (user_only && !has_user_defined) return false;
+        size_t seg_start = cursor;
+        size_t li = lit_idx;
+        while (seg_start < text.size()) {
+            while (li < norm_lit.size() && norm_lit[li].second <= seg_start) ++li;
+            if (li < norm_lit.size() && norm_lit[li].first <= seg_start) {
+                seg_start = norm_lit[li].second;
+                continue;
+            }
+            const size_t raw_end = (li < norm_lit.size()) ? norm_lit[li].first : text.size();
+            for (size_t i = seg_start; i < raw_end; ++i) {
+                int32_t node = root[static_cast<uint8_t>(text[i])];
+                if (node < 0) continue;
+                uint32_t best_id = UINT32_MAX;
+                size_t best_end = 0;
+                size_t j = i + 1;
+                for (;;) {
+                    const auto & nd = nodes[size_t(node)];
+                    if (nd.id != UINT32_MAX && (!user_only || nd.user_defined)) {
+                        best_id = nd.id;
+                        best_end = j;
+                    }
+                    if (j >= raw_end) break;
+                    const uint8_t ch = static_cast<uint8_t>(text[j]);
+                    int32_t next = -1;
+                    for (uint32_t e = nd.child_begin; e < nd.child_end; ++e) {
+                        if (edges[e].ch == ch) { next = edges[e].next; break; }
+                        if (edges[e].ch > ch) break;
+                    }
+                    if (next < 0) break;
+                    node = next;
+                    ++j;
+                }
+                if (best_id != UINT32_MAX) {
+                    lit_idx = li;
+                    pos = i;
+                    end = best_end;
+                    found_id = best_id;
+                    return true;
+                }
+            }
+            if (li >= norm_lit.size()) break;
+            seg_start = norm_lit[li].second;
+        }
+        lit_idx = li;
+        return false;
+    }
+};
+
+uint64_t Tokenizer::next_generation() {
+    static std::atomic<uint64_t> counter{1};
+    return counter.fetch_add(1, std::memory_order_relaxed);
+}
+
+bool Tokenizer::is_safe_cut_special(const std::string & tag) const {
+    if (tag.empty()) return false;
+    const auto it = special_to_id_.find(tag);
+    if (it == special_to_id_.end()) return false;
+    const uint32_t id = it->second;
+    if (id < id_to_piece_.size() && !id_to_piece_[id].empty()) return false;
+    for (const auto & [sp, sid] : special_to_id_) {
+        if (sp == tag) continue;
+        if (sid == id) return false;
+        if (sp.find(tag) != std::string::npos) return false;
+    }
+    return true;
+}
+
 void Tokenizer::load(const std::string & path) {
+    generation_ = next_generation();
     cache_ = std::make_shared<PieceCache>();
     if (fitq::is_fitq_source(path) || hf_folder(path)) { load_gguf(path); return; }  // gguf_open() presents tokenizer.json as GGUF keys
     std::ifstream in(path, std::ios::binary);
@@ -77,7 +222,8 @@ void Tokenizer::load(const std::string & path) {
     const auto nv = read<uint32_t>(in), nm = read<uint32_t>(in), ns = read<uint32_t>(in);
     eos_id_ = read<uint32_t>(in);
     if (eos_id_ >= (1u << 21) && eos_id_ != UINT32_MAX) throw std::runtime_error("tokenizer file: end token id " + std::to_string(eos_id_) + " is out of range");  // UINT32_MAX: none
-    id_to_piece_.clear(); piece_to_id_.clear(); special_to_id_.clear(); user_specials_.clear(); merges_.clear(); merge_rank_.clear();
+    id_to_piece_.clear(); piece_to_id_.clear(); special_to_id_.clear();
+    special_trie_.reset(); merges_.clear(); merge_rank_.clear();
     id_to_piece_.resize(300000);
     for (uint32_t i = 0; i < nv; ++i) { auto id=read_token_id(in); auto s=read_u16_string(in); if (id>=id_to_piece_.size()) id_to_piece_.resize(id+1); id_to_piece_[id]=s; piece_to_id_.emplace(std::move(s),id); }
     fits(in, uint64_t(nm) * 4); merges_.reserve(nm);
@@ -87,6 +233,7 @@ void Tokenizer::load(const std::string & path) {
     for (uint32_t i=0;i<nr;++i) { const auto a=read<uint32_t>(in); const auto b=read<uint32_t>(in); const auto m=read<uint8_t>(in); unicode_ranges_.emplace_back(a,b,m); }
     const auto regex_len=read<uint32_t>(in); marks_in_letters_=read_string(in,regex_len).find("\\p{M}")!=std::string::npos;
     o200k_ = false; tekken_ = false; tekken_num3_ = false; digits3_ = false; spm_ = false; spm_bpe_ = false; deepseek3_ = false; ignore_merges_ = false; tiktoken_ranks_ = false;
+    special_trie_ = SpecialTrie::build(special_to_id_, {});
 }
 
 void Tokenizer::load_gguf(const std::string & path) {
@@ -117,14 +264,16 @@ void Tokenizer::load_gguf(const std::string & path) {
     static const std::vector<std::string> kEmptyMerges;
     const auto & merges = (use_tiktoken_ranks && merges_it == g.kv.end()) ? kEmptyMerges : key("tokenizer.ggml.merges").strs;
     if (tokens.empty() || types.size() != tokens.size()) throw std::runtime_error("GGUF tokenizer tokens/types mismatch: " + path);
-    id_to_piece_.clear(); piece_to_id_.clear(); special_to_id_.clear(); user_specials_.clear(); merges_.clear(); merge_rank_.clear();
+    id_to_piece_.clear(); piece_to_id_.clear(); special_to_id_.clear();
+    special_trie_.reset(); merges_.clear(); merge_rank_.clear();
     id_to_piece_.resize(std::max<size_t>(300000, tokens.size()));
+    std::unordered_set<std::string> user_specials;
     // token_type: 1 normal, 3 control, 4 user-defined (both matched atomically, as HF added tokens), 5 unused padding
     for (size_t i = 0; i < tokens.size(); ++i) {
         const int t = types[i] >= 0 && types[i] <= 6 ? int(types[i]) : 0;
         if (t == 1 || (is_gemma4 && t == 6)) { id_to_piece_[i] = tokens[i]; piece_to_id_.emplace(tokens[i], uint32_t(i)); }
         else if ((t == 3 || t == 4) && !tokens[i].empty()) special_to_id_.emplace(tokens[i], uint32_t(i));  // an empty one would match everywhere
-        if (t == 4 && !tokens[i].empty()) user_specials_.push_back(tokens[i]);
+        if (t == 4 && !tokens[i].empty()) user_specials.insert(tokens[i]);
     }
     merges_.reserve(merges.size());
     for (size_t i = 0; i < merges.size(); ++i) {
@@ -169,6 +318,7 @@ void Tokenizer::load_gguf(const std::string & path) {
 #include "unicode_case_ranges.inc"
     };
     case_ranges_.assign(std::begin(cases), std::end(cases));
+    special_trie_ = SpecialTrie::build(special_to_id_, user_specials);
 }
 
 uint8_t Tokenizer::letter_case(uint32_t cp) const {
@@ -555,26 +705,13 @@ std::vector<uint32_t> Tokenizer::encode_spm(const std::string & text, bool at_st
 }
 
 std::vector<uint32_t> Tokenizer::encode(const std::string & text) const {
-    std::vector<uint32_t> ids; size_t cursor=0;
-    while(cursor<text.size()) {
-        size_t pos=std::string::npos, end=0; std::string found;
-        for(const auto & [sp,id]:special_to_id_){(void)id;if(sp.empty())continue;auto p=text.find(sp,cursor);if(p<pos||(p==pos&&sp.size()>found.size())){pos=p;end=p+sp.size();found=sp;}}
-        if(pos==std::string::npos){
-            if(spm_){auto x=encode_spm(text.substr(cursor),cursor==0);ids.insert(ids.end(),x.begin(),x.end());break;}
-            for(const auto & part:pretokenize(text.substr(cursor))){auto x=encode_piece(part);ids.insert(ids.end(),x.begin(),x.end());}break;}
-        if(pos>cursor){
-            if(spm_){auto x=encode_spm(text.substr(cursor,pos-cursor),cursor==0);ids.insert(ids.end(),x.begin(),x.end());}
-            else for(const auto & part:pretokenize(text.substr(cursor,pos-cursor))){auto x=encode_piece(part);ids.insert(ids.end(),x.begin(),x.end());}}
-        ids.push_back(special_to_id_.at(found)); cursor=end;
-    }
-    return ids;
+    return encode(text, Specials::all, nullptr, nullptr);
 }
 std::vector<uint32_t> Tokenizer::encode(const std::string & text, Specials specials,
                                        std::vector<std::pair<uint32_t, uint32_t>> * offsets,
                                        const std::vector<std::pair<size_t, size_t>> * literal_ranges) const {
     const bool has_lit = literal_ranges && !literal_ranges->empty();
-    if (specials == Specials::all && !offsets && !has_lit) return encode(text);
-    std::vector<uint32_t> ids, lens; size_t cursor=0;
+    std::vector<uint32_t> ids, lens; size_t cursor = 0;
     if (offsets) offsets->clear();
     if (spm_ && offsets) throw std::runtime_error("tokenizer: byte offsets are not supported for the Nanbeige tokenizer");
     std::vector<std::pair<size_t, size_t>> norm_lit;
@@ -600,61 +737,37 @@ std::vector<uint32_t> Tokenizer::encode(const std::string & text, Specials speci
             norm_lit.resize(w + 1);
         }
     }
-    auto plain=[&](size_t from, size_t to){
-        if (spm_) { auto x=encode_spm(text.substr(from,to-from),from==0); ids.insert(ids.end(),x.begin(),x.end()); return; }
-        size_t at=from;
-        for(const auto & part:pretokenize(text.substr(from,to-from))){
-            lens.clear(); auto x=encode_piece(part,&lens); ids.insert(ids.end(),x.begin(),x.end());
-            if(offsets) for(auto n:lens){offsets->emplace_back(uint32_t(at),uint32_t(at+n)); at+=n;}
-            else at+=part.size();
-        }
-        if(at!=to) throw std::runtime_error("tokenizer: pretokenized pieces do not cover the text");
-    };
-    size_t lit_idx = 0;
-    while(cursor<text.size()) {
-        while (lit_idx < norm_lit.size() && norm_lit[lit_idx].second <= cursor) ++lit_idx;
-        size_t pos=std::string::npos, end=0; const std::string * found=nullptr;
-        auto scan=[&](const std::string & sp){
-            if (sp.empty()) return;
-            const bool can_tie = (found && sp.size() > found->size());
-            if (pos != std::string::npos && !can_tie && pos <= cursor) return;
-            const size_t max_start = (pos == std::string::npos) ? (text.size() - 1)
-                                   : (can_tie ? pos : (pos - 1));
-            size_t seg_start = cursor;
-            size_t li = lit_idx;
-            while (seg_start <= max_start && seg_start < text.size()) {
-                while (li < norm_lit.size() && norm_lit[li].second <= seg_start) ++li;
-                if (li < norm_lit.size() && norm_lit[li].first <= seg_start) {
-                    seg_start = norm_lit[li].second;
-                    continue;
-                }
-                const size_t raw_end = (li < norm_lit.size()) ? norm_lit[li].first : text.size();
-                const size_t avail = raw_end - seg_start;
-                if (avail >= sp.size()) {
-                    const size_t span_budget = max_start - seg_start;
-                    const size_t seg_len = (span_budget >= avail - sp.size()) ? avail : (span_budget + sp.size());
-                    const size_t rel = std::string_view(text.data() + seg_start, seg_len).find(sp);
-                    if (rel != std::string_view::npos) {
-                        const size_t p = seg_start + rel;
-                        if (p < pos || (p == pos && (!found || sp.size() > found->size()))) {
-                            pos = p;
-                            end = p + sp.size();
-                            found = &sp;
-                        }
-                        return;
-                    }
-                }
-                if (li >= norm_lit.size()) break;
-                seg_start = norm_lit[li].second;
+    auto plain = [&](size_t from, size_t to) {
+        if (spm_) { auto x = encode_spm(text.substr(from, to - from), from == 0); ids.insert(ids.end(), x.begin(), x.end()); return; }
+        size_t at = from;
+        for (const auto & part : pretokenize(text.substr(from, to - from))) {
+            if (offsets) {
+                lens.clear();
+                auto x = encode_piece(part, &lens);
+                ids.insert(ids.end(), x.begin(), x.end());
+                for (auto n : lens) { offsets->emplace_back(uint32_t(at), uint32_t(at + n)); at += n; }
+            } else {
+                auto x = encode_piece(part);
+                ids.insert(ids.end(), x.begin(), x.end());
+                at += part.size();
             }
-        };
-        if(specials==Specials::all) for(const auto & [sp,id]:special_to_id_){(void)id;scan(sp);}
-        else if(specials==Specials::user_only) for(const auto & sp:user_specials_) scan(sp);
-        if(pos==std::string::npos){plain(cursor,text.size());break;}
-        if(pos>cursor) plain(cursor,pos);
-        ids.push_back(special_to_id_.at(*found));
-        if(offsets) offsets->emplace_back(uint32_t(pos),uint32_t(end));
-        cursor=end;
+        }
+        if (at != to) throw std::runtime_error("tokenizer: pretokenized pieces do not cover the text");
+    };
+    const SpecialTrie * trie = (specials == Specials::none) ? nullptr : special_trie_.get();
+    const bool user_only = (specials == Specials::user_only);
+    size_t lit_idx = 0;
+    while (cursor < text.size()) {
+        size_t pos = std::string::npos, end = 0;
+        uint32_t found_id = UINT32_MAX;
+        if (!trie || !trie->find_next(user_only, text, cursor, norm_lit, lit_idx, pos, end, found_id)) {
+            plain(cursor, text.size());
+            break;
+        }
+        if (pos > cursor) plain(cursor, pos);
+        ids.push_back(found_id);
+        if (offsets) offsets->emplace_back(uint32_t(pos), uint32_t(end));
+        cursor = end;
     }
     return ids;
 }

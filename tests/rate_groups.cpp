@@ -109,11 +109,11 @@ int main(int argc, char ** argv) {
             check(f.read(gguf_expert_slice(t, uint64_t(e), kStack)) == payload(types[size_t(group[size_t(e)])], e), "second shard: bytes of expert " + std::to_string(e));
         for (const auto & s : shard) std::remove(s.c_str());
     }
-    for (const char * arch : {"qwen4exp", "glm5next"}) {
+    for (const char * arch : {"qwen4exp", "nemochonk", "glm5next"}) {
         write(path, stack(kStack, types, group), {{"general.architecture", 8, arch, 0}});
         bool read = true;
         try { (void) gguf_open_shard(path); } catch (const std::exception &) { read = false; }
-        check(read == (std::string(arch) == "qwen4exp"), std::string("rate groups in a file for ") + arch);
+        check(read == (std::string(arch) != "glm5next"), std::string("rate groups in a file for ") + arch);
     }
     const auto refused = [&](const char * what, const std::function<void(std::vector<Tensor> &)> & damage) {
         auto t = stack(kStack, types, group);

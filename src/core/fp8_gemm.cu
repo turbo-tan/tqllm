@@ -194,27 +194,91 @@ bool Fp8Gemm::default_on() {
     return (void)ma, (void)mi, false;
 }
 
-void Fp8Gemm::init(size_t max_w, size_t max_x, int max_rows, int max_tok, size_t resident_bytes) {
+void Fp8Gemm::init(size_t max_w, size_t max_x, int max_rows, int max_tok, size_t resident_bytes, size_t ws_bytes) {
     res_budget_ = resident_bytes;
+    ws_bytes_ = ws_bytes;
     mxfp8_ = mxfp8_supported();
     cl(cublasLtCreate(&lt_), "create");
     ck(tqllm_cuda::dev_malloc(&w8_, max_w), "w8");
-    ck(tqllm_cuda::dev_malloc(&x8_, max_x), "x8");
     w8_cap_ = max_w;
+    ck(tqllm_cuda::dev_malloc(&x8_, max_x), "x8");
     x8_cap_ = x8_init_ = max_x;
     ck(tqllm_cuda::dev_malloc(&sw_, size_t(max_rows) * 4), "sw");
+    sw_bytes_ = size_t(max_rows) * 4;
     ck(tqllm_cuda::dev_malloc(&sx_, size_t(max_tok) * 4), "sx");
+    sx_bytes_ = size_t(max_tok) * 4;
     if (mxfp8_) {
-        mx_sw_cap_ = max_w / 32 + size_t(max_rows) * 4 + 262144;
-        mx_sx_cap_ = mx_sx_init_ = max_x / 32 + size_t(max_tok) * 4 + 262144;
-        ck(tqllm_cuda::dev_malloc(&mx_sw_, mx_sw_cap_), "mx_sw");
-        ck(tqllm_cuda::dev_malloc(&mx_sx_, mx_sx_cap_), "mx_sx");
+        const size_t req_sw = max_w / 32 + size_t(max_rows) * 4 + 262144;
+        const size_t req_sx = max_x / 32 + size_t(max_tok) * 4 + 262144;
+        ck(tqllm_cuda::dev_malloc(&mx_sw_, req_sw), "mx_sw");
+        mx_sw_cap_ = req_sw;
+        ck(tqllm_cuda::dev_malloc(&mx_sx_, req_sx), "mx_sx");
+        mx_sx_cap_ = mx_sx_init_ = req_sx;
         // Keep sw_ / sx_ at 1/448 so legacy callers invoking fp8_h_to_bf16_scaled(..., kMul) multiply by 1.0
         const float unit = 1.f / kE4M3Max;
         if (max_rows > 0) fill_float_k<<<(max_rows + 255) / 256, 256>>>(sw_, max_rows, unit);
         if (max_tok > 0) fill_float_k<<<(max_tok + 255) / 256, 256>>>(sx_, max_tok, unit);
     }
     ck(tqllm_cuda::dev_malloc(&ws_, ws_bytes_), "workspace");
+}
+
+size_t Fp8Gemm::evict_res_to(size_t budget) {
+    res_budget_ = budget;
+    if (res_used_ <= res_budget_ || res_.empty()) return 0;
+    ck(cudaDeviceSynchronize(), "evict res sync");
+    size_t freed = 0;
+    for (auto it = res_.begin(); it != res_.end() && res_used_ > res_budget_;) {
+        Resident & r = it->second;
+        if (r.w8) tqllm_cuda::dev_free(r.w8);
+        if (r.sw) tqllm_cuda::dev_free(r.sw);
+        if (r.mx_sw) tqllm_cuda::dev_free(r.mx_sw);
+        res_used_ -= r.bytes;
+        freed += r.bytes;
+        it = res_.erase(it);
+    }
+    return freed;
+}
+
+bool Fp8Gemm::needs_shrink(size_t max_w, size_t max_x, int max_rows, int max_tok, size_t ws_bytes) const {
+    const size_t target_mx_sw = mxfp8_ ? max_w / 32 + size_t(max_rows) * 4 + 262144 : 0;
+    const size_t target_mx_sx = mxfp8_ ? max_x / 32 + size_t(max_tok) * 4 + 262144 : 0;
+    return (w8_ && w8_cap_ > max_w) || (x8_ && (x8_cap_ > max_x || x8_init_ > max_x)) ||
+           (mxfp8_ && ((mx_sw_ && mx_sw_cap_ > target_mx_sw) ||
+                       (mx_sx_ && (mx_sx_cap_ > target_mx_sx || mx_sx_init_ > target_mx_sx)))) ||
+           (ws_ && ws_bytes_ > ws_bytes);
+}
+
+size_t Fp8Gemm::shrink_to(size_t max_w, size_t max_x, int max_rows, int max_tok, size_t resident_bytes, size_t ws_bytes) {
+    size_t freed = evict_res_to(resident_bytes);
+    if (!needs_shrink(max_w, max_x, max_rows, max_tok, ws_bytes)) return freed;
+    ck(cudaDeviceSynchronize(), "fp8 shrink sync");
+    auto shrink_u8 = [&](uint8_t *& p, size_t & cap, size_t target, const char * tag) {
+        if (!p || cap <= target) return;
+        const size_t old = cap;
+        tqllm_cuda::dev_free(p); p = nullptr; cap = 0;
+        ck(tqllm_cuda::dev_malloc(&p, target), tag);
+        cap = target;
+        freed += old - target;
+    };
+    shrink_u8(w8_, w8_cap_, max_w, "w8 shrink");
+    if (x8_init_ > max_x) x8_init_ = max_x;
+    shrink_u8(x8_, x8_cap_, max_x, "x8 shrink");
+    if (mxfp8_) {
+        const size_t target_mx_sw = max_w / 32 + size_t(max_rows) * 4 + 262144;
+        const size_t target_mx_sx = max_x / 32 + size_t(max_tok) * 4 + 262144;
+        shrink_u8(mx_sw_, mx_sw_cap_, target_mx_sw, "mx_sw shrink");
+        if (mx_sx_init_ > target_mx_sx) mx_sx_init_ = target_mx_sx;
+        shrink_u8(mx_sx_, mx_sx_cap_, target_mx_sx, "mx_sx shrink");
+    }
+    if (ws_ && ws_bytes_ > ws_bytes) {
+        const size_t old = ws_bytes_;
+        tqllm_cuda::dev_free(ws_); ws_ = nullptr; ws_bytes_ = 0;
+        ck(tqllm_cuda::dev_malloc(&ws_, ws_bytes), "ws shrink");
+        ws_bytes_ = ws_bytes;
+        algos_.clear();
+        freed += old - ws_bytes;
+    }
+    return freed;
 }
 
 Fp8Gemm::~Fp8Gemm() {
@@ -231,20 +295,12 @@ Fp8Gemm::~Fp8Gemm() {
 
 cublasLtMatmulAlgo_t Fp8Gemm::pick_algo(cublasLtMatmulDesc_t op, cublasLtMatrixLayout_t la, cublasLtMatrixLayout_t lb,
                                          cublasLtMatrixLayout_t lc, int rows, int k, int tok, int ldo, int out_type,
-                                         const uint8_t * w8, void * y, float a0, const char * tag, cudaStream_t s) {
+                                         const char * tag) {
+    // Select cuBLASLt's first valid heuristic deterministically so eager execution,
+    // CUDA graph capture, and cross-request batches never pick different split-K/tile
+    // reductions due to timing jitter or prior token-bucket cache entries.
     const auto key = std::make_tuple(rows, k, tok, ldo, out_type);
     if (auto it = algos_.find(key); it != algos_.end()) return it->second;
-    const int tok_b = ((tok + 63) / 64) * 64;
-    if (tok != tok_b) {
-        const auto bkey = std::make_tuple(rows, k, tok_b, ldo, out_type);
-        if (auto bit = algos_.find(bkey); bit != algos_.end()) {
-            cublasLtMatmulHeuristicResult_t chk{};
-            if (cublasLtMatmulAlgoCheck(lt_, op, la, lb, lc, lc, &bit->second, &chk) == CUBLAS_STATUS_SUCCESS &&
-                chk.state == CUBLAS_STATUS_SUCCESS && chk.workspaceSize <= ws_bytes_) {
-                return algos_.emplace(key, bit->second).first->second;
-            }
-        }
-    }
     cublasLtMatmulPreference_t pref;
     cl(cublasLtMatmulPreferenceCreate(&pref), "pref");
     cl(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_bytes_, sizeof(ws_bytes_)), "pref ws");
@@ -252,30 +308,12 @@ cublasLtMatmulAlgo_t Fp8Gemm::pick_algo(cublasLtMatmulDesc_t op, cublasLtMatrixL
     int nh = 0;
     cl(cublasLtMatmulAlgoGetHeuristic(lt_, op, la, lb, lc, lc, pref, 8, h, &nh), tag);
     cublasLtMatmulPreferenceDestroy(pref);
-    if (!nh) throw std::runtime_error("fp8 gemm: no cuBLASLt algorithm for this shape");
-    int best = 0;
-    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
-    cudaStreamIsCapturing(s, &cap);
-    if (nh > 1 && cap == cudaStreamCaptureStatusNone && (tok % 64 == 0 || tok >= 512)) {
-        const float b0 = 0.f;
-        cudaEvent_t e0, e1;
-        cudaEventCreate(&e0);
-        cudaEventCreate(&e1);
-        float best_ms = 1e30f;
-        for (int i = 0; i < nh; ++i) {
-            if (cublasLtMatmul(lt_, op, &a0, w8, la, x8_, lb, &b0, y, lc, y, lc, &h[i].algo, ws_, ws_bytes_, s) != CUBLAS_STATUS_SUCCESS) continue;
-            cudaEventRecord(e0, s);
-            const bool ok = cublasLtMatmul(lt_, op, &a0, w8, la, x8_, lb, &b0, y, lc, y, lc, &h[i].algo, ws_, ws_bytes_, s) == CUBLAS_STATUS_SUCCESS;
-            cudaEventRecord(e1, s);
-            cudaEventSynchronize(e1);
-            float ms = 0.f;
-            cudaEventElapsedTime(&ms, e0, e1);
-            if (ok && ms < best_ms) best_ms = ms, best = i;
+    for (int i = 0; i < nh; ++i) {
+        if (h[i].state == CUBLAS_STATUS_SUCCESS && h[i].workspaceSize <= ws_bytes_) {
+            return algos_.emplace(key, h[i].algo).first->second;
         }
-        cudaEventDestroy(e0);
-        cudaEventDestroy(e1);
     }
-    return algos_.emplace(key, h[best].algo).first->second;
+    throw std::runtime_error("fp8 gemm: no cuBLASLt algorithm for this shape");
 }
 
 void Fp8Gemm::matmul(const uint8_t * w8, int rows, int k, int tok, __half * y, int ldo, cudaStream_t s) {
@@ -288,7 +326,7 @@ void Fp8Gemm::matmul(const uint8_t * w8, int rows, int k, int tok, __half * y, i
     cl(cublasLtMatrixLayoutCreate(&la, CUDA_R_8F_E4M3, k, rows, k), "la");
     cl(cublasLtMatrixLayoutCreate(&lb, CUDA_R_8F_E4M3, k, tok, k), "lb");
     cl(cublasLtMatrixLayoutCreate(&lc, CUDA_R_16F, rows, tok, ldo), "lc");
-    const auto algo = pick_algo(op, la, lb, lc, rows, k, tok, ldo, int(CUDA_R_16F), w8, y, 1.f / (kE4M3Max * kE4M3Max), "heuristic", s);
+    const auto algo = pick_algo(op, la, lb, lc, rows, k, tok, ldo, int(CUDA_R_16F), "heuristic");
     const float alpha = 1.f / (kE4M3Max * kE4M3Max), beta = 0.f;
     const std::string shape = "matmul rows " + std::to_string(rows) + " k " + std::to_string(k) + " tok " + std::to_string(tok) +
                               " ldo " + std::to_string(ldo) + " y%16 " + std::to_string(reinterpret_cast<uintptr_t>(y) % 16);
@@ -317,7 +355,7 @@ void Fp8Gemm::matmul_mxfp8(const uint8_t * w8, const uint8_t * mx_sw, int rows, 
     cl(cublasLtMatrixLayoutCreate(&la, CUDA_R_8F_E4M3, k, rows, k), "mxfp8 la");
     cl(cublasLtMatrixLayoutCreate(&lb, CUDA_R_8F_E4M3, k, tok, k), "mxfp8 lb");
     cl(cublasLtMatrixLayoutCreate(&lc, out_type, rows, tok, ldo), "mxfp8 lc");
-    const auto algo = pick_algo(op, la, lb, lc, rows, k, tok, ldo, int(out_type), w8, y, 1.f, "mxfp8 heuristic", s);
+    const auto algo = pick_algo(op, la, lb, lc, rows, k, tok, ldo, int(out_type), "mxfp8 heuristic");
     const float alpha = 1.f, beta = 0.f;
     const std::string shape = "mxfp8 matmul rows " + std::to_string(rows) + " k " + std::to_string(k) + " tok " + std::to_string(tok) +
                               " ldo " + std::to_string(ldo) + " y%16 " + std::to_string(reinterpret_cast<uintptr_t>(y) % 16);
@@ -338,12 +376,14 @@ void Fp8Gemm::ensure_mxfp8_w(const void * key, const __half * w, int rows, int k
     auto it = res_.find(key);
     if (it == res_.end()) {
         if (!w) throw std::invalid_argument("fp8 gemm: weights neither resident nor given");
-        if (key && res_used_ + size_t(rows) * k <= res_budget_) {
+        if (key && res_used_ + size_t(rows) * k + sbytes <= res_budget_) {
             Resident r{};
             ck(tqllm_cuda::dev_malloc(&r.w8, size_t(rows) * k), "resident w8");
-            ck(tqllm_cuda::dev_malloc(&r.mx_sw, sbytes), "resident mx_sw");
+            try { ck(tqllm_cuda::dev_malloc(&r.mx_sw, sbytes), "resident mx_sw"); }
+            catch (...) { tqllm_cuda::dev_free(r.w8); throw; }
+            r.bytes = size_t(rows) * k + sbytes;
             launch_quant_mxfp8(w, rows, k, k, r.w8, r.mx_sw, s);
-            res_used_ += size_t(rows) * k + sbytes;
+            res_used_ += r.bytes;
             it = res_.emplace(key, r).first;
         }
     }
@@ -354,14 +394,14 @@ void Fp8Gemm::ensure_mxfp8_w(const void * key, const __half * w, int rows, int k
     }
     const size_t wbytes = size_t(rows) * k;
     if (wbytes > w8_cap_) {
-        if (w8_) tqllm_cuda::dev_free(w8_);
+        if (w8_) { tqllm_cuda::dev_free(w8_); w8_ = nullptr; w8_cap_ = 0; }
+        ck(tqllm_cuda::dev_malloc(&w8_, wbytes), "w8 grow");
         w8_cap_ = wbytes;
-        ck(tqllm_cuda::dev_malloc(&w8_, w8_cap_), "w8 grow");
     }
     if (sbytes > mx_sw_cap_) {
-        if (mx_sw_) tqllm_cuda::dev_free(mx_sw_);
+        if (mx_sw_) { tqllm_cuda::dev_free(mx_sw_); mx_sw_ = nullptr; mx_sw_cap_ = 0; }
+        ck(tqllm_cuda::dev_malloc(&mx_sw_, sbytes), "mx_sw grow");
         mx_sw_cap_ = sbytes;
-        ck(tqllm_cuda::dev_malloc(&mx_sw_, mx_sw_cap_), "mx_sw grow");
     }
     launch_quant_mxfp8(w, rows, k, k, w8_, mx_sw_, s);
     w8_out = w8_;
@@ -372,12 +412,16 @@ size_t Fp8Gemm::shrink_x() {
     size_t freed = 0;
     if (x8_cap_ > x8_init_ || (mxfp8_ && mx_sx_cap_ > mx_sx_init_)) ck(cudaDeviceSynchronize(), "shrink sync");
     if (x8_cap_ > x8_init_) {
-        tqllm_cuda::dev_free(x8_); x8_ = nullptr; freed += x8_cap_ - x8_init_;
-        ck(tqllm_cuda::dev_malloc(&x8_, x8_init_), "x8 shrink"); x8_cap_ = x8_init_;
+        const size_t old = x8_cap_;
+        tqllm_cuda::dev_free(x8_); x8_ = nullptr; x8_cap_ = 0;
+        ck(tqllm_cuda::dev_malloc(&x8_, x8_init_), "x8 shrink");
+        x8_cap_ = x8_init_; freed += old - x8_init_;
     }
     if (mxfp8_ && mx_sx_cap_ > mx_sx_init_) {
-        tqllm_cuda::dev_free(mx_sx_); mx_sx_ = nullptr; freed += mx_sx_cap_ - mx_sx_init_;
-        ck(tqllm_cuda::dev_malloc(&mx_sx_, mx_sx_init_), "mx_sx shrink"); mx_sx_cap_ = mx_sx_init_;
+        const size_t old = mx_sx_cap_;
+        tqllm_cuda::dev_free(mx_sx_); mx_sx_ = nullptr; mx_sx_cap_ = 0;
+        ck(tqllm_cuda::dev_malloc(&mx_sx_, mx_sx_init_), "mx_sx shrink");
+        mx_sx_cap_ = mx_sx_init_; freed += old - mx_sx_init_;
     }
     return freed;
 }
@@ -386,15 +430,15 @@ bool Fp8Gemm::prepare_prequant_x(int tok, int k, uint8_t ** out_x8, uint8_t ** o
     if (!mxfp8_ || (k % 32) != 0 || tok <= 0) return false;
     const size_t xbytes = size_t(tok) * k;
     if (xbytes > x8_cap_) {
-        if (x8_) tqllm_cuda::dev_free(x8_);
+        if (x8_) { tqllm_cuda::dev_free(x8_); x8_ = nullptr; x8_cap_ = 0; }
+        ck(tqllm_cuda::dev_malloc(&x8_, xbytes), "x8 grow");
         x8_cap_ = xbytes;
-        ck(tqllm_cuda::dev_malloc(&x8_, x8_cap_), "x8 grow");
     }
     const size_t sbytes = mxfp8_scale_bytes(tok, k);
     if (sbytes > mx_sx_cap_) {
-        if (mx_sx_) tqllm_cuda::dev_free(mx_sx_);
+        if (mx_sx_) { tqllm_cuda::dev_free(mx_sx_); mx_sx_ = nullptr; mx_sx_cap_ = 0; }
+        ck(tqllm_cuda::dev_malloc(&mx_sx_, sbytes), "mx_sx grow");
         mx_sx_cap_ = sbytes;
-        ck(tqllm_cuda::dev_malloc(&mx_sx_, mx_sx_cap_), "mx_sx grow");
     }
     *out_x8 = x8_;
     *out_sx = mx_sx_;
@@ -429,7 +473,9 @@ void Fp8Gemm::gemm(const void * key, const __half * w, int rows, int k, int tok,
         if (key && res_used_ + bytes <= res_budget_) {  // quantise once, keep
             Resident r{};
             ck(tqllm_cuda::dev_malloc(&r.w8, size_t(rows) * k), "resident w8");
-            ck(tqllm_cuda::dev_malloc(&r.sw, size_t(rows) * 4), "resident sw");
+            try { ck(tqllm_cuda::dev_malloc(&r.sw, size_t(rows) * 4), "resident sw"); }
+            catch (...) { tqllm_cuda::dev_free(r.w8); throw; }
+            r.bytes = bytes;
             fp8_quant_rows(w, rows, k, k, r.w8, r.sw, s);
             res_used_ += bytes;
             it = res_.emplace(key, r).first;
@@ -469,15 +515,15 @@ void Fp8Gemm::gemm_mxfp8_packed_f32(const uint8_t * packed_w, int rows, int k, i
         throw std::invalid_argument("fp8 gemm: invalid packed MXFP8 geometry");
     const size_t wbytes = size_t(rows) * size_t(k);
     if (wbytes > w8_cap_) {
-        if (w8_) tqllm_cuda::dev_free(w8_);
+        if (w8_) { tqllm_cuda::dev_free(w8_); w8_ = nullptr; w8_cap_ = 0; }
+        ck(tqllm_cuda::dev_malloc(&w8_, wbytes), "w8 grow");
         w8_cap_ = wbytes;
-        ck(tqllm_cuda::dev_malloc(&w8_, w8_cap_), "w8 grow");
     }
     const size_t sbytes = mxfp8_scale_bytes(rows, k);
     if (sbytes > mx_sw_cap_) {
-        if (mx_sw_) tqllm_cuda::dev_free(mx_sw_);
+        if (mx_sw_) { tqllm_cuda::dev_free(mx_sw_); mx_sw_ = nullptr; mx_sw_cap_ = 0; }
+        ck(tqllm_cuda::dev_malloc(&mx_sw_, sbytes), "mx_sw grow");
         mx_sw_cap_ = sbytes;
-        ck(tqllm_cuda::dev_malloc(&mx_sw_, mx_sw_cap_), "mx_sw grow");
     }
     const int r_pad = ((rows + 127) / 128) * 128;
     const int kb_pad = (((k / 32) + 3) / 4) * 4;

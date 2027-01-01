@@ -4,6 +4,8 @@
 // size (sized_slots.hpp): the bank takes the bytes the plan counts, and every expert sits in a slot that holds it.
 #include "device_caps.hpp"
 #include "host_expert_tier.hpp"
+#include "host_staging.hpp"
+#include "packed_experts.hpp"
 #include "quant_kernels.cuh"
 #include "tq3_expert_cache.hpp"
 #include "x3_record.hpp"
@@ -14,17 +16,31 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <memory>
 #include <random>
 #include <stdexcept>
+#include <thread>
 #include <vector>
 
 using namespace tqllm;
 static void check(cudaError_t rc) { if (rc != cudaSuccess) throw std::runtime_error(cudaGetErrorString(rc)); }
 static void require(bool ok, const char * why) { if (!ok) throw std::runtime_error(why); }
+struct DelayGate {
+    std::atomic<bool> release{false};
+    std::atomic<bool> done{false};
+};
+static void delay_gate_cb(void * p) {
+    auto * g = static_cast<DelayGate *>(p);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (!g->release.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    g->done.store(true, std::memory_order_release);
+}
 template <class T> struct Device {
     T * p = nullptr;
     explicit Device(size_t n) { check(cudaMalloc(&p, n * sizeof(T))); }
@@ -36,11 +52,11 @@ template <class T> struct Device {
     std::vector<T> get(size_t n) { std::vector<T> x(n); check(cudaMemcpy(x.data(), p, n * sizeof(T), cudaMemcpyDeviceToHost)); return x; }
 };
 
-int main() try {
-    tqllm::skip_test_without_mma("x3_padded_bank");
+// kh: the four trellis widths (words / 8) the experts take in turn, narrowest first.
+static void padded_bank(const std::array<uint8_t, 4> & kh) {
     const auto * wf = expert_weight_format(GGML_X3);
     constexpr int layers = 2, experts = 12, cap = 5, hidden = 512, ff = 1024, topk = 3;
-    const size_t up_b = x3_padded_slot_bytes(ff, hidden, 40), dn_b = x3_padded_slot_bytes(hidden, ff, 40);
+    const size_t up_b = x3_padded_slot_bytes(ff, hidden, 8u * kh[3]), dn_b = x3_padded_slot_bytes(hidden, ff, 8u * kh[3]);
     std::mt19937 rng(306);
     std::array<std::shared_ptr<std::vector<uint8_t>>, 2 * layers> lay;
     std::vector<std::vector<char>> slot(size_t(2 * layers * experts));  // [layer][up, down][expert]
@@ -50,7 +66,7 @@ int main() try {
             w = std::make_shared<std::vector<uint8_t>>();
             const int rows = p ? hidden : ff, cols = p ? ff : hidden;
             for (int e = 0; e < experts; ++e) {
-                w->push_back(uint8_t(2 + (p ? e * 3 + e / 4 + l + 1 : e + l) % 4));
+                w->push_back(kh[(p ? e * 3 + e / 4 + l + 1 : e + l) % 4]);
                 auto & d = slot[size_t((2 * l + p) * experts + e)];
                 d.assign(p ? dn_b : up_b, 0);
                 for (size_t i = 0; i + 2 <= d.size(); i += 2) {
@@ -70,6 +86,13 @@ int main() try {
         const auto & u = bytes_of(l, 0, e), & d = bytes_of(l, 1, e);
         return {{{0, {nullptr, 0}}, {GGML_X3, {u.data(), u.size()}}, {GGML_X3, {d.data(), d.size()}}}};
     };
+    for (int e = 0; e < experts; ++e) {  // a packed host copy (an engine that keeps every expert in RAM) holds the slots as they are
+        const auto & u = bytes_of(0, 0, e), & d = bytes_of(0, 1, e);
+        const std::array<ExpertPayload, 3> pay{{{GGML_X3, {u.data(), u.size()}}, {GGML_X3, {u.data(), u.size()}}, {GGML_X3, {d.data(), d.size()}}}};
+        const auto parts = repack_expert(pay, hidden, ff, false);
+        require(parts[0] == u && parts[2] == u && parts[4] == d && parts[1].empty() && parts[3].empty() && parts[5].empty(), "packed copy differs from the slot");
+        require(expert_device_formats(pay, hidden, ff)[2] == wf, "packed copy: format of the device slot");
+    }
     auto name_layouts = [&](MixedExpertCache & c) {
         for (int l = 0; l < layers; ++l) for (int p = 0; p < 2; ++p) c.set_expert_layouts(l, 1 + p, lay[size_t(2 * l + p)]);
     };
@@ -400,10 +423,8 @@ int main() try {
                     sound(c, "after promotions");
                     churn_sized(c, 2, "own-size bank between promotions differs");
                 }
-                // the background lane exists only where a copy crosses PCIe (async_promote_capable): none on GB10
-                int coherent = 0;
-                if (cudaDeviceGetAttribute(&coherent, cudaDevAttrPageableMemoryAccessUsesHostPageTables, 0) != cudaSuccess) coherent = 0;
-                require(coherent ? promoted == 0 : promoted > 0, "background promotions ran exactly where the lane exists");
+                // every card has the background lane, the GB10 too: with a host tier its copies take the same path
+                require(promoted > 0, "background promotions ran");
                 require(c.init_transient_scratch(6, block) > 0, "transient scratch");
                 for (int i = 0; i < 6; ++i) {
                     const int l = i % layers, g = i & 1;
@@ -537,6 +558,230 @@ int main() try {
             c.set_miss_stream(nullptr);
             check(cudaFreeHost(m1));
             check(cudaFreeHost(m0));
+
+            // Whole-bank demote_bank() (release_bank) regression for mixed compact (layer 0) + non-compact (layer 1):
+            // tight single-chunk tier leaves zero slack past the smallest compact class at the chunk tail so
+            // widest-stride plane offsets in demote_bank() would both corrupt blocks and overrun cudaMallocHost.
+            {
+                const size_t tight_b = own[0]->bytes(experts) + size_t(experts) * block;
+                PinnedArray<char> m_tight;
+                m_tight.reserve(tight_b, "tight host tier");
+                std::memset(m_tight.data(), 0xA5, tight_b);
+
+                HostExpertTier tight_tier(layers, experts, {block, block}, nullptr, 0,
+                                          [](int, int, char *) {
+                                              throw std::runtime_error("unexpected disk reload after demote_bank");
+                                          },
+                                          2, tight_b, 1, experts, {}, 1.0, 1, ht_sized);
+                tight_tier.attach(0, m_tight.data());
+                require(tight_tier.blocks() == 2 * experts,
+                        "tight mixed tier packs every expert of both layers with zero trailing slack");
+
+                MixedExpertCache cd(layers, experts, hidden, ff, experts, size_t(256) << 20, src, st);
+                size_slots(cd);
+                cd.set_miss_stream(ms);
+                for (int l = 0; l < layers; ++l) {
+                    (void) cd.prepare(l, every);
+                    cd.wait_misses();
+                }
+                cd.set_compact_host_blocks(true);
+                cd.set_host_tier(&tight_tier, /*prefetch=*/false, /*copy_back=*/true, /*scan_bypass=*/false);
+
+                const uint64_t dem0 = tight_tier.stats().demotes;
+                cd.release_bank(0);
+                require(tight_tier.stats().demotes == dem0 + uint64_t(experts),
+                        "release_bank(0) demoted every compact layer-0 expert");
+                const uint64_t dem1 = tight_tier.stats().demotes;
+                cd.release_bank(1);
+                require(tight_tier.stats().demotes == dem1 + uint64_t(experts),
+                        "release_bank(1) demoted every non-compact layer-1 expert");
+
+                for (int e = 0; e < experts; ++e) {
+                    const char * p0 = tight_tier.peek_ptr(0, e);
+                    const auto ref0 = compact_bytes_of(0, e);
+                    require(p0 != nullptr && std::memcmp(p0, ref0.data(), ref0.size()) == 0,
+                            "demote_bank compact layer-0 host block must match bitwise without neighbor clobber");
+                    const char * p1 = tight_tier.peek_ptr(1, e);
+                    const auto & sz1 = own[1]->of(e);
+                    require(p1 != nullptr &&
+                                std::memcmp(p1, bytes_of(1, 0, e).data(), size_t(sz1[1])) == 0 &&
+                                std::memcmp(p1 + up_b, bytes_of(1, 1, e).data(), size_t(sz1[2])) == 0,
+                            "demote_bank non-compact layer-1 host block must match bitwise");
+                    if (size_t(sz1[1]) < up_b) {
+                        require(p1[size_t(sz1[1])] == char(0xA5),
+                                "demote_bank non-compact layer-1 preserves widest-stride gap between planes");
+                    }
+                }
+
+                // Re-prepare from the demoted HostExpertTier blocks (throwing loader forbids disk reload).
+                for (int l = 0; l < layers; ++l) {
+                    for (const std::vector<int> sub : {std::vector<int>{0, 1, 4}, std::vector<int>{5, 8, 9}}) {
+                        const auto sl = cd.prepare(l, sub);
+                        cd.wait_misses();
+                        require(outputs(cd.up(), cd.down(), sl, 1) == want(l, sub, 1),
+                                "re-prepare from demote_bank host blocks must match reference bitwise");
+                    }
+                }
+                cd.set_miss_stream(nullptr);
+                cd.set_host_tier(nullptr);
+            }
+
+            // Compact prepacked prefetch() / pump() regression: exact-sized per-expert pinned allocations have zero
+            // slack past compact bytes, so reading widest expert_bytes() would overrun host memory.
+            {
+                std::vector<PinnedArray<char>> pinned(static_cast<size_t>(experts));
+                for (int e = 0; e < experts; ++e) {
+                    const auto buf = compact_bytes_of(0, e);
+                    pinned[size_t(e)].reserve(buf.size(), "compact prepacked block");
+                    std::memcpy(pinned[size_t(e)].data(), buf.data(), buf.size());
+                }
+                {
+                    MixedExpertCache cp(layers, experts, hidden, ff, cap, size_t(256) << 20, src, st);
+                    size_slots(cp);
+                    cp.set_compact_host_blocks(0, true);
+                    cp.set_prepacked(
+                        [&](int l, int e) -> const char * { return l == 0 ? pinned[size_t(e)].data() : nullptr; },
+                        /*registered=*/true);
+                    cp.set_miss_stream(ms);
+                    const auto sl0 = cp.prepare_for_compute(0, {0, 1, 4});
+                    require(outputs(cp.up(), cp.down(), sl0, 1) == want(0, {0, 1, 4}, 1),
+                            "compact prepacked initial prepare must match reference bitwise");
+                    const std::vector<int> pf_ids = {5, 8, 11};
+                    size_t want_pf_b = 0;
+                    for (int e : pf_ids) want_pf_b += SizedSlots::total(own[0]->of(e));
+                    require(want_pf_b < pf_ids.size() * block,
+                            "prefetched compact experts must be strictly narrower than widest stride");
+                    cp.set_guess_link_depth(3);
+                    cp.prefetch(0, pf_ids, ms);
+                    require(cp.stats().pf_copy_bytes == want_pf_b,
+                            "compact prepacked prefetch must copy exact compact bytes");
+                    const auto sl1 = cp.prepare_for_compute(0, pf_ids);
+                    require(cp.prefetch_used() == pf_ids.size(),
+                            "compact prepacked prepare must consume all prefetched experts");
+                    require(outputs(cp.up(), cp.down(), sl1, 1) == want(0, pf_ids, 1),
+                            "compact prepacked prefetch/pump must match reference bitwise");
+                    cp.set_miss_stream(nullptr);
+                }
+                check(cudaDeviceSynchronize());
+            }
+
+            // Mixed variable-width up (named layout) + uniform down (unnamed layout) compact validate_prepacked()
+            // regression: plane 2 validation must look at compact offset held_bytes(1, e), not widest up_b.
+            {
+                const auto & uniform_dn = bytes_of(0, 1, 7);  // the widest -> valid dn_b padded slot
+                std::vector<SizedSlots::Size> v_mix(static_cast<size_t>(experts));
+                std::vector<PinnedArray<char>> pinned(static_cast<size_t>(experts));
+                for (int e = 0; e < experts; ++e) {
+                    const uint32_t u_b = own[0]->of(e)[1];
+                    v_mix[size_t(e)] = {0u, u_b, uint32_t(dn_b)};
+                    pinned[size_t(e)].reserve(size_t(u_b) + dn_b, "compact mixed/uniform block");
+                    std::memcpy(pinned[size_t(e)].data(), bytes_of(0, 0, e).data(), size_t(u_b));
+                    std::memcpy(pinned[size_t(e)].data() + size_t(u_b), uniform_dn.data(), dn_b);
+                }
+                auto mix_sized = std::make_shared<const SizedSlots>(v_mix, topk);
+                MixedExpertCache::Source mix_src = [&](int l, int e) -> std::array<ExpertPayload, 3> {
+                    const auto & u = bytes_of(l, 0, e);
+                    return {{{0, {nullptr, 0}}, {GGML_X3, {u.data(), u.size()}}, {GGML_X3, {uniform_dn.data(), dn_b}}}};
+                };
+                {
+                    MixedExpertCache cv(1, experts, hidden, ff, cap, size_t(256) << 20, mix_src, st);
+                    cv.set_expert_layouts(0, 1, lay[0]);  // only projection 1 named; projection 2 uniform & unnamed
+                    cv.set_sized_slots(0, mix_sized);
+                    cv.set_compact_host_blocks(0, true);
+                    cv.set_prepacked(
+                        [&](int l, int e) -> const char * { return l == 0 ? pinned[size_t(e)].data() : nullptr; },
+                        /*registered=*/true);
+                    cv.set_miss_stream(ms);
+                    (void) cv.prepare_for_compute(0, {0, 1, 4});
+                    cv.prefetch(0, {5, 8, 11}, ms);
+                    (void) cv.prepare_for_compute(0, {5, 8, 11});
+                    // Corrupt an uncached narrow expert's uniform down header at compact offset held_bytes(1, 9) to confirm validation runs there.
+                    require(size_t(v_mix[9][1]) < up_b, "expert 9 up projection must be strictly narrower than up_b");
+                    std::memset(pinned[9].data() + size_t(v_mix[9][1]), 0, sizeof(X3Record));
+                    bool threw = false;
+                    try { (void) cv.prepare_for_compute(0, {9, 2, 3}); } catch (const std::invalid_argument &) { threw = true; }
+                    require(threw, "validate_prepacked must inspect uniform down slot at compact offset held_bytes(1, e)");
+                    cv.set_miss_stream(nullptr);
+                }
+                check(cudaDeviceSynchronize());
+
+                // Delayed async D2H copy-back regression: evicting narrow expert 9 into a poisoned compact
+                // HostExpertTier with a gated miss stream must defer promote_async() without blocking and
+                // synchronize in prepare_for_compute() before CPU validate_prepacked() inspects down's header.
+                {
+                    DelayGate gate{};
+                    const size_t async_b = mix_sized->bytes(experts);
+                    PinnedArray<char> m_async;
+                    m_async.reserve(async_b, "async compact tier");
+                    std::memset(m_async.data(), 0xA5, async_b);
+                    const std::vector<std::shared_ptr<const SizedSlots>> ht_mix = {mix_sized};
+                    HostExpertTier async_tier(
+                        1, experts, {block}, nullptr, 0,
+                        [&](int, int e, char * dst) {
+                            require(e != 9 && e != 1 && e != 4,
+                                    "unexpected disk reload for demoted narrow compact expert");
+                            const size_t u_b = size_t(v_mix[size_t(e)][1]);
+                            std::memcpy(dst, bytes_of(0, 0, e).data(), u_b);
+                            std::memcpy(dst + u_b, uniform_dn.data(), dn_b);
+                        },
+                        1, async_b, 1, experts, {}, 1.0, 1, ht_mix);
+                    async_tier.attach(0, m_async.data());
+
+                    MixedExpertCache cv_async(1, experts, hidden, ff, topk, size_t(256) << 20, mix_src, st);
+                    cv_async.set_expert_layouts(0, 1, lay[0]);
+                    cv_async.set_sized_slots(0, mix_sized);
+                    cudaStream_t up = cv_async.set_miss_stream(ms);
+                    struct GateGuard {
+                        DelayGate & g;
+                        cudaStream_t s;
+                        std::thread t;
+                        ~GateGuard() {
+                            g.release.store(true, std::memory_order_release);
+                            if (t.joinable()) t.join();
+                            if (s) (void) cudaStreamSynchronize(s);
+                        }
+                    } guard{gate, up, {}};
+
+                    (void) cv_async.prepare_for_compute(0, {9, 1, 4});
+                    check(cudaStreamSynchronize(st));
+                    check(cudaStreamSynchronize(up));
+                    cv_async.set_compact_host_blocks(0, true);
+                    cv_async.set_host_tier(&async_tier, /*prefetch=*/false, /*copy_back=*/true, /*scan_bypass=*/false);
+
+                    // Hold up's queue behind delay_gate_cb so the eviction's D2H copy-back stays in flight
+                    // while async_tier already publishes expert 9's 0xA5-poisoned block.
+                    check(cudaLaunchHostFunc(up, delay_gate_cb, &gate));
+                    (void) cv_async.prepare(0, {5, 8, 11});
+                    require(async_tier.peek_ptr(0, 9) != nullptr,
+                            "evicted narrow expert 9 must be published in async compact tier");
+                    require(!gate.done.load(std::memory_order_acquire),
+                            "D2H copy-back must remain queued behind delay gate");
+
+                    // Non-blocking speculative promotion must defer rather than spin or read poisoned bytes.
+                    require(cv_async.promote_async(0, {9}, false) == 0,
+                            "promote_async must defer while D2H copy-back is still in flight");
+                    require(!gate.done.load(std::memory_order_acquire),
+                            "promote_async must not block waiting for D2H copy-back");
+
+                    // Release the gate asynchronously and immediately re-prepare {9, 1, 4}: prepare must wait
+                    // for the D2H copy-back before validate_prepacked() inspects expert 9's uniform down header.
+                    guard.t = std::thread([&] {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                        gate.release.store(true, std::memory_order_release);
+                    });
+                    (void) cv_async.prepare_for_compute(0, {9, 1, 4});
+                    require(gate.done.load(std::memory_order_acquire),
+                            "prepare_for_compute must wait for in-flight D2H before CPU validation");
+                    check(cudaStreamSynchronize(st));
+                    check(cudaStreamSynchronize(up));
+                    // Once D2H has landed, speculative promotion succeeds normally.
+                    require(cv_async.promote_async(0, {5}, false) == 1,
+                            "promote_async must succeed once D2H copy-back has landed");
+                    cv_async.set_miss_stream(nullptr);
+                    cv_async.set_host_tier(nullptr);
+                }
+                check(cudaDeviceSynchronize());
+            }
         }
         std::printf("own-size slots: %d sets above top-k placed, %d refused\n", crowded, refused);
     }
@@ -636,6 +881,12 @@ int main() try {
     }
     check(cudaStreamDestroy(ms));
     check(cudaStreamDestroy(st));
+}
+
+int main() try {
+    tqllm::skip_test_without_mma("x3_padded_bank");
+    padded_bank({2, 3, 4, 5});
+    padded_bank({2, 5, 12, 16});  // up to K 8.0, which skips the widths between 6.0 and 8.0
     std::puts("X3 padded expert bank (mixed widths: evictions, copy-back, rebuild, transient scratch, grouped prompt) PASS");
     return 0;
 } catch (const std::exception & e) {

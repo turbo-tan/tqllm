@@ -121,6 +121,18 @@ int main() {
         BoxStatus holder = st(box(1, 7, 0, 900), "10.0.0.2:9000"), other = st(box(6, 2), "10.0.0.1:9000");
         auto r = tqserve::pick_box_fetch({other, holder}, 1000, 384, 3e9);
         check(r.box == 0 && r.owner == 1 && r.fetch_s > 0, "holder busier -> the other box, fetching from the holder");
+        // the front door may not fetch from the holder (no --state-peer for it): not costed as if it could, another box still is
+        holder.front_fetches = false;
+        r = tqserve::pick_box_fetch({other, holder}, 1000, 384, 3e9);
+        check(r.owner == -1 && r.box == tqserve::pick_box({other, holder}, 1000, 384), "holder is no state peer of the front door -> the pick without a fetch");
+        r = tqserve::pick_box_fetch({st(box(0, 8), "10.0.0.1:9000"), holder, st(box(6, 2), "10.0.0.3:9000")}, 1000, 384, 3e9);
+        check(r.box == 2 && r.owner == 1, "a third box fetches from it all the same");
+        {   // 10,000 tokens, 9,900 held by a box with one busy slot, idle front door: the holder answers first
+            BoxStatus h = st(box(1, 1, 0, 9900), "10.0.0.2:9000"), front = st(box(2, 0), "10.0.0.1:9000");
+            check(tqserve::pick_box_fetch({front, h}, 10000, 512, 3e9).owner == 1, "allowed: the idle front door fetches");
+            h.front_fetches = false;
+            check(tqserve::pick_box_fetch({front, h}, 10000, 512, 3e9).box == 1, "not allowed: the holder, not a front door that reads it all again");
+        }
         // same load: the holder keeps it (a fetch costs more than holding)
         holder = st(box(4, 4, 0, 900), "10.0.0.2:9000"); other = st(box(4, 4), "10.0.0.1:9000");
         r = tqserve::pick_box_fetch({other, holder}, 1000, 384, 3e9);

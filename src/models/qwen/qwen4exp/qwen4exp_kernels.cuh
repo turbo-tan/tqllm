@@ -13,7 +13,7 @@
 #include <vector>
 
 namespace tqllm_cuda {
-#ifdef __CUDACC__
+#if defined(__CUDACC__) || defined(TQLLM_DEVICE_CODE)
 __device__ __forceinline__ float gdn_ld(const float * p, int64_t i, bool f16) {
     return f16 ? __half2float(__ldg(reinterpret_cast<const __half *>(p) + i)) : __ldg(p + i);
 }
@@ -134,7 +134,7 @@ void ple_apply(const float * hidden, const float * gated, const float * conv, fl
 // Packed Q/K/V [tokens][2*kheads*dim + vheads*dim]; state [vheads][value][key].
 // Inputs and state stay F32. GGUF tiles value heads; FITQ keeps the source
 // checkpoint's adjacent groups of value heads per key head.
-#ifdef __CUDACC__
+#if defined(__CUDACC__) || defined(TQLLM_DEVICE_CODE)
 __host__ __device__
 #endif
 constexpr int gdn_key_head(int head, int kh, int vh, bool grouped) {
@@ -142,9 +142,11 @@ constexpr int gdn_key_head(int head, int kh, int vh, bool grouped) {
 }
 size_t fn_gdn_workspace_bytes();
 void fn_gdn_release_workspaces();
+void fn_gdn_release_stream(cudaStream_t);  // before a stream that ran fn_gdn is destroyed: its workspace is freed
 void fn_gdn(const float * qkv, const float * alpha, const float * beta, const float * neg_a,
             const float * dt_bias, const float * state, float * next_state, float * out,
-            int kheads, int vheads, int dim, int tokens, float epsilon, cudaStream_t, bool state_f16 = false, bool grouped = false);
+            int kheads, int vheads, int dim, int tokens, float epsilon, cudaStream_t, bool state_f16 = false, bool grouped = false,
+            bool fast = false);  // fast: the tensor-core scan (gdn_tc16.cuh) for prefills, about 3e-4 from the token-by-token rule; not for --exact on
 void fn_gdn_fused(const float * qkv, const float * history, const float * conv_w, float * next_history, float * conv_out,
                   const float * alpha, const float * beta, const float * neg_a, const float * bias,
                   const float * state, float * next_state, float * out,
@@ -216,7 +218,8 @@ void fn_dense_attention_dpos(const float * query, const __nv_bfloat16 * keys, co
                              float * out, int heads, int kvheads, int dim, int tokens, const int * d_pos, int max_pos,
                              cudaStream_t, float * workspace = nullptr);
 void fn_attention_split_gqa(const float * q, const __nv_bfloat16 * k, const __nv_bfloat16 * v, float * part,
-                            int heads, int kvheads, int dim, int n, int pos, const int * d_pos, int chunk, int splits, cudaStream_t s);
+                            int heads, int kvheads, int dim, int n, int pos, const int * d_pos, int chunk, int splits, cudaStream_t s,
+                            int tok_off = 0);
 // Tree-verify equivalents (d_par[0]=-1, d_par[i]<i, d_dep[i]=depth of node i); qwen4exp_tree.cu
 void ple_conv_tree(const float * x, const float * history, const float * kernel, const int * d_par, float * out,
                    int channels, int tokens, int taps, int dilation, cudaStream_t);
@@ -254,7 +257,8 @@ bool fn_attention_prep_multi_dpos(const float * qg, const float * k, const float
                                   int heads, int kvheads, int dim, int rotary, float theta, float eps, cudaStream_t s,
                                   bool cache_linear = false);
 void fn_attention_split_gqa8(const float * q, const __nv_bfloat16 * k, const __nv_bfloat16 * v, float * part,
-                             int heads, int kvheads, int n, int pos, const int * d_pos, int chunk, int splits, cudaStream_t s);
+                             int heads, int kvheads, int n, int pos, const int * d_pos, int chunk, int splits, cudaStream_t s,
+                             int tok_off = 0);
 bool fn_attention_split_gqa8_multi(const float * q, const AttnSeqs & seqs, float * part, int heads, int kvheads,
                                    int dim, int n, int chunk, int splits, cudaStream_t s);
 // the RoPE cosine / sine of every row (rows x rotary / 2), shared by the query and key norm / RoPE of the batch

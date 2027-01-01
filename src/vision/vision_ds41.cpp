@@ -185,7 +185,7 @@ struct Ds41VitBlock {
 
 class DeepSeek41V final : public VisionEncoder {
 public:
-    DeepSeek41V(const GgufFile & f, cudaStream_t s) : st(s), use_bf16(has_mma_m16n8()) {
+    DeepSeek41V(const GgufFile & f, cudaStream_t s) : st(s), use_bf16(has_bf16()) {
         if (f.kv.count("clip.projector_type") == 0 || f.kv.at("clip.projector_type").str != "deepseek41v")
             throw std::runtime_error("mmproj: expected projector_type deepseek41v");
         auto check_i64 = [](double v, int64_t lo, int64_t hi) -> int64_t {

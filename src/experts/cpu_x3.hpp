@@ -2,7 +2,7 @@
 // CPU exact matvec / matmul for X3 (EXL3 mul1 trellis) expert projections stored in the engine's
 // uniform body layout: [trellis: (rows/16)*(cols/16)*(8*KH)*2 B][suh: cols*2 B][svh: rows*2 B].
 // Matches src/formats/weight/x3/codec_mul1.cuh + reconstruct.cuh (W = diag(suh)*H128*W_hat*H128*diag(svh))
-// for all mul1 bit widths KH in [2..12] (1.0..6.0 bpw), with exact FP32 accumulation (no extra activation
+// for all mul1 bit widths KH in [2..12] and 16 (1.0..6.0 and 8.0 bpw), with exact FP32 accumulation (no extra activation
 // quantization). Single-threaded per 128-row output block: callers parallelize across (expert, blk128).
 #include "x3_record.hpp"
 
@@ -29,7 +29,7 @@ struct X3PackedInput {
     std::vector<float> xbias;  // [m]: (1024 * k_inv + k_bias) * sum_k(xh[t, k])
 };
 
-// Returns KH in [2..12] if (rows, cols, body_bytes) is a valid uniform X3 mul1 body, else 0.
+// Returns KH (2..12, 16) if (rows, cols, body_bytes) is a valid uniform X3 mul1 body, else 0.
 inline int x3_body_kh(int rows, int cols, size_t body_bytes) {
     if (rows <= 0 || cols <= 0 || (rows & 127) != 0 || (cols & 127) != 0) return 0;
     const size_t scale_bytes = (size_t(rows) + size_t(cols)) * 2u;
@@ -38,7 +38,7 @@ inline int x3_body_kh(int rows, int cols, size_t body_bytes) {
     const size_t tile_unit = size_t(rows / 16) * size_t(cols / 16) * 16u;  // bytes per KH=1 across all tiles
     if (tile_unit == 0 || (tb % tile_unit) != 0) return 0;
     const size_t kh = tb / tile_unit;
-    return (kh >= 2u && kh <= 12u) ? int(kh) : 0;
+    return x3_mul1_words_ok(kh * 8u) ? int(kh) : 0;
 }
 
 // True for the byte count of a uniform body or of a padded slot (x3_record.hpp), whose width each expert's record names.

@@ -513,13 +513,17 @@ void test_adaptive_heat_policy() {
     check(ds41_prefill_attn_chunk(full, 512) == 256, "w=512 keeps 256-token floor to avoid tiny GEMMs");
     check(ds41_prefill_attn_chunk(full, 128) == 128, "w=128 clamps attn_chunk to w");
 
-    // 7b. Dynamic Split-K decode attention splits scale with SM count and kernel heads/CTA.
-    check(ds41_attn_splits(64, 82, true) == 32 && ds41_attn_splits(64, 82, false) == 21,
-          "RTX 3090 (82 SMs) selects 32 TC splits and 21 FP32 splits for 64 heads");
-    check(ds41_attn_splits(64, 24, true) == 16 && ds41_attn_splits(64, 24, false) == 8,
-          "small 24-SM GPU avoids over-splitting decode attention");
-    check(ds41_attn_splits(64, 170, true) == 32 && ds41_attn_splits(128, 32, false) == 4,
-          "Split-K decode attention clamps cleanly to [4, 32]");
+    // 7b. Dynamic Split-K decode attention splits scale with SM count and cap Dual-FP16 TC splits at 8.
+    check(ds41_tc_attn_eligible(true, 512, 64, 128, 1024, true) && !ds41_tc_attn_eligible(true, 256, 64, 128, 1024, true) &&
+          !ds41_tc_attn_eligible(true, 512, 8, 128, 1024, true) && !ds41_tc_attn_eligible(true, 512, 64, 128, 64, true) &&
+          !ds41_tc_attn_eligible(false, 512, 64, 128, 1024, true) && !ds41_tc_attn_eligible(true, 512, 64, 128, 1024, false),
+          "ds41_tc_attn_eligible matches TC Split-K geometry and ring preconditions");
+    check(ds41_attn_splits(64, 82, true) == 8 && ds41_attn_splits(64, 82, false) == 21 &&
+          ds41_attn_splits(192, 24, true) == 6 && ds41_attn_splits(64, 24, false) == 8 &&
+          ds41_attn_splits(64, 170, true) == 8 && ds41_attn_splits(64, 170, false) == 32 &&
+          ds41_attn_splits(512, 24, true) == 4 && ds41_attn_splits(512, 24, false) == 4 &&
+          ds41_attn_splits(64, 0, true) == 8 && ds41_attn_splits(64, 0, false) == 16 && ds41_attn_splits(0, 82, true) == 8,
+          "Split-K decode attention scales with SMs and clamps to [4, 8] (TC) / [4, 32] (FP32)");
 
     // 8. Large warm bank interleaves small resident sub-lots with cold scan lots (colder residents first).
     std::vector<std::vector<int>> ibuck(160);
@@ -825,13 +829,13 @@ void test_adaptive_heat_policy() {
         const uint64_t slot_b = 450ull * MiB;  // ~450 MiB/slot across 40 layers (EXL3 2.68bpw scale)
         const uint64_t non_exp_40 = 4500ull * MiB;
         auto run_cut = [&](uint64_t extra_last) {
-            const uint64_t tot_b = b0 + (b1 - head_b - extra_last);
+            const uint64_t b1_net = b1 - head_b - extra_last;
+            const uint64_t tot_b = b0 + b1_net;
             const uint64_t sl = ds41_split_elastic_slots(tot_b, non_exp_40, slot_b, 6, 384);
             std::vector<uint64_t> cost(40, (non_exp_40 + sl * slot_b) / 40u);
             cost[1] += 200ull * MiB; cost[14] += 200ull * MiB;  // Engram layers slightly weight lower half
-            cost.back() += head_b + extra_last;
-            auto bnd = bounds_by_budget(cost, {b0, b1}, {0, 0});
-            prefer_clean_cuts(bnd, cost, {b0, b1}, {0, 0}, [](uint32_t c) { return c == 1 || c == 2 || c == 20; });
+            auto bnd = bounds_by_budget(cost, {b0, b1_net}, {0, 0});
+            prefer_clean_cuts(bnd, cost, {b0, b1_net}, {0, 0}, [](uint32_t c) { return c == 1 || c == 2 || c == 20; });
             return bnd[0];
         };
         check(run_cut(0) == 20 && run_cut(dspark_b) == 20,
@@ -947,12 +951,12 @@ void test_adaptive_heat_policy() {
           ds41_suffix_draft_budget(16, 1, 6, 6, 5) == 6 &&
           ds41_suffix_draft_budget(24, 1, 6, 3, 0) == 3,
           "adaptive SuffixCopy draft budget enforces unanimous consensus and backs off on weak streaks");
-    check(ds41_verify_attn_splits(64, 82, 1, 32) == 0 &&
-          ds41_verify_attn_splits(64, 82, 2, 32) == 16 &&
-          ds41_verify_attn_splits(64, 82, 5, 32) == 6 &&
-          ds41_verify_attn_splits(64, 82, 8, 32) == 4 &&
+    check(ds41_verify_attn_splits(64, 82, 1, 32) == 0 && ds41_verify_attn_splits(64, 82, 2, 32) == 8 &&
+          ds41_verify_attn_splits(64, 82, 5, 32) == 6 && ds41_verify_attn_splits(64, 82, 8, 32) == 4 &&
+          ds41_verify_attn_splits(64, 82, 4, 64) == 8 && ds41_verify_attn_splits(64, 82, 8, 64) == 6 &&
+          ds41_verify_attn_splits(64, 0, 4, 64) == 8 && ds41_verify_attn_splits(64, 82, 9, 64) == 0 &&
           ds41_verify_attn_splits(64, 82, 5, 8) == 0,
-          "verify Split-K splits saturate SMs while fitting inside attn_split_cap");
+          "verify Split-K splits cap at 8 while fitting inside attn_split_cap");
     {
         const auto dm = ds41_build_oa_group_dmap(8, 5);
         check(dm.size() == 8u * size_t(kDs41VerifyDedupStride) &&
@@ -1104,6 +1108,7 @@ void test_adaptive_heat_policy() {
         const int active_exp = int(std::count_if(h_slots.begin(), h_slots.end(), [](int s) { return s >= 0; }));
         check(hc.hit_asgs + hc.miss_asgs == active_exp && hc.gu_ints > 0 && h_buf[2u * hc.gu_ints] == -33 &&
               ds41_fill_verify_dedup_maps(nullptr, p_missed.data(), 2, 3, p_buf.data()).gu_ints == 0 &&
+              ds41_fill_verify_dedup_maps(p_slots.data(), nullptr, 2, 3, p_buf.data()).gu_ints == 0 &&
               ds41_fill_verify_dedup_maps(p_slots.data(), p_missed.data(), 0, 3, p_buf.data()).gu_ints == 0 &&
               ds41_fill_verify_dedup_maps(p_slots.data(), p_missed.data(), std::numeric_limits<int>::max(), 2, p_buf.data()).gu_ints == 0,
               "ds41_fill_verify_dedup_maps handles heap fallback (144>128) and invalid/overflow inputs");
@@ -1136,6 +1141,101 @@ void test_adaptive_heat_policy() {
         check(dp2.hit_groups == 2 && dp2.miss_groups == 0 && dp2.hit_asgs == 10 &&
               dp2.gu_map[1] == 8 && dp2.gu_map[size_t(kDs41VerifyDedupStride) + 1] == 2,
               "verify dedup chunks >8 duplicate assignments into groups of <=8");
+
+        // A8 verify dedup map builder (identity assignment output + hit/miss slot masks):
+        {
+            const std::vector<int> a8_slots = {2, 5, -1, 5, 2, 7, 7, -1, 5, 2, 9, 5};
+            const std::vector<uint8_t> a8_missed = {0, 1, 0, 1, 0, 0, 0, 1, 1, 0, 1, 1};
+            constexpr int a8_n = 4, a8_k = 3, a8_tot = a8_n * a8_k;
+            std::vector<int> a8_buf(size_t(a8_tot) * (2u + size_t(kDs41VerifyDedupStride)) + 1u, -99);
+            const auto ac = ds41_fill_a8_verify_dedup_maps(a8_slots.data(), a8_missed.data(), a8_n, a8_k, a8_buf.data());
+            check(ac.hit_groups == 2 && ac.miss_groups == 2 && ac.hit_asgs == 5 && ac.miss_asgs == 5 &&
+                  ac.gu_ints == 4u * size_t(kDs41VerifyDedupStride) &&
+                  a8_buf[2u * size_t(a8_tot) + ac.gu_ints] == -99,
+                  "ds41_fill_a8_verify_dedup_maps counts hit/miss groups and keeps sentinel intact");
+            for (int a = 0; a < a8_tot; ++a) {
+                const int want_hit = (a8_slots[size_t(a)] >= 0 && !a8_missed[size_t(a)]) ? a8_slots[size_t(a)] : -1;
+                const int want_miss = (a8_slots[size_t(a)] >= 0 && a8_missed[size_t(a)]) ? a8_slots[size_t(a)] : -1;
+                check(a8_buf[size_t(a)] == want_hit && a8_buf[size_t(a8_tot) + size_t(a)] == want_miss,
+                      "ds41_fill_a8_verify_dedup_maps writes exact hit/miss slot masks");
+            }
+            std::vector<int> seen(size_t(a8_tot), 0);
+            const int *gm = a8_buf.data() + 2 * a8_tot;
+            for (int g = 0; g < ac.hit_groups + ac.miss_groups; ++g) {
+                const size_t base = size_t(g) * size_t(kDs41VerifyDedupStride);
+                const int sl = gm[base + 0], cnt = gm[base + 1];
+                check(sl >= 0 && cnt >= 1 && cnt <= kDs41VerifyDedupCols, "A8 dedup group header valid");
+                if (cnt < 1 || cnt > kDs41VerifyDedupCols) continue;
+                for (int c = 0; c < cnt; ++c) {
+                    const int tok = gm[base + 2 + size_t(c)];
+                    const int asg = gm[base + 2 + size_t(kDs41VerifyDedupCols) + size_t(c)];
+                    check(asg >= 0 && asg < a8_tot && tok == asg / a8_k && a8_slots[size_t(asg)] == sl &&
+                          ((g < ac.hit_groups) ? (a8_missed[size_t(asg)] == 0) : (a8_missed[size_t(asg)] == 1)),
+                          "A8 dedup entry preserves token, identity assignment index, and phase");
+                    if (asg >= 0 && asg < a8_tot) ++seen[size_t(asg)];
+                }
+            }
+            for (int a = 0; a < a8_tot; ++a)
+                check(seen[size_t(a)] == (a8_slots[size_t(a)] >= 0 ? 1 : 0),
+                      "A8 dedup covers every active assignment once and skips -1");
+            // All-misses (hit_groups == 0): hit_slots all -1, miss groups start at offset 0.
+            const std::vector<int> miss_slots = {4, -1, 4, 9, 4, 9};
+            const std::vector<uint8_t> all_miss(6, 1);
+            std::vector<int> mbuf(size_t(6) * (2u + size_t(kDs41VerifyDedupStride)) + 1u, -66);
+            const auto ac_miss = ds41_fill_a8_verify_dedup_maps(miss_slots.data(), all_miss.data(), 2, 3, mbuf.data());
+            check(ac_miss.hit_groups == 0 && ac_miss.miss_groups == 2 && ac_miss.hit_asgs == 0 && ac_miss.miss_asgs == 5 &&
+                  ac_miss.gu_ints == 2u * size_t(kDs41VerifyDedupStride) && mbuf[12u + ac_miss.gu_ints] == -66 &&
+                  std::all_of(mbuf.begin(), mbuf.begin() + 6, [](int v) { return v == -1; }) &&
+                  std::equal(miss_slots.begin(), miss_slots.end(), mbuf.begin() + 6) &&
+                  mbuf[12] == 4 && mbuf[13] == 3 && mbuf[12 + kDs41VerifyDedupStride] == 9 &&
+                  mbuf[13 + kDs41VerifyDedupStride] == 2,
+                  "ds41_fill_a8_verify_dedup_maps handles all-miss batches with miss groups at offset 0");
+            // Large heap-fallback batch (n=64, K=8, total=512 > 128) with sparse -1 slots and mixed phases.
+            constexpr int ln = 64, lK = 8, ltot = ln * lK;
+            std::vector<int> l_slots(static_cast<size_t>(ltot)), l_seen(static_cast<size_t>(ltot), 0);
+            std::vector<uint8_t> l_missed(static_cast<size_t>(ltot));
+            int l_active = 0;
+            for (int a = 0; a < ltot; ++a) {
+                l_slots[size_t(a)] = (a % 11 == 0) ? -1 : (a % 19);
+                l_missed[size_t(a)] = uint8_t((a % 5) == 0);
+                if (l_slots[size_t(a)] >= 0) ++l_active;
+            }
+            std::vector<int> lbuf(size_t(ltot) * (2u + size_t(kDs41VerifyDedupStride)) + 1u, -44);
+            const auto ac_big = ds41_fill_a8_verify_dedup_maps(l_slots.data(), l_missed.data(), ln, lK, lbuf.data());
+            const int *lgm = lbuf.data() + 2 * ltot;
+            for (int g = 0; g < ac_big.hit_groups + ac_big.miss_groups; ++g) {
+                const size_t base = size_t(g) * size_t(kDs41VerifyDedupStride);
+                const int sl = lgm[base + 0], cnt = lgm[base + 1];
+                if (cnt < 1 || cnt > kDs41VerifyDedupCols) { check(false, "large A8 dedup group count"); continue; }
+                for (int c = 0; c < cnt; ++c) {
+                    const int tok = lgm[base + 2 + size_t(c)];
+                    const int asg = lgm[base + 2 + size_t(kDs41VerifyDedupCols) + size_t(c)];
+                    if (asg >= 0 && asg < ltot && tok == asg / lK && l_slots[size_t(asg)] == sl &&
+                        ((g < ac_big.hit_groups) ? (l_missed[size_t(asg)] == 0) : (l_missed[size_t(asg)] == 1)))
+                        ++l_seen[size_t(asg)];
+                }
+            }
+            bool l_exact = (ac_big.hit_asgs + ac_big.miss_asgs == l_active && ac_big.hit_groups > 0 &&
+                            ac_big.miss_groups > 0 && lbuf[2u * size_t(ltot) + ac_big.gu_ints] == -44);
+            for (int a = 0; a < ltot && l_exact; ++a) l_exact = (l_seen[size_t(a)] == (l_slots[size_t(a)] >= 0 ? 1 : 0));
+            check(l_exact, "ds41_fill_a8_verify_dedup_maps handles n=64 K=8 (512>128) heap fallback with sparse -1");
+            // Null missed treats all non-negative slots as hits; >8 duplicates chunk cleanly; all -1 / invalid -> 0.
+            std::vector<int> dup_buf(size_t(10) * (2u + size_t(kDs41VerifyDedupStride)) + 1u, -88);
+            const auto ac_null = ds41_fill_a8_verify_dedup_maps(dup_slots.data(), nullptr, 5, 2, dup_buf.data());
+            const auto ac_skip = ds41_fill_a8_verify_dedup_maps(all_skip.data(), nullptr, 2, 3, a8_buf.data());
+            check(ac_null.hit_groups == 2 && ac_null.miss_groups == 0 && ac_null.hit_asgs == 10 &&
+                  dup_buf[2u * 10u + 1u] == 8 && dup_buf[2u * 10u + size_t(kDs41VerifyDedupStride) + 1u] == 2 &&
+                  dup_buf[2u * 10u + ac_null.gu_ints] == -88 &&
+                  std::all_of(dup_buf.begin(), dup_buf.begin() + 10, [](int v) { return v == 3; }) &&
+                  std::all_of(dup_buf.begin() + 10, dup_buf.begin() + 20, [](int v) { return v == -1; }) &&
+                  ac_skip.gu_ints == 0 &&
+                  ds41_fill_a8_verify_dedup_maps(nullptr, nullptr, 2, 3, a8_buf.data()).gu_ints == 0 &&
+                  ds41_fill_a8_verify_dedup_maps(dup_slots.data(), nullptr, 5, 2, nullptr).gu_ints == 0 &&
+                  ds41_fill_a8_verify_dedup_maps(dup_slots.data(), nullptr, 0, 2, dup_buf.data()).gu_ints == 0 &&
+                  ds41_fill_a8_verify_dedup_maps(dup_slots.data(), nullptr, 5, 0, dup_buf.data()).gu_ints == 0 &&
+                  ds41_fill_a8_verify_dedup_maps(dup_slots.data(), nullptr, std::numeric_limits<int>::max(), 2, dup_buf.data()).gu_ints == 0,
+                  "ds41_fill_a8_verify_dedup_maps handles null missed, >8 chunking, all -1, and invalid args");
+        }
     }
     // 9k. ExpertHeatPolicy symmetric online regret & multi-token verify scaling:
     //     - cold misses outside both short_h and long_h top-cap leave w_long unchanged (zero regret);
@@ -1698,6 +1798,125 @@ void test_coexec_partitioners() {
             const auto p_zero_on = tqllm::ds41_host_tier_part_plan(/*hw_conc=*/-4, /*local_ranks=*/-2, true, true);
             check(p_zero_on.readers == 1 && p_zero_on.per_proj_parts == 1 && p_zero_on.n_parts == 3,
                   "host_tier_part_plan: non-positive hw_conc/local_ranks clamp safely to 1 reader (direct_io)");
+        }
+
+        // 14) Empty-slot synchronous promotion pacing (ds41_plan_empty_sync_cap).
+        {
+            using tqllm::ds41_plan_empty_sync_cap;
+            const size_t slot_b = 12u * 1000u * 1000u;
+            std::vector<int> burst;
+            for (int e = 0; e < 24; ++e) burst.push_back(e);
+            const auto all_ram = [](int) { return true; };
+            const auto no_ram = [](int) { return false; };
+            const int cap_x4 = ds41_plan_empty_sync_cap(burst, all_ram, true, slot_b, 16, 6.6, 0.0, nullptr, 55.0, true);
+            const int cap_x8 = ds41_plan_empty_sync_cap(burst, all_ram, true, slot_b, 16, 13.4, 0.0, nullptr, 55.0, true);
+            check(cap_x4 > 0 && cap_x4 < cap_x8 && cap_x8 < 24,
+                  "empty_sync_cap: scales with PCIe link speed and caps cold burst below full miss set");
+            const int cap_none_ram = ds41_plan_empty_sync_cap(burst, no_ram, true, slot_b, 16, 13.4, 0.0, nullptr, 55.0, false);
+            check(cap_none_ram == 0, "empty_sync_cap: zero promotable RAM misses returns 0 even when !allow_zero");
+            const int cap_1_x4_zero = ds41_plan_empty_sync_cap({7}, all_ram, true, slot_b, 16, 6.6, 0.0, nullptr, 55.0, true);
+            const int cap_1_x4_floor = ds41_plan_empty_sync_cap({7}, all_ram, true, slot_b, 16, 6.6, 0.0, nullptr, 55.0, false);
+            check(cap_1_x4_zero == 0 && cap_1_x4_floor == 1,
+                  "empty_sync_cap: single miss on x4 defers to async when allow_zero, floors to 1 when !allow_zero");
+            // Repeated miss IDs (multi-token reuse) raise GPU promotion preference above single-token misses on x4.
+            const int cap_single_pair = ds41_plan_empty_sync_cap({3, 5}, all_ram, true, slot_b, 16, 6.6, 0.0, nullptr, 55.0, true);
+            const std::vector<int> dup_ram = {3, 3, 3, 3, 3, 3, 5, 5, 5, 5, 5, 5};
+            const int cap_dup = ds41_plan_empty_sync_cap(dup_ram, all_ram, true, slot_b, 16, 6.6, 0.0, nullptr, 55.0, true);
+            check(cap_single_pair == 0 && cap_dup == 1,
+                  "empty_sync_cap: repeated multi-token miss IDs promote synchronously on x4 where single-token pair stays async");
+            // Mixed RAM + disk misses: 3 four-token disk misses credit ~1.74 ms overlap (enough to promote RAM miss 1 on x4;
+            // flat 1-token fallback would only credit ~0.93 ms and stay 0), and uncalibrated HostTierCpuTiming matches nullptr.
+            const std::vector<int> mixed = {1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4};
+            const auto only_1_ram = [](int id) { return id == 1; };
+            const tqllm::HostTierCpuTiming invalid_cost{};
+            const int cap_mixed_null = ds41_plan_empty_sync_cap(mixed, only_1_ram, true, slot_b, 16, 6.6, 0.0, nullptr, 55.0, true);
+            const int cap_mixed_inv = ds41_plan_empty_sync_cap(mixed, only_1_ram, true, slot_b, 16, 6.6, 0.0, &invalid_cost, 55.0, true);
+            check(cap_mixed_null == 1 && cap_mixed_inv == cap_mixed_null,
+                  "empty_sync_cap: mixed RAM+disk misses credit multi-token disk CPU overlap and ignore invalid cpu_cost");
+            // require_empty_ram=false treats every unique miss as promotable regardless of in_ram().
+            const int cap_no_req = ds41_plan_empty_sync_cap(burst, no_ram, /*require_empty_ram=*/false, slot_b, 16, 13.4, 0.0, nullptr, 55.0, true);
+            check(cap_no_req == cap_x8, "empty_sync_cap: require_empty_ram=false ignores in_ram predicate");
+        }
+
+        // 15) Deferred verify async promotion queue/sort/commit (verify(1) and multi-token verify(n)).
+        {
+            using tqllm::Ds41PendingAsyncPromote;
+            using tqllm::ds41_filter_committed_async_promotes;
+            using tqllm::ds41_queue_async_promotes;
+            using tqllm::ds41_take_ready_async_promotes;
+            std::vector<Ds41PendingAsyncPromote> v1_pend;
+            // Production verify(1) enqueue: defer_heat=false, verify_recording=true -> must hold until commit.
+            ds41_queue_async_promotes(v1_pend, 0, {10}, 0.0f, /*defer_heat=*/false, /*verify_recording=*/true, /*empty_only=*/true);
+            ds41_queue_async_promotes(v1_pend, 0, {11}, 250.0f, /*defer_heat=*/false, /*verify_recording=*/false, /*empty_only=*/false);
+            // Mid-verify flush must NOT release expert 10 before commit_verify(), while expert 11 is ready.
+            auto pre_commit = v1_pend;
+            const auto ready_mid = ds41_take_ready_async_promotes(pre_commit);
+            check(ready_mid.size() == 1 && ready_mid[0].expert_id == 11 && pre_commit.size() == 1 && pre_commit[0].expert_id == 10,
+                  "queue_async_promotes: verify_recording=true holds verify(1) promotion until commit");
+            const std::vector<std::vector<int>> empty_routes(1);
+            const auto v1_rej = ds41_filter_committed_async_promotes(v1_pend, empty_routes, /*verify_n=*/1, /*k=*/0, 6);
+            check(v1_rej.size() == 1 && v1_rej[0].expert_id == 11 && !v1_rej[0].defer_heat,
+                  "filter_committed_async: verify(1)->commit(0) drops speculative empty_only and keeps committed item");
+            auto v1_acc = ds41_filter_committed_async_promotes(v1_pend, empty_routes, /*verify_n=*/1, /*k=*/1, 6);
+            check(v1_acc.size() == 2 && v1_acc[0].expert_id == 10 && !v1_acc[0].defer_heat && v1_acc[0].empty_only,
+                  "filter_committed_async: verify(1)->commit(1) accepts speculative empty_only and clears defer_heat");
+            // Explicit empty_only priority beats even a >100 full-bank replacement ratio (250.0f).
+            const auto sorted = ds41_take_ready_async_promotes(v1_acc);
+            check(sorted.size() == 2 && sorted[0].expert_id == 10 && sorted[0].empty_only &&
+                      sorted[1].expert_id == 11 && !sorted[1].empty_only,
+                  "take_ready_async_promotes: empty_only ranks strictly ahead of replacement gain > 100");
+
+            std::vector<Ds41PendingAsyncPromote> v4_pend;
+            ds41_queue_async_promotes(v4_pend, 0, {8, 22}, 0.0f, true, true, true);
+            ds41_queue_async_promotes(v4_pend, 0, {35}, 3.0f, true, true, false);
+            const std::vector<std::vector<int>> v4_routes = {
+                {1, 2, 3, 4, 5, 6,    // tok 0 (accepted)
+                 7, 8, 9, 10, 11, 12, // tok 1 (accepted)
+                 20, 21, 22, 23, 24, 25,  // tok 2 (rejected)
+                 30, 31, 32, 33, 34, 35}  // tok 3 (rejected)
+            };
+            const auto v4_k2 = ds41_filter_committed_async_promotes(v4_pend, v4_routes, /*verify_n=*/4, /*k=*/2, 6);
+            check(v4_k2.size() == 1 && v4_k2[0].expert_id == 8 && !v4_k2[0].defer_heat && v4_k2[0].empty_only,
+                  "filter_committed_async: verify(4)->commit(2) keeps only accepted-prefix experts and clears defer_heat");
+            const auto v4_k0 = ds41_filter_committed_async_promotes(v4_pend, v4_routes, /*verify_n=*/4, /*k=*/0, 6);
+            check(v4_k0.empty(), "filter_committed_async: verify(4)->commit(0) drops all speculative items");
+        }
+
+        // 16) ExpertHeatPolicy::decode_long_decay exact burst-decay pre-compensation.
+        {
+            using tqllm::ExpertHeatPolicy;
+            check(ExpertHeatPolicy::decode_long_decay(1, 3, 2) == ExpertHeatPolicy::kLongBurstDecay &&
+                      ExpertHeatPolicy::decode_long_decay(1, 6, 2) == ExpertHeatPolicy::kLongDecay &&
+                      ExpertHeatPolicy::decode_long_decay(1, 6, 3) == ExpertHeatPolicy::kLongBurstDecay &&
+                      ExpertHeatPolicy::decode_long_decay(4, 24, 16) == ExpertHeatPolicy::kLongDecay,
+                  "decode_long_decay: matches prepare_decode burst vs normal threshold");
+            // Simulate 3 single-token burst steps (top_k=3, missing={4,6} -> n_missing=2 >= burst=2 -> kLongBurstDecay=0.985):
+            // resident 3 credited on steps 0,1 (GPU prepare), CPU miss 5 credited via split pre-compensation on steps 0,1,2.
+            // Exact compensation gives long_h[5]/long_h[3] = 2.955225 / 1.955225 = 1.5115 > 1.50;
+            // uncompensated kLongDecay (0.998) drops long_h[5] to 2.91673 -> ratio 1.4918 < 1.50!
+            ExpertHeatPolicy pol_exact, pol_bug;
+            pol_exact.init(1, 8);
+            pol_bug.init(1, 8);
+            const std::vector<int> slot_ids = {0, 1, 2, 3};
+            const std::vector<uint64_t> slot_ages = {1, 2, 3, 4};
+            const std::vector<int> burst_missing = {4, 6};
+            std::vector<uint8_t> prot;
+            bool prob_lru = false;
+            for (int step = 0; step < 3; ++step) {
+                const float dl_ex = ExpertHeatPolicy::decode_long_decay(1, 3, burst_missing.size());
+                pol_exact.credit_decode_split(0, {5}, 1.0f / ExpertHeatPolicy::kShortDecay, 1.0f / dl_ex);
+                pol_bug.credit_decode_split(0, {5}, 1.0f / ExpertHeatPolicy::kShortDecay, 1.0f / ExpertHeatPolicy::kLongDecay);
+                pol_exact.prepare_decode(0, 4, slot_ids, slot_ages, burst_missing, prot, prob_lru, /*top_k=*/3, /*n_tokens=*/1);
+                pol_bug.prepare_decode(0, 4, slot_ids, slot_ages, burst_missing, prot, prob_lru, /*top_k=*/3, /*n_tokens=*/1);
+                const std::vector<int> gpu_e = (step < 2) ? std::vector<int>{3, 4, 6} : std::vector<int>{0, 4, 6};
+                pol_exact.credit_decode(0, gpu_e, 1.0f);
+                pol_bug.credit_decode(0, gpu_e, 1.0f);
+            }
+            const float r_exact = pol_exact.long_h[5] / pol_exact.long_h[3];
+            const float r_bug = pol_bug.long_h[5] / pol_bug.long_h[3];
+            check(std::fabs(pol_exact.long_h[5] - (0.985f * 0.985f + 0.985f + 1.0f)) < 1e-4f &&
+                      r_exact > 1.50f && r_bug < 1.50f,
+                  "decode_long_decay: burst-decay pre-compensation keeps exact long_h across 1.50x promotion threshold");
         }
     }
 }

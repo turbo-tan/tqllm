@@ -42,7 +42,8 @@ NCCL_SOCKET_IFNAME=eth0 tqserve --model MODEL.gguf --context 32768 --split layer
 NCCL_SOCKET_IFNAME=eth0 tqserve --model MODEL.gguf --context 32768 --split layer --tp-world 3 --tp-rank 0 --port 8080
 ```
 
-Every rank must run the same build with the same NCCL version (checked when they connect). Cards of one generation give
+Every rank must run the same build commit (checked when they connect). NCCL is selected automatically when every rank
+reports the same positive NCCL version; otherwise all ranks fall back to pinned host memory over TCP. Cards of one generation give
 exactly one card's text; cards of different generations (an RTX 3090 with an RTX 5060 Ti) give the same text run to run
 but not that of either card alone, because each generation's kernels round differently. Measured 11-19 over 1 GbE (RTX 3090
 + RTX 3090 [+ RTX 5060 Ti]), tqLLM results 20261119_nsplit: Qwen3.8-27B TQ_L plain 50.5 tok/s on one card, 52.6 on two,
@@ -92,12 +93,14 @@ split.
   `-DTQLLM_NCCL_DIR=...` (for example the pip package `nvidia-nccl-cu13`: `<venv>/lib/python3.12/site-packages/nvidia/nccl`).
   The Docker image includes it. Without NCCL (Windows, or a Linux build without it) the ranks pass data through pinned host
   memory over TCP instead: same results, a little slower per step (2x RTX 3090, Qwen3.8-27B TQ3_XS, decode: Linux
-  64.8-65.0 tok/s against 66.5 with NCCL; Windows about 2 ms per token, [Windows guide](windows.md#two-gpus)). Every rank must be the same kind of build (checked when they connect).
+  64.8-65.0 tok/s against 66.5 with NCCL; Windows about 2 ms per token, [Windows guide](windows.md#two-gpus)). Mixed
+  builds (for example an NCCL rank with a non-NCCL or different-NCCL rank) negotiate host-TCP automatically on connect.
 
 ## Two machines
 
 Each machine runs one rank against its own copy of the model file. `--tp-peer` is rank 0's address on the link between
-them (e.g. the 200 Gb ConnectX ports of two DGX Spark / GB10 boxes), and both machines must use the same NCCL version:
+them (e.g. the 200 Gb ConnectX ports of two DGX Spark / GB10 boxes); both machines use NCCL when they share the same
+NCCL version and fall back to host-TCP otherwise:
 
 ```
 # machine A (rank 0)
@@ -149,7 +152,8 @@ use `--split layer`.
   and 64K at four (`--np 4`); TQ_L at 262K stays all on the GPUs.
 - `--split-at N` moves the boundary (layers N and up on rank 1) when the cards differ in size.
 - Not yet with `--split layer`: `--kv-host`, `--kv-compact`, image input.
-- Built from source, multi-GPU needs NCCL: `-DTQLLM_NCCL_DIR=...`, else a system `libnccl-dev`, else the pip package
-  `nvidia-nccl-cu12` / `-cu13` of the active Python (the configure log says which: `NCCL: ...`). Every rank must run the
-  same build and NCCL version (checked when the ranks connect).
-  The Docker image includes it.
+- Built from source, multi-GPU uses NCCL when found (`-DTQLLM_NCCL_DIR=...`, else system `libnccl-dev`, else the pip
+  package `nvidia-nccl-cu12` / `-cu13` of the active Python; the configure log prints `NCCL: ...`). Every rank must run
+  the same build commit (checked when the ranks connect); NCCL is selected when every rank shares one NCCL version,
+  otherwise all ranks fall back to host-TCP automatically.
+  The Docker image includes NCCL.

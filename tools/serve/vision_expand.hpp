@@ -2,7 +2,7 @@
 // Server-wide vision encoder state, host-RAM LRU embedding cache (sized from post-load RAM or --vision-cache-mb), and prompt image expansion.
 #include "tqllm/model.hpp"
 #include "image_cache_key.hpp"
-#if TQLLM_WITH_CUDA
+#if TQLLM_WITH_CUDA || TQLLM_WITH_VISION
 #include <src/vision/vision.hpp>
 #include <src/vision/image_format.hpp>
 #include <cuda_runtime.h>
@@ -22,7 +22,7 @@ namespace tqserve {
 
 // Server-wide vision encoder (--mmproj); requests encode under the mutex (the encoder reuses its buffers).
 struct Vision {
-#if TQLLM_WITH_CUDA
+#if TQLLM_WITH_CUDA || TQLLM_WITH_VISION
     std::unique_ptr<tqllm::VisionEncoder> enc;
     cudaStream_t stream = nullptr;
 #endif
@@ -104,9 +104,9 @@ inline bool base64_decode(const std::string & in, size_t from, std::vector<uint8
 // image requests on its engine thread. nullptr: the encode takes what is free.
 inline std::string expand_image_urls(const std::vector<std::string> & urls, std::vector<uint32_t> & prompt,
                                      PreparedImages & images, tqllm::Model * room = nullptr) {
-#if !TQLLM_WITH_CUDA
+#if !(TQLLM_WITH_CUDA || TQLLM_WITH_VISION)
     (void) urls; (void) prompt; (void) images; (void) room;
-    return "image input needs a CUDA build of tqserve";
+    return "image input is not enabled in this build of tqserve";
 #else
     auto * v = vision();
     if (!v || !v->enc) return "this server has no vision encoder (start tqserve with --mmproj)";

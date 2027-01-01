@@ -544,7 +544,7 @@ void Qwen35Engine::alloc_seq_state() {
             throw std::runtime_error(std::string("--kv-store ") + kvs->name() + ": the attention kernels read flat KV only so far");
         int attn_layers = 0;  // --split layer: only this rank's attention layers get pool pages
         for (uint32_t l = lr_.lo; l < lr_.hi; ++l) attn_layers += cfg.full[l] ? 1 : 0;
-        kv_mem = make_cuda_kv_memory(stream);
+        kv_mem = make_kv_memory(stream);
         const int64_t host = std::min<int64_t>(std::max(0L, opt.kv_host), context_);
         // staged: the newest positions stay in a device window (>= 2048: a prefill chunk plus a verify block always
         // fit), old ones move to host and are copied back per layer; the single-token step path reads uncompressed
@@ -570,7 +570,7 @@ void Qwen35Engine::alloc_seq_state() {
         // staged (old KV in host memory) or device-resident (all KV on the GPU: old blocks compacted in place,
         // attention reads stand-ins + the exact positions after them)
         const bool cmp_dev = !host && nslots == 1;
-        cmp_fits = (kv_staged || cmp_dev) && opt.kv_compact > 0 && kvf->compact_ok();
+        const bool cmp_fits = (kv_staged || cmp_dev) && opt.kv_compact > 0 && kvf->compact_ok();
         kv_cmp = cmp_fits && (opt.kv_compact_idle || opt.kv_compact_turn);
         if (cmp_fits && !kv_cmp)
             std::fprintf(stderr, "tqllm: --kv-compact: no compaction between requests with --peer, so no memory is taken for it\n");

@@ -204,6 +204,12 @@ bool ds41_sparse_attn_mqa_tc_split(const float * q, const float * sinks, const v
                                    int nh, int D, int win, int ring_cap, int pos0, int max_topk,
                                    float scale, bool has_ckv, int split_k, cudaStream_t s, bool ckv_fp4 = false,
                                    bool swa_fp16 = false, const int * d_pos = nullptr, int T = 1);
+// sm_80+ cp.async 4-row packed MQA path for D == 512, T > 1; returns false on non-MMA devices to fall back to ds41_attn_mqa.cu.
+bool ds41_sparse_attn_mqa_pack4(const float * q, const float * sinks, const void * swa_ring, const void * ckv_cache,
+                                const int * topk_ids, const int * topk_counts, float * out,
+                                int nh, int D, int win, int ring_cap, int pos0, int max_topk,
+                                float scale, bool has_ckv, int T, cudaStream_t s, bool ckv_fp4 = false,
+                                bool swa_fp16 = false);
 
 // ---- ds41_dspark_kernels.cu / ds41_dspark_attn.cu ----
 enum class DsparkRowType : uint8_t { F32 = 0, F16 = 1, BF16 = 2 };

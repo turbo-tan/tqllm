@@ -7,6 +7,7 @@
 // (the engine's matvec_f32) returns exactly those bf16 values widened, at the codec seam and through the registry.
 // No llama-paw needed here (that bit-match lives in the porting notes).
 #include "int8_gemm.cuh"
+#include "debug.hpp"
 #include "device_caps.hpp"
 #include "window.hpp"
 #include "x3.cuh"
@@ -17,6 +18,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -198,6 +200,57 @@ int num_sms() {
         g_sms = v > 0 ? v : 82;
     }
     return g_sms;
+}
+
+// The weights a tile stands for, read by a plain bit-by-bit decoder on the host: weight t is the 16 bits that end at bit
+// (t + 1) * K of the tile's ring (words of 32 bits, high bit first), hashed, its four bytes summed. The kernels' tile before the
+// Hadamard steps must hold these 256 values. Sorted: where a weight sits in its tile is the reconstruct's part, equal for every K.
+void host_decode(const x3::X3Codec* c, int K) {
+    const int rows = 128, cols = 128, words32 = 8 * K;
+    std::vector<uint16_t> trellis(size_t(rows / 16) * (cols / 16) * c->words);
+    for (auto& v : trellis) v = uint16_t(lcg() >> 13);
+    std::vector<half> one(128, __float2half(1.f));
+    uint16_t* d_t = dev_up(trellis);
+    half *d_one = dev_up(one), *d_W = nullptr;
+    cudaMalloc(&d_W, size_t(rows) * cols * sizeof(half));
+    c->dequant(d_W, d_t, d_one, d_one, rows, cols, 0);
+    const std::vector<half> h = down(d_W, size_t(rows) * cols);
+    std::vector<float> W(h.size());
+    for (size_t i = 0; i < W.size(); ++i) W[i] = __half2float(h[i]);
+    for (int axis = 0; axis < 2; ++axis)  // H128 is its own inverse
+        for (int l = 0; l < 128; ++l)
+            for (int step = 1; step < 128; step *= 2)
+                for (int i = 0; i < 128; ++i)
+                    if (!(i & step)) {
+                        float& a = axis ? W[size_t(i) * 128 + l] : W[size_t(l) * 128 + i];
+                        float& b = axis ? W[size_t(i + step) * 128 + l] : W[size_t(l) * 128 + i + step];
+                        const float u = a, v = b;
+                        a = (u + v) * 0.70710678f;
+                        b = (u - v) * 0.70710678f;
+                    }
+    float worst = 0.f;
+    for (int kb = 0; kb < 8; ++kb)
+        for (int nb = 0; nb < 8; ++nb) {
+            const auto* ring = reinterpret_cast<const uint32_t*>(&trellis[size_t(kb * 8 + nb) * c->words]);
+            std::vector<float> want, got;
+            for (int t = 0; t < 256; ++t) {
+                uint32_t w = 0;
+                for (int b = 0; b < 16; ++b) {
+                    const int at = ((t + 1) * K - 16 + b + words32 * 32) % (words32 * 32);
+                    w = w << 1 | (ring[at / 32] >> (31 - at % 32) & 1u);
+                }
+                w *= 0x83DCD12Du;
+                want.push_back(float((w & 255) + (w >> 8 & 255) + (w >> 16 & 255) + (w >> 24)));
+                got.push_back(W[size_t(kb * 16 + t / 16) * 128 + nb * 16 + t % 16]);
+            }
+            std::sort(want.begin(), want.end());
+            std::sort(got.begin(), got.end());
+            // 0x1eee and 0xc931 as numbers: the codebook's step and offset (the sum starts at half 1024.0, one per unit)
+            for (int t = 0; t < 256; ++t)
+                worst = std::max(worst, std::fabs(got[t] - ((1024.f + want[t]) * 0.0067673f - 10.3828f)));
+        }
+    check(worst < 0.02f, std::string(c->name) + ": tile == host bit-by-bit decode (worst " + std::to_string(worst) + ")");
+    cudaFree(d_t); cudaFree(d_one); cudaFree(d_W);
 }
 
 // The window GEMV (gemv_window.cuh, the serving default): one part, n = 1..16. Column j must be
@@ -452,7 +505,8 @@ void test_row(const x3::X3Codec* c, int rows, int cols) {
 }
 
 // A dense two-part X3 tensor (unequal parts: not an expert bank) built in memory and loaded through the registry.
-Mat dense_x3(const WeightFormat* wf, const int* part_rows, int nparts, int cols) {
+// tensor_rows: the tensor's own row count when the record stores more (0: the same).
+Mat dense_x3(const WeightFormat* wf, const int* part_rows, int nparts, int cols, int tensor_rows = 0, std::vector<char>* keep = nullptr) {
     std::vector<char> raw;
     auto put = [&](const void* p, size_t n) { const char* b = static_cast<const char*>(p); raw.insert(raw.end(), b, b + n); };
     for (int p = 0; p < nparts; ++p) {
@@ -469,7 +523,83 @@ Mat dense_x3(const WeightFormat* wf, const int* part_rows, int nparts, int cols)
     };
     int rows = 0;
     for (int p = 0; p < nparts; ++p) rows += part_rows[p];
-    return wf->load(raw, rows, cols, up, 0);
+    if (keep) *keep = raw;
+    return wf->load(raw, tensor_rows ? tensor_rows : rows, cols, up, 0);
+}
+
+// A head stored with its rows rounded up to 128 (Muse: 202,048 tokens in 202,112 rows): every output holds the first rows of
+// the full matrix, bit for bit, and nothing is written past them.
+void format_padded_rows() {
+    const WeightFormat* wf = weight_format(GGML_X3);
+    if (!wf) return;
+    const int cols = 256, stored = 384, rows = 320, guard = 128;
+    std::vector<char> raw;
+    const Mat full = dense_x3(wf, &stored, 1, cols, 0, &raw);
+    Upload up = [](const void* h, size_t bytes) -> const void* {
+        void* d = nullptr;
+        if (cudaMalloc(&d, bytes) != cudaSuccess) return nullptr;
+        cudaMemcpy(d, h, bytes, cudaMemcpyHostToDevice);
+        return d;
+    };
+    Mat m;
+    try { m = wf->load(raw, rows, cols, up, 0); } catch (const std::runtime_error& e) {
+        check(false, std::string("x3 loads a matrix stored with extra rows (") + e.what() + ")");
+        return;
+    }
+    check(m.rows == rows, "x3 padded matrix keeps the tensor's row count");
+    for (const int bad : {256, 384 + 64}) {
+        bool threw = false;
+        try { wf->load(raw, bad, cols, up, 0); } catch (const std::runtime_error&) { threw = true; }
+        check(threw, "x3 refuses " + std::to_string(bad) + " rows for a record of 384");
+    }
+    for (int n : {1, 3, wf->max_matvec_cols()}) {
+        std::vector<half> x(size_t(n) * cols);
+        for (auto& v : x) v = __float2half(rnd());
+        half* d_x = dev_up(x);
+        const auto run = [&](const Mat& w, bool f32) {
+            const size_t e = f32 ? 4 : 2, total = size_t(n) * w.rows + guard;
+            char* y = nullptr;
+            cudaMalloc(&y, total * e);
+            cudaMemset(y, 0x5c, total * e);
+            if (f32) wf->matvec_f32(w, d_x, reinterpret_cast<float*>(y), n, 0);
+            else wf->matvec(w, d_x, reinterpret_cast<__nv_bfloat16*>(y), n, 0);
+            std::vector<char> h = down(y, total * e);
+            cudaFree(y);
+            return h;
+        };
+        for (const bool f32 : {false, true}) {
+            const size_t e = f32 ? 4 : 2;
+            const std::vector<char> a = run(full, f32), b = run(m, f32);
+            bool eq = true, clean = true;
+            for (int j = 0; j < n; ++j) eq &= std::memcmp(&a[size_t(j) * stored * e], &b[size_t(j) * rows * e], rows * e) == 0;
+            for (size_t i = size_t(n) * rows * e; i < b.size(); ++i) clean &= b[i] == 0x5c;
+            check(eq, std::string("x3 padded ") + (f32 ? "matvec_f32" : "matvec") + " == the full matrix's first rows, n=" + std::to_string(n));
+            check(clean, std::string("x3 padded ") + (f32 ? "matvec_f32" : "matvec") + " writes nothing past the last row, n=" + std::to_string(n));
+        }
+        cudaFree(d_x);
+    }
+    const auto weights = [&](const Mat& w, int row0, int nrows, bool range) {
+        const size_t bytes = size_t(nrows + guard) * cols * 2;
+        half* o = nullptr;
+        cudaMalloc(&o, bytes);
+        cudaMemset(o, 0x5c, bytes);
+        if (range) check(wf->dequant_rows_h(w, o, row0, nrows, 0), "x3 dequant_rows_h takes rows " + std::to_string(row0) + "+" + std::to_string(nrows));
+        else wf->dequant_h(w, o, 0);
+        std::vector<char> h = down(reinterpret_cast<char*>(o), bytes);
+        cudaFree(o);
+        return h;
+    };
+    const std::vector<char> W = weights(full, 0, stored, false);
+    const size_t rb = size_t(cols) * 2;
+    const auto same = [&](const std::vector<char>& got, int row0, int nrows) {
+        bool ok = std::memcmp(got.data(), &W[size_t(row0) * rb], size_t(nrows) * rb) == 0;
+        for (size_t i = size_t(nrows) * rb; i < got.size(); ++i) ok &= got[i] == 0x5c;
+        return ok;
+    };
+    check(same(weights(m, 0, rows, false), 0, rows), "x3 padded dequant_h == the full matrix's first rows, nothing past them");
+    check(same(weights(m, 128, 128, true), 128, 128), "x3 padded dequant_rows_h, a whole tile");
+    check(same(weights(m, 128, 192, true), 128, 192), "x3 padded dequant_rows_h, up to the last row");
+    check(same(weights(m, 256, 64, true), 256, 64), "x3 padded dequant_rows_h, only the last rows");
 }
 
 // The format seam the engine calls: a dense X3 matrix loaded through the weight-format registry must answer
@@ -507,7 +637,10 @@ void format_matvec_f32() {
             const std::vector<__nv_bfloat16> y = down(d_y, size_t(n) * rows);
             const std::vector<float> yf = down(d_yf, size_t(n) * rows);
             bool eq = true;
-            for (size_t i = 0; i < y.size() && eq; ++i) eq = yf[i] == __bfloat162float(y[i]);
+            // the window kernel stores the BF16 value as FP32; the x3v path keeps the FP32 sum the BF16 one is rounded from
+            const bool rounded = !tqllm::debug_on("x3v");
+            for (size_t i = 0; i < y.size() && eq; ++i)
+                eq = rounded ? yf[i] == __bfloat162float(y[i]) : __bfloat162float(__float2bfloat16(yf[i])) == __bfloat162float(y[i]);
             check(eq, "x3 matvec_f32 == f32(matvec) bit for bit, n=" + std::to_string(n));
         }
         cudaFree(d_x); cudaFree(d_y); cudaFree(d_yf);
@@ -554,15 +687,18 @@ int main() {
     int count = 0;
     const x3::X3Codec* table = x3::x3_codec_table(count);
     check(count >= 10, "codec table has the mul1 K rows (K1.0..K6.0) + testscalar");
-    bool has_k5 = false, has_k6 = false;
+    bool has_k5 = false, has_k6 = false, has_k8 = false;
     for (int i = 0; i < count; ++i) {
         if (table[i].words == 80) has_k5 = true;   // 16*K uint16 per tile: K = 5
         if (table[i].words == 96) has_k6 = true;   // K = 6
+        if (table[i].id == X3_CODEC_MUL1 && table[i].words == 128) has_k8 = true;   // K = 8: an output head
     }
     check(has_k5, "codec table has mul1 K5.0 (80 uint16 per 16x16 tile)");
     check(has_k6, "codec table has mul1 K6.0 (96 uint16 per 16x16 tile)");
+    check(has_k8, "codec table has mul1 K8.0 (128 uint16 per 16x16 tile)");
     for (int i = 0; i < count; ++i) {
         test_row(&table[i], 256, 256);
+        if (table[i].id == X3_CODEC_MUL1 && table[i].words % 16 == 0) host_decode(&table[i], int(table[i].words) / 16);
         rows_identity(&table[i], 256, 384, 392);
         rows_identity(&table[i], 384, 256, 256);
         rows_range_identity(&table[i], 384, 256);
@@ -579,6 +715,7 @@ int main() {
     }
     format_matvec_f32();
     format_dequant_rows_h();
+    format_padded_rows();
     if (g_ok) std::printf("x3_format: OK\n");
     return g_ok ? 0 : 1;
 }

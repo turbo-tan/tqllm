@@ -1518,7 +1518,7 @@ void test_dspark_end_to_end_parity(const std::string &iq_path) {
         cudaStream_t st = nullptr;
         if (cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) != cudaSuccess)
             throw std::runtime_error("test_dspark: cudaStreamCreateWithFlags failed");
-        auto kv_mem = make_cuda_kv_memory(st);
+        auto kv_mem = make_kv_memory(st);
         const auto & head_t = g.tensors.at("output.weight");
         const auto head_raw = g.read(head_t);
         std::vector<float> head_f32(size_t(cfg.vocab) * size_t(cfg.hidden));

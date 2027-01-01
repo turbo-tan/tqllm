@@ -5,8 +5,10 @@
 //  - expert_matvec agrees with a double oracle (rotated FP16 inputs) and the plain-basis double product within FP error;
 //  - dedup, grouped (prefill) and the plain matvec give the bits of expert_matvec per column; invalid ids give NaN;
 //  - the same for FNT-kX (types 338-341: the 5 blocks of each 640-group mixed by a 5-point Hartley transform);
-//  - the same for 512-weight groups (types 334-337, 342 for k = 8, 343 / 344 for k = 2 / 3: a scale per 4 blocks; Qwen4 MoE rows of 2048 and 512).
+//  - the same for 512-weight groups (types 334-337, 342 for k = 8, 343 / 344 for k = 2 / 3: a scale per 4 blocks; Qwen4 MoE rows of 2048 and 512);
+//  - the same for 768-weight groups (types 380-386: a scale per 6 blocks; NemoChonk's up matrices, 4096 rows of 768).
 // Each run prints an FNV-1a hash of every kernel output, so the 640-group bits can be compared across builds.
+#include "common.cuh"
 #include "weight_format.hpp"
 #include "device_caps.hpp"
 #include "gguf.hpp"
@@ -88,7 +90,7 @@ static void mix5(float * v) {  // v [5][128] in place
     std::memcpy(v, o, sizeof(o));
 }
 static void rot_group(const __half * x, __half * o, bool mix, int nb = 5) {  // one group of an input row in the kernels' basis, FP16
-    float v[640];
+    float v[768];
     for (int b = 0; b < nb; ++b) rot_f(x + b * 128, v + b * 128);
     if (mix) mix5(v);
     for (int i = 0; i < nb * 128; ++i) o[i] = __float2half_rn(v[i]);
@@ -106,10 +108,10 @@ __global__ static void ref_swiglu_bf16_h_k(const __nv_bfloat16 * g, const __nv_b
 
 // kb 8: TQT routed experts (type 306 through expert_weight_format: the plain-basis view of the dense TQT layout, G = 128)
 static void run(int kb, int rows, int cols, int n, bool per_expert, bool mix = false, int G = 640) {
-    const bool tqt = kb == 8 && G != 512;  // kb 8 with G 512 is FNT8 (type 342)
+    const bool tqt = kb == 8 && G == 640;  // kb 8 with G 512 or 768 is FNT8 (types 342, 386)
     if (tqt) G = 128;
     const int experts = 3, topk = 2, nb = G / 128;
-    const uint32_t type = tqt ? uint32_t(GGML_TQT) : kb < 4 ? (G == 512 ? GGML_FNT2G512 : GGML_FNT2) + uint32_t(kb - 2)
+    const uint32_t type = tqt ? uint32_t(GGML_TQT) : G == 768 ? GGML_FNT2G768 + uint32_t(kb - 2) : kb < 4 ? (G == 512 ? GGML_FNT2G512 : GGML_FNT2) + uint32_t(kb - 2)
                         : G == 512 && kb == 8 ? uint32_t(GGML_FNT8G512) : (mix ? GGML_FNT4X : G == 512 ? GGML_FNT4G512 : GGML_FNT4) + uint32_t(kb - 4);
     const auto * fmt = expert_weight_format(type);
     require(fmt && fmt->has_expert_matvec() && fmt->has_expert_dedup() && fmt->basis() == Basis::Plain, "FNT format missing");
@@ -380,8 +382,45 @@ static void run(int kb, int rows, int cols, int n, bool per_expert, bool mix = f
                 rows, cols, n, int(per_expert), worst, worst_plain, (unsigned long long)hash);
 }
 
+// The prompt kernels of 768-weight groups on a GPU whose limit is exactly what they need: the staged inputs (48 KB rotated,
+// 48.5 KB plain) plus their own 256 bytes of token lists. One byte less is refused by name. Runs before any other launch of
+// these kernels: the opt-in is kept per kernel.
+static void smem_edge_768() {
+    if (!tqllm::has_mma_m16n8()) return;
+    const uint32_t type = GGML_FNT2G768 + 2;
+    const auto * fmt = expert_weight_format(type);
+    const int rows = 128, cols = 768;
+    std::vector<const void *> owned;
+    auto up = [&](const void * h, size_t bytes) -> const void * {
+        void * d = nullptr; check(cudaMalloc(&d, bytes)); check(cudaMemcpy(d, h, bytes, cudaMemcpyHostToDevice)); owned.push_back(d); return d;
+    };
+    const Mat m = fmt->load(std::vector<char>(size_t(rows) * (2 + 6 * 8 * 4), 0), rows, cols, up, nullptr);
+    Dev<__half> x(cols), ax(rows); x.put(std::vector<__half>(cols, __float2half_rn(1.f)));
+    Dev<__nv_bfloat16> y(rows);
+    Dev<int> counts(1), groups(1); counts.put({1}); groups.put({0});
+    struct Limit { size_t & v = tqllm_dev::smem_optin_override(); ~Limit() { v = 0; } } limit;
+    auto edge = [&](const char * name, size_t need, auto && launch) {
+        for (size_t bytes : {need - 1, need}) {
+            limit.v = bytes;
+            bool named = false;
+            try { launch(); } catch (const std::runtime_error &) { named = true; }
+            const cudaError_t e = cudaGetLastError();
+            check(cudaDeviceSynchronize());
+            if (named != (bytes < need) || e != cudaSuccess)
+                throw std::runtime_error(std::string(name) + " with a limit of " + std::to_string(bytes) + " bytes: " +
+                                         (named ? "refused" : cudaGetErrorString(e)));
+        }
+    };
+    edge("768 rotated GEMM", 49408, [&] { fmt->expert_gemm_rot(m, x.p, y.p, rows, counts.p, groups.p, 1, 1, 1, false, nullptr); });
+    edge("768 gate+up GEMM", 49408, [&] { fmt->expert_gemm_gateup_rot(m, m, x.p, ax.p, rows, counts.p, groups.p, 1, 1, 1, nullptr); });
+    edge("768 plain GEMM", 49920, [&] { fmt->expert_gemm(m, x.p, y.p, rows, counts.p, groups.p, 1, 1, 1, false, nullptr); });
+    for (auto * p : owned) cudaFree(const_cast<void *>(p));
+    std::printf("768-weight groups at the shared memory limit: ok\n");
+}
+
 int main() {
     try {
+        smem_edge_768();
         for (int kb = 2; kb <= 7; ++kb) {
             run(kb, 70, 2560, 3, false);
             run(kb, 130, 640, 2, true);
@@ -413,6 +452,13 @@ int main() {
         }
         run(8, 512, 2048, 60, false, false, 512);  // k = 8: > 32-token prefill chunks, split path
         run(8, 2048, 512, 40, true, false, 512);
+        for (int kb = 2; kb <= 8; ++kb) {  // 768-weight groups: one group a row (one k-part), then two and four (2 and 4 k-parts)
+            run(kb, 130, 768, 2, true, false, 768);
+            run(kb, 70, 1536, 3, false, false, 768);
+            run(kb, 40, 3072, 3, false, false, 768);
+            run(kb, 4096, 768, 1, false, false, 768);
+            run(kb, 640, 768, 60, false, false, 768);  // > 32 tokens per expert: 48 KB of staged inputs a block
+        }
         // TQT experts (type 306, kb 8, a scale per 128): Qwen4-35B-A3B shapes, then 5 and 20 blocks (Flash-Next widths)
         run(8, 70, 2048, 3, false);
         run(8, 70, 2048, 5, false);

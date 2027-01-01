@@ -31,6 +31,40 @@ size_t elements(const GgufTensor & t) {
 
 }  // namespace
 
+bool nemochonk_can_dense_requant() {
+    return has_bf16() && weight_format(1020u) != nullptr;
+}
+
+bool nemochonk_can_fp8_requant() {
+    return has_bf16() && weight_format(GGML_MXFP8) != nullptr;
+}
+
+bool nemochonk_can_nvfp4_requant() {
+    return has_bf16() && weight_format(1018u) != nullptr;
+}
+
+void nemochonk_require_dense_quant_caps(NemoChonkDenseQuant dq) {
+    const bool has_q8e = nemochonk_can_dense_requant();
+    const bool has_fp8 = nemochonk_can_fp8_requant();
+    const bool has_nvfp4 = nemochonk_can_nvfp4_requant();
+    if (!nemochonk_dense_quant_supported(dq, has_q8e, has_fp8, has_nvfp4)) {
+        if (dq == NemoChonkDenseQuant::Q8_0) {
+            throw std::invalid_argument(
+                "NemoChonk: --dense-quant q8_0 requires Q8E dense requantization (use --dense-quant off)");
+        }
+        if (dq == NemoChonkDenseQuant::Fp8) {
+            throw std::invalid_argument(
+                has_q8e
+                    ? "NemoChonk: --dense-quant fp8 requires MXFP8 dense requantization (use --dense-quant off or q8_0)"
+                    : "NemoChonk: --dense-quant fp8 requires MXFP8 dense requantization (use --dense-quant off)");
+        }
+        throw std::invalid_argument(
+            has_q8e
+                ? "NemoChonk: --dense-quant nvfp4 requires NVF4 dense requantization (use --dense-quant off or q8_0)"
+                : "NemoChonk: --dense-quant nvfp4 requires NVF4 dense requantization (use --dense-quant off)");
+    }
+}
+
 void nemochonk_check(cudaError_t status, const char * what) {
     if (status != cudaSuccess)
         throw std::runtime_error(std::string("nemochonk: ") + what + ": " + cudaGetErrorString(status));
@@ -193,15 +227,50 @@ void NemoChonkCuda::synchronize_blocking(const char * what) {
     check_expert_slots();
 }
 
+static int resolve_and_log_chunk(uint32_t ctx, int chunk_override, int hidden, int top_k) {
+    const int def_chunk = nemochonk_default_chunk(hidden);
+    bool chunk_clamped = false;
+    const int eff_chunk = nemochonk_resolve_chunk(chunk_override, def_chunk, top_k, &chunk_clamped);
+    const int final_chunk = int(std::min<uint32_t>(ctx, uint32_t(eff_chunk)));
+    if (chunk_clamped && ctx > 0) {
+        if (chunk_override > 0) {
+            if (final_chunk < eff_chunk) {
+                std::fprintf(stderr,
+                             "nemochonk: --nemochonk-chunk %d clamped to %d (gather rows = chunk x top-k %d must stay <= %d), capped at ctx -> %d\n",
+                             chunk_override, eff_chunk, std::max(1, top_k), kNemoChonkGatherGridMaxY, final_chunk);
+            } else {
+                std::fprintf(stderr,
+                             "nemochonk: --nemochonk-chunk %d clamped to %d (gather rows = chunk x top-k %d must stay <= %d)\n",
+                             chunk_override, eff_chunk, std::max(1, top_k), kNemoChonkGatherGridMaxY);
+            }
+        } else {
+            if (final_chunk < eff_chunk) {
+                std::fprintf(stderr,
+                             "nemochonk: default prefill chunk %d clamped to %d (gather rows = chunk x top-k %d must stay <= %d), capped at ctx -> %d\n",
+                             def_chunk, eff_chunk, std::max(1, top_k), kNemoChonkGatherGridMaxY, final_chunk);
+            } else {
+                std::fprintf(stderr,
+                             "nemochonk: default prefill chunk %d clamped to %d (gather rows = chunk x top-k %d must stay <= %d)\n",
+                             def_chunk, eff_chunk, std::max(1, top_k), kNemoChonkGatherGridMaxY);
+            }
+        }
+    }
+    return final_chunk;
+}
+
 NemoChonkCuda::NemoChonkCuda(const GgufFile & g, NemoChonkConfig config, uint32_t ctx, LayerRange range,
                              std::shared_ptr<TpComm> comm, size_t expert_budget, size_t keep_free,
                              size_t * planned_experts, size_t shared_host_avail, bool enable_mtp,
                              bool prompt_cache, int prefill_int8,
                              NemoChonkDenseQuant dense_quant,
-                             SplitFitHint * fit_hint)
+                             SplitFitHint * fit_hint,
+                             int chunk_override, int super_max_override)
     : cfg(std::move(config)), capacity(ctx), lo(int(range.lo)), hi(int(range.hi)),
-      tp(std::move(comm)), chunk(int(std::min<uint32_t>(ctx, uint32_t(nemochonk_default_chunk(cfg.hidden))))),
-      pf_chunk(chunk), mtp_enabled(enable_mtp), prompt_cache_on(prompt_cache),
+      tp(std::move(comm)),
+      chunk(resolve_and_log_chunk(ctx, chunk_override, cfg.hidden, cfg.n_expert_used)),
+      pf_chunk(chunk),
+      super_max_win(nemochonk_resolve_super_max(super_max_override, kNemoChonkSuperMaxPartialRam)),
+      mtp_enabled(enable_mtp), prompt_cache_on(prompt_cache),
       prefill_int8_opt(prefill_int8), dense_quant_mode(dense_quant),
       copy_idx(SuffixCopyOptions{4, enable_mtp ? 20 : 4, 64, 64}) {
     if (ctx == 0 || ctx > uint32_t(std::numeric_limits<int>::max() / 2))
@@ -210,7 +279,8 @@ NemoChonkCuda::NemoChonkCuda(const GgufFile & g, NemoChonkConfig config, uint32_
         throw std::invalid_argument("nemochonk: invalid layer range");
     if (mtp_enabled && !cfg.has_mtp)
         throw std::invalid_argument("nemochonk: --mtp requested but checkpoint has no MTP head");
-    require_mma("NemoChonk (CUDA engine)");
+    require_bf16("NemoChonk");
+    nemochonk_require_dense_quant_caps(dense_quant_mode);
     if (cudaGetDevice(&owner_dev) != cudaSuccess) {
         (void)cudaGetLastError();
         owner_dev = 0;
@@ -316,6 +386,7 @@ NemoChonkCuda::~NemoChonkCuda() {
     dsa_ik_kv.reset();
     kv_memory.reset();
     i8_gemm.reset();
+    fp8_gemm.reset();
     blas.reset();
     for (auto & f : x3_dedup_up) f = CopyFence{};
     for (auto & f : lot_slots_up) f = CopyFence{};
@@ -986,7 +1057,7 @@ void NemoChonkCuda::allocate_state() {
     // On VMM-capable GPUs with capacity > 16K, reserve full contiguous VA and map 16K initially so
     // short/medium prompts devote the spare VRAM (~5.2 GiB at 400K) to MoE expert banks.
     if (!attn_caches.empty()) {
-        kv_memory = make_cuda_kv_memory(s());
+        kv_memory = make_kv_memory(s());
         const int n_attn = int(attn_caches.size());
         const size_t kv_row_b = size_t(cfg.head_dim) * sizeof(__nv_bfloat16);
         const size_t ik_row_b = size_t(cfg.idx_head_dim) * sizeof(__nv_bfloat16);

@@ -13,8 +13,13 @@ namespace tqserve {
 class MonitorServer {
 public:
     MonitorServer(Monitor & monitor, const std::string & host, uint16_t port,
-                  std::string key, std::string pci = {}, uint16_t inference_port = 0, bool listen = true)
-        : monitor_(monitor), key_(std::move(key)), pci_(std::move(pci)), inference_host_(host == "0.0.0.0" ? "127.0.0.1" : host), inference_port_(inference_port), standalone_(listen) {
+                  std::string key, std::vector<MonitorHost::DeviceTarget> targets = {},
+                  uint16_t inference_port = 0, bool listen = true, std::string device_name = {},
+                  std::string primary_bus = {})
+        : monitor_(monitor), key_(std::move(key)), device_name_(std::move(device_name)),
+          primary_bus_(std::move(primary_bus)),
+          inference_host_(host == "0.0.0.0" ? "127.0.0.1" : host), targets_(std::move(targets)),
+          inference_port_(inference_port), standalone_(listen) {
         if (listen) {
         socket_ = tqnet::socket(AF_INET, SOCK_STREAM, 0);
         if (socket_ < 0) throw std::runtime_error("monitor socket failed");
@@ -178,7 +183,7 @@ private:
         chat_active_ = false;
     }
     void run() {
-        MonitorHost collector(pci_);
+        MonitorHost collector(targets_, primary_bus_, device_name_);
         const auto hardware_interval = std::chrono::seconds(3);
         auto sampled = std::chrono::steady_clock::now() - hardware_interval;
         while (!stop_) {
@@ -195,7 +200,8 @@ private:
         }
     }
     Monitor & monitor_;
-    std::string key_, pci_, inference_host_;
+    std::string key_, device_name_, primary_bus_, inference_host_;
+    std::vector<MonitorHost::DeviceTarget> targets_;
     uint16_t inference_port_ = 0;
     const bool standalone_ = true;
     std::mutex chat_mutex_, request_mutex_;
