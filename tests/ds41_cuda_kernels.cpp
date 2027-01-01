@@ -8,6 +8,7 @@
 #include "graph_capture.hpp"
 #include "moe_common.cuh"
 #include "moe_kernels.cuh"
+#include "mxfp4_expert_opt_tests.hpp"
 #include "quant_kernels.cuh"
 #include "u4h_grouped_f32.hpp"
 #include "weight_format.hpp"
@@ -1774,6 +1775,8 @@ void test_dspark_kernels() {
             check(cudaMemcpy(r8b.data(), p_r8b, r8b.size() * 2, cudaMemcpyDeviceToHost));
             if (y8a != r8a || y8b != r8b)
                 throw std::runtime_error("MXFP4 8-col dedup2 differs from expert_matvec");
+
+            mxfp4_expert_opt_test::run_mxfp4_expert_opt_tests(rng);
 
             // Grouped MXFP4 expert_gemm (WMMA TC) parity vs FP32 reference: both shared & per_expert, plus multi-tile (>64).
             {
