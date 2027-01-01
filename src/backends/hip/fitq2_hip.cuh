@@ -645,15 +645,16 @@ __device__ __forceinline__ void v2_decode_reduce_store(
     }
 }
 
-// Decode / small-batch Block-128 sudot4 kernel for all 15 packed codes (fq0p5..fq6).
-// 128 threads = (4 / KW) row-tiles (16 rows each) x KW K-warps per CTA (KW in {2, 4});
-// each K-warp walks b = b0 + kp; b < b1; b += KW. Short-K splits (nb <= 10 * splits) use KW=2 (2 row-tiles/CTA)
-// to reduce K-warp imbalance and halve LDS reduction overhead; longer splits use KW=4 (1 row-tile/CTA).
+// Decode / small-batch (tokens in {1, 2, 3}) Block-128 sudot4 kernel for all 15 packed codes (fq0p5..fq6).
+// 128 threads = (4 / KW) row-tiles (16 rows each) x KW K-warps per CTA (KW in {2, 4}); each K-warp walks
+// b = b0 + kp; b < b1; b += KW and loads activations directly via __ldg (zero activation LDS, zero K-loop
+// barriers, exact compile-time MaxTok == tokens since launch_v2_decode_code only calls this for tokens <= 3).
 // Bit-identical across tokens 1..8 (KW depends only on cols and splits, never on tokens).
 template<int Code, int MaxTok, int KW>
 __global__ void __launch_bounds__(128) fitq2_decode_k(
-    V2DenseSlices slices, int rows, int cols, A8Act act, int tokens,
+    V2DenseSlices slices, int rows, int cols, A8Act act,
     float * __restrict__ accum, void * __restrict__ out, A8OutMode mode) {
+    static_assert(MaxTok >= 1 && MaxTok <= 3, "fitq2_decode_k: MaxTok must be 1, 2, or 3");
     static_assert(KW == 2 || KW == 4, "fitq2_decode_k: KW must be 2 or 4");
     constexpr int RT = 4 / KW;
     const uint32_t lane = uint32_t(threadIdx.x) & 31u;
@@ -666,9 +667,7 @@ __global__ void __launch_bounds__(128) fitq2_decode_k(
     const int grp = (groups > 1) ? int(blockIdx.y) : 0;
     const uint32_t row_tile = blockIdx.x * uint32_t(RT) + rt_local;
     const int row0 = int(row_tile << 4);
-    const int token0 = (groups > 1) ? 0 : int(blockIdx.y * 8u);
-    const int n_tok = min(MaxTok, tokens - token0);
-    const int act_base = (groups > 1) ? (grp * tokens) : token0;
+    const int act_base = grp * MaxTok;
     const int nb = cols >> 7;
     const int words = cols >> 2;
     const bool fused = (accum == nullptr);
@@ -686,98 +685,47 @@ __global__ void __launch_bounds__(128) fitq2_decode_k(
     const uint32_t nt = uint32_t(rows) >> 4;
     const size_t k_tile_stride = size_t(nt) * tw;
     const uint32_t * w_base = static_cast<const uint32_t *>(slices.p.ptr[grp]);
-    const auto * x_tok0 = reinterpret_cast<const uint32_t *>(act.q) + size_t(act_base) * size_t(words);
+    const auto * x_base = reinterpret_cast<const uint32_t *>(act.q) + size_t(act_base) * size_t(words) + t;
     const WarpTileDecoder<Code> dec(lane);
 
     __shared__ float red[RT][KW][MaxTok][16];
-    if constexpr (MaxTok == 1) {
-        const uint32_t * x_base = x_tok0 + t;
-        float acc_lo = 0.f, acc_hi = 0.f;
-        for (int b = b0 + int(kp); b < b1; b += KW) {
-            int d_lo = 0, d_hi = 0;
-            const uint32_t * tile0 = w_base + (size_t(uint32_t(b) << 3) * nt + row_tile) * tw;
-            const size_t xb_off = size_t(b << 5);
+    float acc_lo[MaxTok] = {}, acc_hi[MaxTok] = {};
+    for (int b = b0 + int(kp); b < b1; b += KW) {
+        int d_lo[MaxTok] = {}, d_hi[MaxTok] = {};
+        const uint32_t * tile0 = w_base + (size_t(uint32_t(b) << 3) * nt + row_tile) * tw;
+        const size_t xb_off = size_t(b << 5);
 #pragma unroll 1
-            for (int s = 0; s < 4; ++s) {
-                uint32_t a0, a1, a2, a3;
-                dec.template decode_tile_pair<kXor, kBias>(tile0, tile0 + k_tile_stride, lane, a0, a1, a2, a3);
-                tile0 += 2u * k_tile_stride;
-                const uint32_t * xr = x_base + xb_off + size_t(s << 3);
-                v2_dp4a_pair(a0, a1, a2, a3, __ldg(xr), __ldg(xr + 4u), d_lo, d_hi);
+        for (int s = 0; s < 4; ++s) {
+            uint32_t a0, a1, a2, a3;
+            dec.template decode_tile_pair<kXor, kBias>(tile0, tile0 + k_tile_stride, lane, a0, a1, a2, a3);
+            tile0 += 2u * k_tile_stride;
+            const uint32_t * xr = x_base + xb_off + size_t(s << 3);
+#pragma unroll
+            for (int c = 0; c < MaxTok; ++c) {
+                const uint32_t * xrc = xr + size_t(c) * size_t(words);
+                v2_dp4a_pair(a0, a1, a2, a3, __ldg(xrc), __ldg(xrc + 4u), d_lo[c], d_hi[c]);
             }
-            v2_reduce4_pair(d_lo, d_hi);
+        }
+#pragma unroll
+        for (int c = 0; c < MaxTok; ++c) {
+            v2_reduce4_pair(d_lo[c], d_hi[c]);
             if (t == 0u) {
-                const size_t idx = size_t(act_base) * size_t(nb) + size_t(b);
-                v2_fold_block128_pair<kHasCentre>(acc_lo, acc_hi, d_lo, d_hi, kCentreShift,
+                const size_t idx = size_t(act_base + c) * size_t(nb) + size_t(b);
+                v2_fold_block128_pair<kHasCentre>(acc_lo[c], acc_hi[c], d_lo[c], d_hi[c], kCentreShift,
                                                  __ldg(act.amax + idx), kHasCentre ? __ldg(act.sum + idx) : 0);
             }
         }
-        if (t == 0u) {
-            red[rt_local][kp][0][g] = acc_lo;
-            red[rt_local][kp][0][g + 8u] = acc_hi;
-        }
-    } else {
-        // Multi-token path: burst-load each token's 128B block once per Block-128 into warp-private
-        // permuted LDS (8x fewer VMEM activation load instructions, paired ds_load_b64, zero CTA barriers).
-        __shared__ V2WarpSxBlock sx[4][MaxTok];
-        const uint32_t * x_base = x_tok0 + lane;
-        const uint32_t sx_wr = V2WarpSxBlock::write_idx(lane);
-        float acc_lo[MaxTok] = {}, acc_hi[MaxTok] = {};
-        for (int b = b0 + int(kp); b < b1; b += KW) {
-            const uint32_t * xb = x_base + size_t(b << 5);
-            uint32_t xv[MaxTok];
+    }
+    if (t == 0u) {
 #pragma unroll
-            for (int c = 0; c < MaxTok; ++c) {
-                if (c >= n_tok) break;
-                xv[c] = __ldg(xb + size_t(c) * size_t(words));
-            }
-#pragma unroll
-            for (int c = 0; c < MaxTok; ++c) {
-                if (c >= n_tok) break;
-                sx[wid][c].w[sx_wr] = xv[c];
-            }
-            tqllm_hip::wmma::wave_lds_barrier();
-
-            int d_lo[MaxTok] = {}, d_hi[MaxTok] = {};
-            const uint32_t * tile0 = w_base + (size_t(uint32_t(b) << 3) * nt + row_tile) * tw;
-#pragma unroll 1
-            for (int s = 0; s < 4; ++s) {
-                uint32_t a0, a1, a2, a3;
-                dec.template decode_tile_pair<kXor, kBias>(tile0, tile0 + k_tile_stride, lane, a0, a1, a2, a3);
-                tile0 += 2u * k_tile_stride;
-                const uint32_t s_off = uint32_t(s << 3) + (t << 1);
-#pragma unroll
-                for (int c = 0; c < MaxTok; ++c) {
-                    if (c >= n_tok) break;
-                    const uint2 x01 = sx[wid][c].load_pair(s_off);
-                    v2_dp4a_pair(a0, a1, a2, a3, x01.x, x01.y, d_lo[c], d_hi[c]);
-                }
-            }
-            tqllm_hip::wmma::wave_lds_barrier();
-
-#pragma unroll
-            for (int c = 0; c < MaxTok; ++c) {
-                if (c >= n_tok) break;
-                v2_reduce4_pair(d_lo[c], d_hi[c]);
-                if (t == 0u) {
-                    const size_t idx = size_t(act_base + c) * size_t(nb) + size_t(b);
-                    v2_fold_block128_pair<kHasCentre>(acc_lo[c], acc_hi[c], d_lo[c], d_hi[c], kCentreShift,
-                                                     __ldg(act.amax + idx), kHasCentre ? __ldg(act.sum + idx) : 0);
-                }
-            }
-        }
-        if (t == 0u) {
-#pragma unroll
-            for (int c = 0; c < MaxTok; ++c) {
-                if (c >= n_tok) break;
-                red[rt_local][kp][c][g] = acc_lo[c];
-                red[rt_local][kp][c][g + 8u] = acc_hi[c];
-            }
+        for (int c = 0; c < MaxTok; ++c) {
+            red[rt_local][kp][c][g] = acc_lo[c];
+            red[rt_local][kp][c][g + 8u] = acc_hi[c];
         }
     }
     __syncthreads();
     v2_decode_reduce_store<KW>(
-        red, slices, grp, rt_local, kp, lane, row0, rows, token0, tokens, n_tok, fused, split, accum, out, mode);
+        red, slices, grp, rt_local, kp, lane, row0, rows, 0, MaxTok, MaxTok, fused, split, accum, out, mode);
 }
 
 __device__ __forceinline__ uint4 v2_load_u4_aligned4(const char * base, size_t byte_off) {
@@ -958,10 +906,11 @@ void launch_v2_decode_code(const V2DenseSlices & slices, int rows, int cols, A8A
     const dim3 grid(unsigned((uint64_t(rows) >> 4) / kRt), gy, unsigned(splits));
     v2_check_grid(grid, 128u, "FITQ2 decode");
     if (tokens == 1) {
-        fitq2_decode_k<Code, 1, KW><<<grid, 128, 0, s>>>(slices, rows, cols, act, tokens, accum, out, mode);
-    } else if (tokens <= 3) {
-        // Keep MaxTok=4 (power-of-2 sx/red strides) for tokens 2..3; MaxTok=3 regresses small-batch fq3p5.
-        fitq2_decode_k<Code, 4, KW><<<grid, 128, 0, s>>>(slices, rows, cols, act, tokens, accum, out, mode);
+        fitq2_decode_k<Code, 1, KW><<<grid, 128, 0, s>>>(slices, rows, cols, act, accum, out, mode);
+    } else if (tokens == 2) {
+        fitq2_decode_k<Code, 2, KW><<<grid, 128, 0, s>>>(slices, rows, cols, act, accum, out, mode);
+    } else if (tokens == 3) {
+        fitq2_decode_k<Code, 3, KW><<<grid, 128, 0, s>>>(slices, rows, cols, act, accum, out, mode);
     } else {
         fitq2_decode_wmma_k<Code, KW><<<grid, 128, 0, s>>>(slices, rows, cols, act, tokens, accum, out, mode);
     }

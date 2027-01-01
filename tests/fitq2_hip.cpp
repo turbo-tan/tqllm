@@ -183,6 +183,51 @@ double max_abs_finite(const std::vector<float> & a, const std::vector<float> & b
     return m;
 }
 
+std::vector<float> dense_cpu_ref(const std::vector<char> & raw, const std::vector<float> & x,
+                                 int rows, int cols, int tokens) {
+    std::vector<float> ref(size_t(tokens) * size_t(rows));
+    for (int t = 0; t < tokens; ++t) {
+        fitq2_a8_block128_matvec(raw, x.data() + size_t(t) * size_t(cols),
+                                 ref.data() + size_t(t) * size_t(rows), rows, cols);
+    }
+    return ref;
+}
+
+std::vector<char> make_plain8_unit_payload(int rows, int cols, size_t & stream_off) {
+    FitqMat hdr{};
+    hdr.code = kFitqCodePlain8;
+    hdr.rows = uint32_t(rows);
+    hdr.cols = uint32_t(cols);
+    hdr.flags = kFitqV2Plain8Flags;
+    hdr.row_scale_bytes = uint32_t(rows) * 4u;
+    hdr.unit = 1.0f;
+    hdr.centre = fitq_code_centre(kFitqCodePlain8);
+    hdr.stream_bytes = uint32_t(size_t(rows) * size_t(cols));
+    stream_off = fitq_stream_offset(hdr, false);
+    std::vector<char> raw(stream_off + hdr.stream_bytes, 0);
+    std::memcpy(raw.data(), &hdr, sizeof hdr);
+    const float one = 1.0f;
+    for (int r = 0; r < rows; ++r) std::memcpy(raw.data() + sizeof hdr + size_t(r) * 4u, &one, 4u);
+    return raw;
+}
+
+template <class Fn>
+void capture_and_run_graph(Fn && fn) {
+    cudaStream_t gs = nullptr;
+    ck(cudaStreamCreateWithFlags(&gs, cudaStreamNonBlocking));
+    cudaGraph_t gr = nullptr;
+    cudaGraphExec_t gx = nullptr;
+    ck(cudaStreamBeginCapture(gs, cudaStreamCaptureModeThreadLocal));
+    fn(gs);
+    ck(cudaStreamEndCapture(gs, &gr));
+    ck(cudaGraphInstantiate(&gx, gr, 0));
+    ck(cudaGraphLaunch(gx, gs));
+    ck(cudaStreamSynchronize(gs));
+    ck(cudaGraphExecDestroy(gx));
+    ck(cudaGraphDestroy(gr));
+    ck(cudaStreamDestroy(gs));
+}
+
 void test_dense_all_16_codes() {
     static constexpr uint8_t kCodes[] = {
         kFitqCodePlain8, kFitqCodeFq0p5, kFitqCodeFq0p75, kFitqCodeFq1,
@@ -221,20 +266,16 @@ void test_dense_all_16_codes() {
             }
             CHK(worst_dq <= 2e-3);
 
-            // 2. Dense project_a8 across n = 1, 4, 8 (decode) and n = 13, 35, 70 (WMMA <=16, 2-pass <=64, multi-CTA >64)
+            // 2. Dense project_a8 across n = 1, 2, 3, 4, 8 (decode) and n = 13, 35, 70 (WMMA prefill)
             const int max_n = 70;
             const auto x_all = make_inputs(cols, max_n, seed++);
             DevBuf<float> d_x{x_all.size()};
             d_x.put(x_all);
 
-            std::vector<float> ref_y(size_t(max_n) * size_t(rows));
-            for (int t = 0; t < max_n; ++t) {
-                fitq2_a8_block128_matvec(raw, x_all.data() + size_t(t) * size_t(cols),
-                                         ref_y.data() + size_t(t) * size_t(rows), rows, cols);
-            }
+            const auto ref_y = dense_cpu_ref(raw, x_all, rows, cols, max_n);
 
             std::vector<float> y1_col0;
-            for (int n : {1, 4, 8, 13, 35, 70}) {
+            for (int n : {1, 2, 3, 4, 8, 13, 35, 70}) {
                 DevBuf<float> d_y{size_t(n) * size_t(rows)};
                 const size_t ws_bytes = fmt->a8_workspace_bytes(m, n, false);
                 DevBuf<char> d_ws{ws_bytes};
@@ -255,7 +296,7 @@ void test_dense_all_16_codes() {
         }
     }
 
-    // 3. Large-K split-K (cols = 4096, splits = 8!) + all 4 A8OutModes + shared A8Act + ClampedReluSqr + F16 matvec
+    // 3. Large-K split-K (cols = 4096, HIP splits = 4) + all 4 A8OutModes + shared A8Act + ClampedReluSqr + F16 matvec
     {
         const uint8_t code = kFitqCodeFq3p5;
         const WeightFormat * fmt = weight_format(GGML_FITQ2_FQ3P5);
@@ -267,11 +308,7 @@ void test_dense_all_16_codes() {
         DevBuf<float> d_x{x.size()};
         d_x.put(x);
 
-        std::vector<float> ref_y(size_t(n) * size_t(rows));
-        for (int t = 0; t < n; ++t) {
-            fitq2_a8_block128_matvec(raw, x.data() + size_t(t) * size_t(cols),
-                                     ref_y.data() + size_t(t) * size_t(rows), rows, cols);
-        }
+        const auto ref_y = dense_cpu_ref(raw, x, rows, cols, n);
 
         // Shared A8Act path + F32 / BF16 / BF16AsF32 / F16FromBf16
         DevBuf<char> d_act_buf{fmt->a8_act_bytes(cols, n)};
@@ -307,11 +344,7 @@ void test_dense_all_16_codes() {
             if (x[i] > 0.0f) { const float c = clamp * std::tanh(x[i] / clamp); y = c * c; }
             x_act[i] = y;
         }
-        std::vector<float> ref_crs(size_t(n) * size_t(rows));
-        for (int t = 0; t < n; ++t) {
-            fitq2_a8_block128_matvec(raw, x_act.data() + size_t(t) * size_t(cols),
-                                     ref_crs.data() + size_t(t) * size_t(rows), rows, cols);
-        }
+        const auto ref_crs = dense_cpu_ref(raw, x_act, rows, cols, n);
         DevBuf<char> d_ws_full{fmt->a8_workspace_bytes(m, n, false)};
         CHK(fmt->project_a8_clamped_relu_sqr(m, d_x.p, d_yf.p, A8OutMode::F32, n, clamp, nullptr, d_ws_full.p));
         ck(cudaDeviceSynchronize());
@@ -319,19 +352,9 @@ void test_dense_all_16_codes() {
 
         // HIP graph capture & replay of dense project_a8 with pre-sized workspace -> bit-identical to eager!
         DevBuf<float> d_yg{size_t(n) * size_t(rows)};
-        cudaStream_t gs = nullptr;
-        ck(cudaStreamCreateWithFlags(&gs, cudaStreamNonBlocking));
-        cudaGraph_t gr = nullptr;
-        cudaGraphExec_t gx = nullptr;
-        ck(cudaStreamBeginCapture(gs, cudaStreamCaptureModeThreadLocal));
-        fmt->project_a8(m, nullptr, d_yg.p, A8OutMode::F32, n, gs, d_ws.p, &act);
-        ck(cudaStreamEndCapture(gs, &gr));
-        ck(cudaGraphInstantiate(&gx, gr, 0));
-        ck(cudaGraphLaunch(gx, gs));
-        ck(cudaStreamSynchronize(gs));
-        ck(cudaGraphExecDestroy(gx));
-        ck(cudaGraphDestroy(gr));
-        ck(cudaStreamDestroy(gs));
+        capture_and_run_graph([&](cudaStream_t gs) {
+            fmt->project_a8(m, nullptr, d_yg.p, A8OutMode::F32, n, gs, d_ws.p, &act);
+        });
         const auto gg = d_yg.get(size_t(n) * size_t(rows));
         CHK(std::memcmp(gf.data(), gg.data(), gf.size() * sizeof(float)) == 0);
     }
@@ -354,6 +377,10 @@ void test_dense_all_16_codes() {
             {kFitqCodeFq4,    256, 2688, true,  2},  // nb=21, splits=2 (kHasCentre, uneven)  -> KW=4 split-K rotated
             {kFitqCodeFq5,    256, 1280, false, 1},  // nb=10, splits=1 (kHasCentre, fine=3)  -> KW=2 fused + modes
             {kFitqCodeFq5,    256, 2688, true,  2},  // nb=21, splits=2 (kHasCentre, uneven)  -> KW=4 split-K rotated
+            {kFitqCodeFq5,    256, 4096, false, 8},  // rows<=256, cols=4096 -> HIP splits=8
+            {kFitqCodeFq5,   1024, 4096, false, 4},  // rows=1024, cols=4096 -> HIP splits=4
+            {kFitqCodeFq5,   2048, 4096, false, 1},  // rows>=2048, cols=4096 -> HIP splits=1 fused + modes + null ws
+            {kFitqCodeFq5,   2048, 4096, true,  1},  // rows>=2048, cols=4096 -> HIP splits=1 rotated
             {kFitqCodeFq6,    256, 1408, false, 1},  // nb=11, splits=1 (!kHasCentre, fine=4) -> KW=4 fused + null sum
             {kFitqCodePlain8, 256, 640,  false, 1},  // nb=5  (nb%4=1 tail), plain8 fused
             {kFitqCodePlain8, 256, 1280, false, 1},  // nb=10 (nb%4=2, 3 iters/K-warp), plain8 fused + modes
@@ -383,13 +410,9 @@ void test_dense_all_16_codes() {
             DevBuf<float> d_x{x_all.size()};
             d_x.put(x_all);
 
-            std::vector<float> ref_y(8u * size_t(tc.rows));
-            for (int t = 0; t < 8; ++t) {
-                fitq2_a8_block128_matvec(raw, x_all.data() + size_t(t) * size_t(tc.cols),
-                                         ref_y.data() + size_t(t) * size_t(tc.rows), tc.rows, tc.cols);
-            }
+            const auto ref_y = dense_cpu_ref(raw, x_all, tc.rows, tc.cols, 8);
             auto run_f32 = [&](const float * x_ptr, int n) {
-                CHK(plan_v2_dense_mma(tc.rows, tc.cols, n, tc.code == kFitqCodePlain8).splits == tc.expect_splits);
+                CHK(v2_dense_decode_splits(tc.rows, tc.cols, n, tc.code == kFitqCodePlain8) == tc.expect_splits);
                 const size_t y_elems = size_t(n) * size_t(tc.rows);
                 DevBuf<float> d_y{y_elems};
                 ck(cudaMemset(d_y.p, 0xff, y_elems * sizeof(float)));
@@ -469,6 +492,22 @@ void test_dense_all_16_codes() {
                 const auto y6 = d_y6.get(size_t(n6) * size_t(tc.rows));
                 CHK(std::memcmp(y6.data(), ref_n1.data(), y6.size() * sizeof(float)) == 0);
             }
+            if (tc.rows == 2048 && !tc.rot_out) {
+                // Zero-workspace fused shared_act under HIP graph capture: Scratch throws if need != 0.
+                DevBuf<char> d_a{fmt->a8_act_bytes(tc.cols, 4)};
+                DevBuf<float> d_yn{4u * size_t(tc.rows)};
+                A8Act a = fmt->a8_act_view(d_a.p, tc.cols, 4);
+                fmt->act_a8(m, d_x.p, 4, tc.cols, a, nullptr);
+                ck(cudaDeviceSynchronize());
+                for (int n : {2, 3, 4}) {
+                    const size_t ne = size_t(n) * size_t(tc.rows);
+                    ck(cudaMemset(d_yn.p, 0x5A, ne * sizeof(float)));
+                    capture_and_run_graph([&](cudaStream_t gs) {
+                        fmt->project_a8(m, nullptr, d_yn.p, A8OutMode::F32, n, gs, nullptr, &a);
+                    });
+                    CHK(std::memcmp(d_yn.get(ne).data(), ref_n1.data(), ne * sizeof(float)) == 0);
+                }
+            }
         }
 
         // 3c. Packed WMMA decode edges: short-K idle K-warp (nb=1, KW=2), empty split (splits=2 > nb=1),
@@ -476,7 +515,7 @@ void test_dense_all_16_codes() {
         //     +4B-aligned act.q, and trailing poisoned act.{q,amax,sum} + 0x5A output tail canary.
         const WeightFormat * fq5 = weight_format(GGML_FITQ2_FQ5);
         OwnedPool pool;
-        const int rows = 128, cols1 = 128, n14 = 14, n9 = 9, n5 = 5;
+        const int rows = 128, cols1 = 128, n14 = 14, n9 = 9;
         const size_t y14_e = size_t(n14) * size_t(rows), y14_b = y14_e * sizeof(float);
         const size_t y9_e = size_t(n9) * size_t(rows), y9_b = y9_e * sizeof(float);
         const auto raw5 = make_v2_payload(kFitqCodeFq5, rows, cols1, false, false, 9801u);
@@ -501,17 +540,26 @@ void test_dense_all_16_codes() {
         CHK(std::memcmp(d_yf.get(y9_e).data(), ref14.data(), y9_b) == 0);
         CHK(std::memcmp(d_ys9.get(y9_e).data(), ref14.data(), y9_b) == 0);
 
-        ck(cudaMemset(act_u.q + size_t(n5) * size_t(cols1), 0x7F, size_t(n14 - n5) * size_t(cols1)));
-        ck(cudaMemset(act_u.amax + size_t(n5), 0xFF, size_t(n14 - n5) * sizeof(float)));
-        ck(cudaMemset(act_u.sum + size_t(n5), 0x3F, size_t(n14 - n5) * sizeof(int)));
-        DevBuf<char> d_y5{y14_b};
-        ck(cudaMemset(d_y5.p, 0x5A, y14_b));
-        v2_mma_fq5(m5, act_u, n5, 8, 1, nullptr, d_y5.p, A8OutMode::F32, nullptr);
-        ck(cudaDeviceSynchronize());
-        const auto got5 = d_y5.get(y14_b);
-        const size_t act_b = size_t(n5) * size_t(rows) * sizeof(float);
-        CHK(std::memcmp(got5.data(), ref14.data(), act_b) == 0);
-        for (size_t i = act_b; i < got5.size(); ++i) CHK(uint8_t(got5[i]) == 0x5Au);
+        for (int nt : {5, 3, 2}) {
+            ck(cudaMemset(act_u.q + size_t(nt) * size_t(cols1), 0x7F, size_t(n14 - nt) * size_t(cols1)));
+            ck(cudaMemset(act_u.amax + size_t(nt), 0xFF, size_t(n14 - nt) * sizeof(float)));
+            ck(cudaMemset(act_u.sum + size_t(nt), 0x3F, size_t(n14 - nt) * sizeof(int)));
+            ck(cudaMemset(d_yf.p, 0x5A, y14_b));
+            v2_mma_fq5(m5, act_u, nt, 8, 1, nullptr, d_yf.p, A8OutMode::F32, nullptr);
+            ck(cudaDeviceSynchronize());
+            const auto gt = d_yf.get(y14_e);
+            const size_t act_b = size_t(nt) * size_t(rows) * sizeof(float);
+            const auto * gb = reinterpret_cast<const uint8_t *>(gt.data());
+            CHK(std::memcmp(gb, ref14.data(), act_b) == 0);
+            for (size_t i = act_b; i < y14_b; ++i) CHK(gb[i] == 0x5Au);
+        }
+
+        // 3d. HIP dense split-K planner boundaries (rows <= 256 -> 8, 256 < rows < 2048 -> 4, rows >= 2048 -> 1).
+        CHK(v2_dense_decode_splits(256, 4096, 1, false) == 8 && v2_dense_decode_splits(384, 4096, 1, false) == 4 &&
+            v2_dense_decode_splits(512, 4096, 2, false) == 4 && v2_dense_decode_splits(1024, 5632, 3, false) == 4 &&
+            v2_dense_decode_splits(1536, 4096, 4, false) == 4 && v2_dense_decode_splits(2048, 4096, 4, false) == 1 &&
+            v2_dense_decode_splits(15360, 5632, 8, false) == 1 && v2_dense_decode_splits(256, 2048, 2, false) == 2 &&
+            v2_dense_decode_splits(256, 4096, 9, false) == 1 && v2_dense_decode_splits(256, 4096, 2, true) == 1);
     }
 
     // 4. Exact non-contracted FP32 accumulation regression (PLAIN8 128x640, [1,128,128,128,255], x=128 -> exact 0.0)
@@ -519,24 +567,8 @@ void test_dense_all_16_codes() {
     {
         const WeightFormat * fmt = weight_format(GGML_FITQ2_PLAIN8);
         const int rows = 128, cols = 640;
-        FitqMat hdr{};
-        hdr.code = kFitqCodePlain8;
-        hdr.rows = uint32_t(rows);
-        hdr.cols = uint32_t(cols);
-        hdr.rot_in_log2 = 0;
-        hdr.rot_out_log2 = 0;
-        hdr.flags = kFitqV2Plain8Flags;
-        hdr.sign_bytes = 0u;
-        hdr.row_scale_bytes = uint32_t(rows) * 4u;
-        hdr.out_sign_bytes = 0u;
-        hdr.unit = 1.0f;
-        hdr.centre = fitq_code_centre(kFitqCodePlain8);
-        hdr.stream_bytes = uint32_t(size_t(rows) * size_t(cols));
-        const size_t stream_off = fitq_stream_offset(hdr, false);
-        std::vector<char> raw(stream_off + hdr.stream_bytes, 0);
-        std::memcpy(raw.data(), &hdr, sizeof hdr);
-        const float one = 1.0f;
-        for (int r = 0; r < rows; ++r) std::memcpy(raw.data() + sizeof hdr + size_t(r) * 4u, &one, 4u);
+        size_t stream_off = 0u;
+        auto raw = make_plain8_unit_payload(rows, cols, stream_off);
         static constexpr uint8_t kBlkByte[5] = {1u, 128u, 128u, 128u, 255u};
         for (int r = 0; r < rows; ++r) {
             for (int b = 0; b < 5; ++b) {
@@ -571,11 +603,7 @@ void test_dense_all_16_codes() {
                 OwnedPool pool;
                 const Mat m = fmt->load(raw, rows, cols, pool.uploader(), nullptr);
                 const auto x = make_inputs(cols, n, seed++);
-                std::vector<float> ref(size_t(n) * size_t(rows));
-                for (int t = 0; t < n; ++t) {
-                    fitq2_a8_block128_matvec(raw, x.data() + size_t(t) * size_t(cols),
-                                             ref.data() + size_t(t) * size_t(rows), rows, cols);
-                }
+                const auto ref = dense_cpu_ref(raw, x, rows, cols, n);
                 // Misalign input & output by +1 float (4B, not 16B) and act buffer by +4B to exercise scalar fallbacks
                 DevBuf<float> d_x_pad{x.size() + 1u}, d_y_pad{size_t(n) * size_t(rows) + 1u};
                 ck(cudaMemcpy(d_x_pad.p + 1, x.data(), x.size() * sizeof(float), cudaMemcpyHostToDevice));
@@ -1493,7 +1521,10 @@ void test_grouped_slices_a8() {
     // Uneven multi-iter K-loop (nb=5) grouped plain8 fused rot_out=false with n=5 graph replay & per-slice parity.
     run_grouped_case(kFitqCodePlain8, 4, 256,  640,  false, true,  {1, 5},       false, true, 5);
     run_grouped_case(kFitqCodeFq6,    8, 256,  4096, true,  false, {1, 6},       false, true);
-    run_grouped_case(kFitqCodeFq6,    4, 128,  512,  false, false, {1, 4},       true,  false);
+    run_grouped_case(kFitqCodeFq6,    4, 128,  512,  false, false, {1, 2, 3, 4}, true,  false);
+    // Clamped HIP split-K buckets in grouped_slices_project_a8: 1024x4096 (splits=4) & 2048x4096 (splits=1 fused).
+    run_grouped_case(kFitqCodeFq5,    2, 1024, 4096, false, false, {2, 3, 4},    false, false);
+    run_grouped_case(kFitqCodeFq5,    2, 2048, 4096, false, false, {2, 3, 4},    false, false);
     // fq5: non-zero negative centre shift + HIP KW=4 + splits=2 + rot_out=1 + 4-warp epilogue (6*8*8=384>=328)
     run_grouped_case(kFitqCodeFq5,    8, 1024, 2688, false, false, {6},          false, false);
     // fq4: non-zero positive centre shift + HIP KW=4 (nb=12>10) + splits=1 + rot_out=128
@@ -1578,11 +1609,7 @@ void test_plain8_wmma8_edges() {
         DevBuf<float> d_x8{x8.size()};
         d_x8.put(x8);
 
-        std::vector<float> ref8(8u * size_t(tc.rows));
-        for (int t = 0; t < 8; ++t) {
-            fitq2_a8_block128_matvec(raw, x8.data() + size_t(t) * size_t(tc.cols),
-                                     ref8.data() + size_t(t) * size_t(tc.rows), tc.rows, tc.cols);
-        }
+        const auto ref8 = dense_cpu_ref(raw, x8, tc.rows, tc.cols, 8);
 
         const size_t act_b = fmt->a8_act_bytes(tc.cols, 8);
         DevBuf<char> d_act8{act_b};
@@ -1727,25 +1754,9 @@ void test_plain8_wmma8_edges() {
     // ((s0+s1)+(s2+s3)) uniquely yields exact +0.0f on both fused and explicit unfused paths.
     {
         const int rows = 128, cols = 640;
-        FitqMat hdr{};
-        hdr.code = kFitqCodePlain8;
-        hdr.rows = uint32_t(rows);
-        hdr.cols = uint32_t(cols);
-        hdr.rot_in_log2 = 0;
-        hdr.rot_out_log2 = 0;
-        hdr.flags = kFitqV2Plain8Flags;
-        hdr.sign_bytes = 0u;
-        hdr.row_scale_bytes = uint32_t(rows) * 4u;
-        hdr.out_sign_bytes = 0u;
-        hdr.unit = 1.0f;
-        hdr.centre = fitq_code_centre(kFitqCodePlain8);
-        hdr.stream_bytes = uint32_t(size_t(rows) * size_t(cols));
-        const size_t stream_off = fitq_stream_offset(hdr, false);
-        std::vector<char> raw(stream_off + hdr.stream_bytes, 0);
-        std::memcpy(raw.data(), &hdr, sizeof hdr);
-        const float one = 1.0f;
-        for (int r = 0; r < rows; ++r) std::memcpy(raw.data() + sizeof hdr + size_t(r) * 4u, &one, 4u);
-        std::memset(raw.data() + stream_off, 0x80, hdr.stream_bytes);  // weight 0 after XOR 0x80
+        size_t stream_off = 0u;
+        auto raw = make_plain8_unit_payload(rows, cols, stream_off);
+        std::memset(raw.data() + stream_off, 0x80, size_t(rows) * size_t(cols));  // weight 0 after XOR 0x80
         for (int r = 0; r < rows; ++r) {
             for (int b = 0; b < 5; ++b) {
                 raw[stream_off + size_t(r) * size_t(cols) + size_t(b * 128 + 1)] = char(uint8_t(0x81u));  // +1

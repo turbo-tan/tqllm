@@ -94,4 +94,8 @@ void v2_epilogue_grouped(const V2DenseSlices & slices, int rows, const float * a
     check_cuda(cudaGetLastError());
 }
 
+int v2_dense_decode_splits(int rows, int cols, int tokens, bool plain8) noexcept {
+    return plan_v2_dense_mma(rows, cols, tokens, plain8).splits;
+}
+
 } // namespace tqllm::fitq

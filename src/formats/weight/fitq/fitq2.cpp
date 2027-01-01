@@ -91,6 +91,25 @@ enum class V2DenseActKind : uint8_t {
     F32ClampedReluSqr = 2,
 };
 
+struct V2DenseRuntimePlan {
+    V2MmaPlan plan;
+    bool fused;
+    size_t act_b;
+    size_t need;
+};
+
+V2DenseRuntimePlan plan_v2_dense_runtime(int rows, int cols, int tokens, uint32_t layout,
+                                         bool plain8, bool has_shared_act, int groups = 1) noexcept {
+    auto plan = plan_v2_dense_mma(rows, cols, tokens, plain8);
+    plan.splits = std::clamp(v2_dense_decode_splits(rows, cols, tokens, plain8), 1, plan.splits);
+    const bool fused = v2_plan_uses_fused(plan, layout);
+    const size_t total_toks = size_t(groups) * size_t(plan.cap);
+    const size_t act_b = has_shared_act ? 0 : fitq2_act_buf_bytes(cols, int(total_toks));
+    const size_t acc_b = fused ? 0 : fitq_align16(total_toks * size_t(rows) * size_t(plan.splits) * sizeof(float));
+    const size_t need = (act_b + acc_b) ? (16u + act_b + acc_b) : 0;
+    return {plan, fused, act_b, need};
+}
+
 void multiply_v2_dense(const Mat & m, const void * x, V2DenseActKind act_kind, void * y, A8OutMode mode, int n,
                        cudaStream_t s, void * workspace, const A8Act * shared_act, float clamp_scale = 0.0f) {
     if (n <= 0) return;
@@ -104,16 +123,15 @@ void multiply_v2_dense(const Mat & m, const void * x, V2DenseActKind act_kind, v
     if (!y) throw std::runtime_error("FITQ2: null output pointer");
     const size_t out_elem = a8_out_elem_bytes(mode);
     auto * y_bytes = static_cast<char *>(y);
-    const bool plain8 = m.type == GGML_FITQ2_PLAIN8;
-    const auto plan = plan_v2_dense_mma(m.rows, m.cols, n, plain8);
-    const bool fused = v2_plan_uses_fused(plan, m.layout);
-    const size_t need = v2_exact_workspace_bytes(m.rows, m.cols, n, shared_act != nullptr, m.layout, plain8);
-    Scratch scratch(workspace, need, s);
-    char * p = need ? align_ptr_v2(scratch.as<char>(), 16u) : nullptr;
+    const auto rw = plan_v2_dense_runtime(m.rows, m.cols, n, m.layout, m.type == GGML_FITQ2_PLAIN8, shared_act != nullptr);
+    const auto & plan = rw.plan;
+    const bool fused = rw.fused;
+    Scratch scratch(workspace, rw.need, s);
+    char * p = rw.need ? align_ptr_v2(scratch.as<char>(), 16u) : nullptr;
     A8Act local_act{};
     if (!shared_act) {
         local_act = make_v2_act_view(p, m.cols, plan.cap);
-        p += fitq2_act_buf_bytes(m.cols, plan.cap);
+        p += rw.act_b;
     }
     auto * accum = fused ? nullptr : reinterpret_cast<float *>(p);
 
@@ -410,15 +428,14 @@ public:
         if ((reinterpret_cast<uintptr_t>(x) & 3u) != 0u || (reinterpret_cast<uintptr_t>(y) & (out_align - 1u)) != 0u)
             return false;
         const Mat & s0 = slices[0];
-        const bool plain8 = type_ == GGML_FITQ2_PLAIN8;
-        const auto plan = plan_v2_dense_mma(s0.rows, s0.cols, tokens, plain8);
-        const bool fused = v2_plan_uses_fused(plan, s0.layout);
-        const size_t need = v2_grouped_slices_workspace_bytes(s0.rows, s0.cols, groups, tokens, s0.layout, plain8);
-        Scratch scratch(workspace, need, s);
-        char * p = need ? align_ptr_v2(scratch.as<char>(), 16u) : nullptr;
-        const int total_toks = groups * tokens;
-        const A8Act act = make_v2_act_view(p, s0.cols, total_toks);
-        p += fitq2_act_buf_bytes(s0.cols, total_toks);
+        const auto rw = plan_v2_dense_runtime(s0.rows, s0.cols, tokens, s0.layout,
+                                              type_ == GGML_FITQ2_PLAIN8, false, groups);
+        const auto & plan = rw.plan;
+        const bool fused = rw.fused;
+        Scratch scratch(workspace, rw.need, s);
+        char * p = rw.need ? align_ptr_v2(scratch.as<char>(), 16u) : nullptr;
+        const A8Act act = make_v2_act_view(p, s0.cols, groups * tokens);
+        p += rw.act_b;
         auto * accum = fused ? nullptr : reinterpret_cast<float *>(p);
         const V2DenseSlices tbl = make_v2_dense_slices(slices, groups);
         v2_activate_grouped(tbl, s0.cols, x, tokens, act, s);
