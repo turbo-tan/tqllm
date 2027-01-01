@@ -91,6 +91,7 @@ inline constexpr Flag ALL[] = {
     {"TQFN_PREFILL_INT8", Kind::User, "0", "1 / 2: int8 activations for the layer-major expert GEMMs (per-32 / per-token scales)", ""},
     {"TQFN_PREFILL_MXFP8", Kind::Debug, "1", "1 / 0: resident SM121 MXFP8 cuBLASLt GEMM for dense prefill projections >= --dense-min tokens", ""},
     {"TQFN_PRESENCE_LASTN", Kind::User, "64", "N: Flash-Next presence_penalty window, the last N output tokens (0 = the whole output, as OpenAI / vLLM)", ""},
+    {"TQFN_LOOP_BREAK", Kind::User, "0", "M: when the sampled output ends in three back-to-back copies of a block of >= M tokens, the token that would start a fourth copy is dropped from the candidates (0 = off; clamped to 0..16384, greedy requests unchanged). Runs with a shorter period and text repeated with other text between are never touched. If every filtered candidate is dropped (including top_k=1 or a single GPU-filtered candidate) or has zero mass left after penalties, the row is rebuilt from full logits over non-banned tokens; if no non-banned token exists, sampling is left unchanged", ""},
     {"TQFN_TAIL_SKIP", Kind::Retired, "-", "removed", "--exact off (tail skip at rank 8)"},
     {"TQFN_VERIFY_HEAD", Kind::Debug, "k3", "k3 / u4h / 0: quantized top-16 candidate verify head with exact Q6_K rescore (0 disables)", ""},
     {"TQLLM_MONGREL_KV_HMAC_KEY", Kind::User, "-", "HMAC-SHA256 shared secret for verifying MongrelKV page manifests (mutually exclusive with --mongrel-kv-hmac-key-file; requires --enable-mongrel-kv-dir or --allow-mongrel-kv-inline)", ""}

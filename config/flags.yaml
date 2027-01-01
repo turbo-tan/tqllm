@@ -357,6 +357,10 @@ flags:
     kind: user
     default: "64"
     doc: "N: Flash-Next presence_penalty window, the last N output tokens (0 = the whole output, as OpenAI / vLLM)"
+  - name: TQFN_LOOP_BREAK
+    kind: user
+    default: "0"
+    doc: "M: when the sampled output ends in three back-to-back copies of a block of >= M tokens, the token that would start a fourth copy is dropped from the candidates (0 = off; clamped to 0..16384, greedy requests unchanged). Runs with a shorter period and text repeated with other text between are never touched. If every filtered candidate is dropped (including top_k=1 or a single GPU-filtered candidate) or has zero mass left after penalties, the row is rebuilt from full logits over non-banned tokens; if no non-banned token exists, sampling is left unchanged"
   - name: TQFN_TAIL_SKIP
     kind: retired
     default: "-"

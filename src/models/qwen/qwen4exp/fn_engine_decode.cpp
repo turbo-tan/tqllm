@@ -14,6 +14,10 @@ int presence_lastn_cfg() {
     static const int lastn = int(tqllm::env_int("TQFN_PRESENCE_LASTN", 64, 0, INT_MAX));
     return lastn;
 }
+int loop_break_cfg() {
+    static const int m = int(tqllm::env_int("TQFN_LOOP_BREAK", 0, 0, int(kLoopBreakWindow)));
+    return m;
+}
 }  // namespace
 
 void FlashNextEngine::verify(const uint32_t * tokens, int n, uint32_t pos, uint32_t * next) {
@@ -36,7 +40,8 @@ void FlashNextEngine::verify(const uint32_t * tokens, int n, uint32_t pos, uint3
 }
 
 std::vector<int> FlashNextEngine::pick(const float * rows, int n, const int * block, int64_t pos0, const std::vector<int> * drafts,
-                                       const int * parents, const int * depths) {
+                                       const int * parents, const int * depths, std::vector<uint8_t> * loop_broke) {
+    if (loop_broke) loop_broke->assign(size_t(n), 0);
     auto & checkpoint = *f_.cp;
     if (S().temp_ <= 0.f) return checkpoint.head_argmax_rows(rows, n);
     // presence penalty: logit - presence for the tokens in the window (the output so far, then this block's drafts)
@@ -58,6 +63,8 @@ std::vector<int> FlashNextEngine::pick(const float * rows, int n, const int * bl
                     : presence_window_has(win, block, row, lastn, tok)) return true;
         return lastn == 0 && size_t(tok) < S().pen_seen_.size() && S().pen_seen_[size_t(tok)] != 0;
     };
+    const int loop_break = loop_break_cfg();
+    std::vector<int> lb_z, lb_banned, lb_path;
     const bool graph_filtered = S().model_ && S().model_->last_step_sample_head_done &&
                                 S().model_->full_graphs.out && rows == S().model_->full_graphs.out->p &&
                                 n <= DecodeModel::FullStepGraphs::kMaxN;
@@ -98,17 +105,23 @@ std::vector<int> FlashNextEngine::pick(const float * rows, int n, const int * bl
         } else {
             cand = std::move(fast_cands[size_t(i)]);
         }
-        if (cand.empty()) {  // more candidates than the filter returns (a flat row): this row's logits on the host
-            std::vector<float> lg;
-            if (graph_filtered && S().model_->full_graphs.head_out) {
-                const size_t V = size_t(checkpoint.vocab_rows());
-                lg.resize(V);
-                ck(cudaMemcpyAsync(lg.data(), S().model_->full_graphs.head_out->p + size_t(i) * V,
-                                   V * sizeof(float), cudaMemcpyDeviceToHost, cudaStreamPerThread));
-                ck(cudaStreamSynchronize(cudaStreamPerThread));
-            } else {
-                lg = checkpoint.head_logits_device(rows + size_t(i) * size_t(checkpoint.config.hidden), 1);
+        std::vector<float> row_lg;
+        auto ensure_row_logits = [&]() -> const std::vector<float> & {
+            if (row_lg.empty()) {
+                if (graph_filtered && S().model_->full_graphs.head_out) {
+                    const size_t V = size_t(checkpoint.vocab_rows());
+                    row_lg.resize(V);
+                    ck(cudaMemcpyAsync(row_lg.data(), S().model_->full_graphs.head_out->p + size_t(i) * V,
+                                       V * sizeof(float), cudaMemcpyDeviceToHost, cudaStreamPerThread));
+                    ck(cudaStreamSynchronize(cudaStreamPerThread));
+                } else {
+                    row_lg = checkpoint.head_logits_device(rows + size_t(i) * size_t(checkpoint.config.hidden), 1);
+                }
             }
+            return row_lg;
+        };
+        if (cand.empty()) {  // more candidates than the filter returns (a flat row): this row's logits on the host
+            const auto & lg = ensure_row_logits();
             const size_t V = lg.size(); float mx = lg[0]; for (size_t v = 1; v < V; ++v) mx = std::max(mx, lg[v]);
             for (size_t v = 0; v < V; ++v) { const float p = std::exp((lg[v] - mx) / S().temp_); if (p > 1e-9f) cand.push_back({p, int(v)}); }
             already_sorted = false;
@@ -116,6 +129,40 @@ std::vector<int> FlashNextEngine::pick(const float * rows, int n, const int * bl
         if (pen) {
             for (auto & c : cand) if (penalized(block ? i : 0, c.second)) c.first = float(double(c.first) * pen_f);
             already_sorted = false;
+        }
+        if (loop_break > 0) {
+            const int row_idx = block ? i : 0;
+            const int * row_drafts = nullptr;
+            size_t row_draft_n = 0;
+            if (block && row_idx > 0) {
+                if (parents) {
+                    const std::vector<int> & lb_src = pen ? path : lb_path;
+                    if (!pen) tree_ancestor_path(block, parents, row_idx, lb_path);
+                    if (lb_src.size() > 1) { row_drafts = lb_src.data() + 1; row_draft_n = lb_src.size() - 1; }
+                } else {
+                    row_drafts = block + 1;
+                    row_draft_n = size_t(row_idx);
+                }
+            }
+            loop_break_banned(S().out_.data(), S().out_.size(), row_drafts, row_draft_n, loop_break, lb_z, lb_banned);
+            const auto f = filter_loop_banned(cand, lb_banned);
+            if (f.dropped) {
+                bool broke = !f.needs_rebuild;
+                if (f.needs_rebuild) {
+                    const auto & lg = ensure_row_logits();
+                    std::vector<std::pair<float, int>> rebuilt;
+                    if (rebuild_loop_filtered_logits(lg.data(), lg.size(), S().temp_, S().presence_, lb_banned,
+                                                     [&](int tok) { return pen && penalized(row_idx, tok); }, rebuilt)) {
+                        cand.swap(rebuilt);
+                        already_sorted = false;
+                        broke = true;
+                    }
+                }
+                if (broke) {
+                    if (loop_broke) (*loop_broke)[size_t(i)] = 1;
+                    else ++S().loop_breaks_;
+                }
+            }
         }
         if (!already_sorted) {
             auto cmp = [](auto a, auto b) { return a.first > b.first || (a.first == b.first && a.second < b.second); };
@@ -405,11 +452,12 @@ bool FlashNextEngine::spec_advance() try {
         const bool overlapped = head && (!run.split || run.head_only);
         const float sample_head_t = (!greedy_head && head && !run.split && S().temp_ > 0.f) ? S().temp_ : 0.f;
         const int sample_head_k = sample_head_topk_budget(sample_head_t, S().top_k_, S().presence_, presence_lastn_cfg(),
-                                                          DecodeModel::FullStepGraphs::kSampleTopkMax);
+                                                          DecodeModel::FullStepGraphs::kSampleTopkMax, loop_break_cfg());
         auto rows = block.chain() ? S().model_->step(tree_toks, nullptr, nullptr, greedy_head, -1, sample_head_t, sample_head_k)
                                   : S().model_->step_tree(tree_toks, tree_par, tree_dep, greedy_head, sample_head_t, sample_head_k);
         ph.mark("trunk");
         std::vector<int> v;
+        std::vector<uint8_t> loop_broke;
         if (greedy_head && S().model_->last_step_head_done) {
             ck(cudaStreamSynchronize(cudaStreamPerThread));
             v.resize(tree_toks.size());
@@ -419,12 +467,13 @@ bool FlashNextEngine::spec_advance() try {
             if (block.chain()) chain_drafts.assign(tree_toks.begin() + 1, tree_toks.end());
             const bool chain = block.chain();
             v = pick(rows->p, int(tree_toks.size()), tree_toks.data(), int64_t(S().out_.size()), chain ? &chain_drafts : nullptr,
-                     chain ? nullptr : tree_par.data(), chain ? nullptr : tree_dep.data());
+                     chain ? nullptr : tree_par.data(), chain ? nullptr : tree_dep.data(), &loop_broke);
         }
         ph.mark("picked");
         const double step_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         const size_t out0 = S().out_.size();
         const auto kept = keep_rows(S(), block, v);
+        for (int row : kept.path) if (size_t(row) < loop_broke.size() && loop_broke[size_t(row)]) ++S().loop_breaks_;
         const int m = kept.rows();
         drafter_done(S().pick_, which, m, step_s);
         if (!block.chain()) S().model_->accept_tree(kept.path, tree_toks, overlapped);
@@ -537,21 +586,25 @@ bool FlashNextEngine::spec_advance() try {
         const auto & block = chain.tok;
         const float sample_head_t = (!greedy_head && head && !run.split && S().temp_ > 0.f) ? S().temp_ : 0.f;
         const int sample_head_k = sample_head_topk_budget(sample_head_t, S().top_k_, S().presence_, presence_lastn_cfg(),
-                                                          DecodeModel::FullStepGraphs::kSampleTopkMax);
+                                                          DecodeModel::FullStepGraphs::kSampleTopkMax, loop_break_cfg());
         auto rows = S().model_->step(block, nullptr, nullptr, greedy_head, -1, sample_head_t, sample_head_k);
         ph.mark("trunk");
         std::vector<int> v;
+        std::vector<uint8_t> loop_broke;
         if (greedy_head && S().model_->last_step_head_done) {
             ck(cudaStreamSynchronize(cudaStreamPerThread));
             v.resize(block.size());
             for (size_t i = 0; i < block.size(); ++i) v[i] = int(S().model_->full_graphs.h_verify_ids[i]);
         } else {
-            v = head ? pick(rows->p, int(block.size()), block.data(), int64_t(S().out_.size()), &dr) : std::vector<int>(block.size());
+            v = head ? pick(rows->p, int(block.size()), block.data(), int64_t(S().out_.size()), &dr, nullptr, nullptr, &loop_broke)
+                     : std::vector<int>(block.size());
         }
         if (run.head_only) from_head(run, v);
         ph.mark("picked");
         const double step_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-        const int m = keep_rows(S(), chain, v).rows();
+        const auto kept = keep_rows(S(), chain, v);
+        for (int row : kept.path) if (size_t(row) < loop_broke.size() && loop_broke[size_t(row)]) ++S().loop_breaks_;
+        const int m = kept.rows();
         if (dfl_on && head) drafter_done(S().pick_, which, m, step_s);
         // one sequence, MTP or DFlash2 catch-up next: the state commit runs beside it
         const bool side_accept = head && (mtp_on || dfl_on) && !run.self_spec && (!run.split || run.head_only);
@@ -588,6 +641,7 @@ bool FlashNextEngine::spec_advance() try {
     if (S().done_) ph.report(run.split ? run.split->rank() : 0);
     if (S().done_ && f_.cp->rt.profile_decode_req) { ck(cudaDeviceSynchronize()); ck(cudaProfilerStop()); f_.cp->rt.profile_decode_req = false; }
     if (S().done_) remember_copy(S());
+    if (S().done_) report_loop_breaks(S());
     if (S().done_) { S().model_->set_spec(false); ck(cudaDeviceSynchronize());
                  S().last_used_ = ++use_clock_;
                  S().decode_us_ = uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - S().t_decode_).count()); }
@@ -715,11 +769,15 @@ void FlashNextEngine::spec_step(const int * ids, int n, bool * done) {
     std::vector<std::pair<DecodeModel *, int>> accepts;
     for (size_t a = 0; a < act.size(); ++a) {  // pick each slot; all roll back below, before any MTP catch-up reuses the arena
         select_slot(ids[act[a]]); auto & sl = S();
+        std::vector<uint8_t> loop_broke;
         const auto v = greedy ? std::vector<int>(all.begin() + long(off), all.begin() + long(off + blocks[a].size()))
-                              : pick(rows_d->p + off * size_t(f_.cp->config.hidden), int(blocks[a].size()), blocks[a].data());
+                              : pick(rows_d->p + off * size_t(f_.cp->config.hidden), int(blocks[a].size()), blocks[a].data(),
+                                     -1, nullptr, nullptr, nullptr, &loop_broke);
         off += blocks[a].size();
         chain.tok = blocks[a];
-        const int m = keep_rows(sl, chain, v).rows();
+        const auto kept = keep_rows(sl, chain, v);
+        for (int row : kept.path) if (size_t(row) < loop_broke.size() && loop_broke[size_t(row)]) ++sl.loop_breaks_;
+        const int m = kept.rows();
         accepts.push_back({sl.model_.get(), m}); count_step(sl, drs[a].size(), m); vs[a] = v; ms_acc[a] = m;
     }
     DecodeModel::accept_multi(accepts, use_dfl);
