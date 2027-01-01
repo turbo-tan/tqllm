@@ -37,7 +37,7 @@ void check(bool cond, const std::string & msg) {
 
 void test_body_parse() {
     constexpr int R = 256, C = 512;
-    for (int kh = 2; kh <= 12; ++kh) {
+    for (int kh : {2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 16}) {
         const size_t tb = size_t(R / 16) * size_t(C / 16) * size_t(8 * kh) * 2u;
         const size_t body_bytes = tb + (size_t(R) + size_t(C)) * 2u;
         check(x3_body_kh(R, C, body_bytes) == kh, "x3_body_kh exact for kh=" + std::to_string(kh));
@@ -68,12 +68,12 @@ std::vector<uint16_t> make_random_x3_body(int rows, int cols, int kh) {
 // A padded slot (x3_record.hpp) of every width parses to the uniform body's view; a slot with no valid record does not.
 void test_padded_slot() {
     constexpr int R = 256, C = 512;
-    const size_t slot_b = tqllm::x3_padded_slot_bytes(R, C, 80);
+    const size_t slot_b = tqllm::x3_padded_slot_bytes(R, C, 128);
     check(x3_slot_size_ok(R, C, slot_b) && x3_body_kh(R, C, slot_b) == 0, "a padded size is a slot and not a uniform body");
     std::vector<char> slot(slot_b, char(0x77));
     X3BodyView v;
     check(!x3_body_parse(slot.data(), slot_b, R, C, v), "a slot without a record is refused");
-    for (int kh = 2; kh <= 10; ++kh) {
+    for (int kh : {2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 16}) {
         const auto body = make_random_x3_body(R, C, kh);
         const size_t tb = tqllm::x3_trellis_bytes(R, C, uint32_t(8 * kh));
         const auto * b = reinterpret_cast<const char *>(body.data());
@@ -90,9 +90,56 @@ void test_padded_slot() {
         x3_dequant_f32(u, wu.data());
         check(wv == wu, "padded slot decodes to the uniform body's weights, kh=" + std::to_string(kh));
     }
-    auto rec = tqllm::x3_record_make(R, C, 88, tqllm::X3_CODEC_MUL1);  // wider than the slot
+    auto rec = tqllm::x3_record_make(R, C, 88, tqllm::X3_CODEC_MUL1);  // wider than a slot of 80 words
     std::memcpy(slot.data(), &rec, sizeof rec);
-    check(!x3_body_parse(slot.data(), slot_b, R, C, v), "a width beyond the slot is refused");
+    check(!x3_body_parse(slot.data(), tqllm::x3_padded_slot_bytes(R, C, 80), R, C, v), "a width beyond the slot is refused");
+    rec = tqllm::x3_record_make(R, C, 104, tqllm::X3_CODEC_MUL1);  // K 6.5: no such width
+    std::memcpy(slot.data(), &rec, sizeof rec);
+    check(!x3_body_parse(slot.data(), slot_b, R, C, v), "a width without a kernel is refused");
+}
+
+// The decode against one written bit by bit from the format: the kernels share their extraction, so they cannot check each other.
+void test_bitwise_reference(int K) {
+    constexpr int N = 128;
+    const int words = 16 * K, bits = 256 * K;
+    std::vector<uint16_t> buf(size_t(64) * size_t(words) + 2 * N, f32_to_fp16(1.0f));
+    for (size_t i = 0; i < size_t(64) * size_t(words); ++i) buf[i] = uint16_t(lcg() >> 16);
+    X3BodyView v;
+    check(x3_body_parse(buf.data(), buf.size() * 2u, N, N, v) && v.kh == 2 * K, "parse one block");
+    std::vector<float> W(size_t(N) * N);
+    x3_dequant_f32(v, W.data());
+    for (int axis = 0; axis < 2; ++axis)  // H128 is its own inverse
+        for (int l = 0; l < N; ++l)
+            for (int step = 1; step < N; step *= 2)
+                for (int i = 0; i < N; ++i)
+                    if (!(i & step)) {
+                        float & a = axis ? W[size_t(i) * N + size_t(l)] : W[size_t(l) * N + size_t(i)];
+                        float & b = axis ? W[size_t(i + step) * N + size_t(l)] : W[size_t(l) * N + size_t(i + step)];
+                        const float x = a, y = b;
+                        a = (x + y) * 0.70710678f;
+                        b = (x - y) * 0.70710678f;
+                    }
+    float worst = 0.0f;
+    for (int kb = 0; kb < 8; ++kb)
+        for (int nb = 0; nb < 8; ++nb) {
+            const uint16_t * tile = buf.data() + size_t(kb * 8 + nb) * size_t(words);
+            std::vector<float> want, got;
+            for (int t = 0; t < 256; ++t) {
+                uint32_t w = 0;
+                for (int b = 0; b < 16; ++b) {
+                    const int at = ((t + 1) * K - 16 + b + bits) % bits;
+                    const uint32_t ring = uint32_t(tile[at / 32 * 2]) | uint32_t(tile[at / 32 * 2 + 1]) << 16;
+                    w = w << 1 | (ring >> (31 - at % 32) & 1u);
+                }
+                w *= 0x83DCD12Du;
+                want.push_back((1024.0f + float((w & 255) + (w >> 8 & 255) + (w >> 16 & 255) + (w >> 24))) * 0.0067673f - 10.3828f);
+                got.push_back(W[size_t(nb * 16 + t % 16) * N + size_t(kb * 16 + t / 16)]);
+            }
+            std::sort(want.begin(), want.end());
+            std::sort(got.begin(), got.end());
+            for (size_t t = 0; t < 256; ++t) worst = std::max(worst, std::fabs(got[t] - want[t]));
+        }
+    check(worst < 0.02f, "decode == the bit-by-bit reference, K " + std::to_string(K) + ", worst " + std::to_string(worst));
 }
 
 void test_kh_vs_scalar(int kh, int m) {
@@ -805,7 +852,8 @@ void test_pmoe_mix_coalesce() {
 int main() try {
     test_body_parse();
     test_padded_slot();
-    for (int kh : {2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}) {
+    for (int K : {1, 2, 3, 4, 5, 6, 8}) test_bitwise_reference(K);
+    for (int kh : {2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 16}) {
         for (int m : {1, 2, 3, 4, 5, 6, 7}) test_kh_vs_scalar(kh, m);
         test_dequant_f32(kh);
     }

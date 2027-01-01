@@ -89,8 +89,7 @@ void map_m3_x3(GgufFile & f) {
         const uint64_t words = tr.ne[0];      // 16*K uint16 per tile
         const uint64_t cols = suh.ne[0];       // input dim
         const uint64_t rows = svh.ne[0];       // output dim
-        // words = 16*K; K may be half-integer (56 = K3.5), so words is a multiple of 8, not 16.
-        if (words % 8 || words < 16)
+        if (!x3_mul1_words_ok(words))  // 16*K; K may be half-integer (56 = K3.5)
             throw std::runtime_error("paw_adapt: x3 tile width is not a valid 16*K at " + base);
         if (cols % 128 || rows % 128)
             throw std::runtime_error("paw_adapt: x3 dims not multiples of 128 at " + base);

@@ -519,13 +519,13 @@ int main(int argc, char ** argv) try {
             // - RAII CUDA graph capture/replay (dedup + dedup2) and distinct-input 2-stream concurrency
             const uint32_t saved_g = g;
             const Mat m2 = wf->load(build_raw(), rows * E, cols, upload, s);
-            {   // n = 8, topk = 8 paired one-pass check (2 * 8 * 8 = 128 == XW_MOE_MAX_PARTS) with E8 = 10 >= WK
+            {   // n = 8, topk = 8 paired one-pass check (2 * 8 * 8 = 128 == XW_MOE_MAX_PARTS) with kExp = 10 >= WK
                 // (distinct experts per token, as in real top-k routing) and reversed ya / yb allocations (yb < ya).
-                constexpr int E8 = 10, WN = 8, WK = 8;
+                constexpr int kExp = 10, WN = 8, WK = 8;
                 const int WA = WN * WK;
                 auto build_raw_e8 = [&]() {
                     std::vector<char> r;
-                    for (int e = 0; e < E8; ++e) {
+                    for (int e = 0; e < kExp; ++e) {
                         const uint32_t words = 16u * uint32_t((e % 3 == 1) ? 3 : 2);
                         const X3Record rec = x3_record_make(rows, cols, words, X3_CODEC_MUL1);
                         r.insert(r.end(), reinterpret_cast<const char *>(&rec), reinterpret_cast<const char *>(&rec) + sizeof rec);
@@ -540,14 +540,14 @@ int main(int argc, char ** argv) try {
                     }
                     return r;
                 };
-                const Mat ma8 = wf->load(build_raw_e8(), rows * E8, cols, upload, s);
-                const Mat mb8 = wf->load(build_raw_e8(), rows * E8, cols, upload, s);
-                check(wf->can_expert_matvec2(ma8, mb8, rows), "E8=10 pairable bank for n=8 topk=8");
+                const Mat ma8 = wf->load(build_raw_e8(), rows * kExp, cols, upload, s);
+                const Mat mb8 = wf->load(build_raw_e8(), rows * kExp, cols, upload, s);
+                check(wf->can_expert_matvec2(ma8, mb8, rows), "kExp=10 pairable bank for n=8 topk=8");
                 std::vector<int> wids(static_cast<size_t>(WA));
                 for (int t = 0; t < WN; ++t) {
                     for (int k = 0; k < WK; ++k) {
                         const int a = t * WK + k;
-                        wids[size_t(a)] = (a % 11 == 5) ? -1 : ((t * 3 + k) % E8);
+                        wids[size_t(a)] = (a % 11 == 5) ? -1 : ((t * 3 + k) % kExp);
                     }
                 }
                 std::vector<__half> wx(size_t(WN) * size_t(cols));
@@ -578,7 +578,7 @@ int main(int argc, char ** argv) try {
                 std::vector<int> wids16(static_cast<size_t>(WA16));
                 for (int t = 0; t < WN16; ++t)
                     for (int k = 0; k < WK; ++k)
-                        wids16[size_t(t * WK + k)] = ((t * 7 + k) % E8);
+                        wids16[size_t(t * WK + k)] = ((t * 7 + k) % kExp);
                 std::vector<__half> wx16(size_t(WN16) * size_t(cols));
                 for (auto & v : wx16) v = __float2half(rnd());
                 __half * dx16 = up(wx16); int * di16 = up(wids16);
@@ -904,12 +904,12 @@ int main(int argc, char ** argv) try {
     }
     run_bank(512, 3072);   // 192 k slices: grows sc.moe_a and sc.moe_p after grow_graph capture
 
-    {   // All 8 wide-pmoe codecs KH in {3,4,5,6,7,8,10,12}: bitwise parity between wide pmoe (count=65 -> 64 wide +
+    {   // The 9 wide-pmoe codecs KH in {3,4,5,6,7,8,10,12,16}: bitwise parity between wide pmoe (count=65 -> 64 wide +
         // 1 narrow) and narrow pmoe (32 + 32 + 1), plus 18 consecutive large-list uploads wrapping the 16-slot pinned ring.
-        const int kh_all[8] = {3, 4, 5, 6, 7, 8, 10, 12};
-        const int rows = 512, cols = 1024, E8 = 8, cap = 65;
+        const int kh_all[9] = {3, 4, 5, 6, 7, 8, 10, 12, 16};
+        const int rows = 512, cols = 1024, kExp = 9, cap = 65;
         std::vector<char> raw8;
-        for (int e = 0; e < E8; ++e) {
+        for (int e = 0; e < kExp; ++e) {
             const uint32_t words = uint32_t(8 * kh_all[e]);
             const X3Record rec = x3_record_make(rows, cols, words, X3_CODEC_MUL1);
             raw8.insert(raw8.end(), reinterpret_cast<const char *>(&rec), reinterpret_cast<const char *>(&rec) + sizeof rec);
@@ -922,14 +922,14 @@ int main(int argc, char ** argv) try {
                 raw8.insert(raw8.end(), reinterpret_cast<const char *>(&h), reinterpret_cast<const char *>(&h) + 2);
             }
         }
-        const Mat m8 = wf->load(raw8, rows * E8, cols, upload, s);
-        const int total_a = E8 * cap;
+        const Mat m8 = wf->load(raw8, rows * kExp, cols, upload, s);
+        const int total_a = kExp * cap;
         std::vector<__half> x8(size_t(total_a) * cols);
         for (auto & v : x8) v = __float2half(rnd());
-        std::vector<int> cnt_wide(E8, cap), grp_wide(size_t(E8) * cap, -1);
-        std::vector<int> cnt_a(E8, 32), cnt_b(E8, 32), cnt_c(E8, 1);
-        std::vector<int> grp_a(size_t(E8) * 32), grp_b(size_t(E8) * 32), grp_c(E8);
-        for (int e = 0; e < E8; ++e) {
+        std::vector<int> cnt_wide(kExp, cap), grp_wide(size_t(kExp) * cap, -1);
+        std::vector<int> cnt_a(kExp, 32), cnt_b(kExp, 32), cnt_c(kExp, 1);
+        std::vector<int> grp_a(size_t(kExp) * 32), grp_b(size_t(kExp) * 32), grp_c(kExp);
+        for (int e = 0; e < kExp; ++e) {
             for (int i = 0; i < cap; ++i) grp_wide[size_t(e) * cap + i] = e * cap + i;
             for (int i = 0; i < 32; ++i) {
                 grp_a[size_t(e) * 32 + i] = e * cap + i;
@@ -943,20 +943,20 @@ int main(int argc, char ** argv) try {
         ck(cudaMalloc(&dy_narrow, size_t(total_a) * rows * 2));
         ck(cudaMalloc(&dy_wide, size_t(total_a) * rows * 2));
         ck(cudaMemsetAsync(dy_narrow, 0xA5, size_t(total_a) * rows * 2, s));
-        check(wf->expert_gemm_with_host_counts(m8, dx8, dy_narrow, rows, nullptr, cnt_a.data(), dga, 32, E8, 1, true, s),
-              "all-8 codecs narrow pass a");
-        check(wf->expert_gemm_with_host_counts(m8, dx8, dy_narrow, rows, nullptr, cnt_b.data(), dgb, 32, E8, 1, true, s),
-              "all-8 codecs narrow pass b");
-        check(wf->expert_gemm_with_host_counts(m8, dx8, dy_narrow, rows, nullptr, cnt_c.data(), dgc, 1, E8, 1, true, s),
-              "all-8 codecs narrow pass c");
+        check(wf->expert_gemm_with_host_counts(m8, dx8, dy_narrow, rows, nullptr, cnt_a.data(), dga, 32, kExp, 1, true, s),
+              "all codecs narrow pass a");
+        check(wf->expert_gemm_with_host_counts(m8, dx8, dy_narrow, rows, nullptr, cnt_b.data(), dgb, 32, kExp, 1, true, s),
+              "all codecs narrow pass b");
+        check(wf->expert_gemm_with_host_counts(m8, dx8, dy_narrow, rows, nullptr, cnt_c.data(), dgc, 1, kExp, 1, true, s),
+              "all codecs narrow pass c");
         ck(cudaStreamSynchronize(s));
         const auto ref_narrow = down(dy_narrow, size_t(total_a) * rows);
         int ring_diff = 0;
         double ring_max_rel = 0.0;
         for (int round = 0; round < 18; ++round) {  // 16 lists/call (~80 KiB > 32 KiB) wraps 16-slot pinned ring
             ck(cudaMemsetAsync(dy_wide, 0x5A, size_t(total_a) * rows * 2, s));
-            check(wf->expert_gemm_with_host_counts(m8, dx8, dy_wide, rows, nullptr, cnt_wide.data(), dgw, cap, E8, 1, true, s),
-                  "all-8 codecs wide+narrow pass");
+            check(wf->expert_gemm_with_host_counts(m8, dx8, dy_wide, rows, nullptr, cnt_wide.data(), dgw, cap, kExp, 1, true, s),
+                  "all codecs wide+narrow pass");
             if (round == 0 || round == 17) {
                 ck(cudaStreamSynchronize(s));
                 const auto got_wide = down(dy_wide, size_t(total_a) * rows);
@@ -971,7 +971,7 @@ int main(int argc, char ** argv) try {
             }
         }
         ck(cudaStreamSynchronize(s));
-        std::printf("x3_moe all-8 codecs KH={3,4,5,6,7,8,10,12} wide==narrow bitwise + 18-round ring wrap: %d diffs (rel=%.2e)\n",
+        std::printf("x3_moe all codecs KH={3,4,5,6,7,8,10,12,16} wide==narrow bitwise + 18-round ring wrap: %d diffs (rel=%.2e)\n",
                     ring_diff, ring_max_rel);
         if (wf->has_matvec_ld()) {
             check(ring_diff == 0, "all-8 wide codecs bitwise equal to narrow pmoe across pinned ring wrap");
@@ -1128,6 +1128,10 @@ int main(int argc, char ** argv) try {
         cudaFree(dxb); cudaFree(dgb); cudaFree(dib);
     }
 
+    {   // The widths a caller names find their codec, 8 bits included: a miss reads every slot's header back from the card.
+        x3::XwBank b; b.codec_of[16] = 3; b.codec_of[4] = 1;
+        check(b.codec_at(16) == 3 && b.codec_at(4) == 1 && b.codec_at(17) == x3::XwBank::XW_NO_CODEC && b.codec_at(255) == x3::XwBank::XW_NO_CODEC, "codec of a named width");
+    }
     {   // Pure rule checks for narrow16 -> wide64 tail promotion (window.hpp).
         check(!x3::xw_pmoe_promote_narrow_tails(0, 0, 8, 36, 82), "tail_promote: zero tails");
         check(!x3::xw_pmoe_promote_narrow_tails(1, 0, 0, 36, 82), "tail_promote: zero w64_lim");
@@ -1209,23 +1213,23 @@ int main(int argc, char ** argv) try {
         //   - cols = 2688 (kp=2, k_slices=84: partial K_TILE=8 tail),
         //   - cols = 5248 (kp=4, k_slices=82: partial K_TILE=4 and K_TILE=8 tails),
         //   - cols = 10368 (kp=8, k_slices=81: odd k_slices exercising has_p1==false at rows=256).
-        const int kh_all[9] = {2, 3, 4, 5, 6, 7, 8, 10, 12};
-        const int cnt_128[9] = {96, 81, 161, 97, 127, 128, 129, 193, 256};
-        const int E9 = 9, cap = 256;
+        const int kh_all[10] = {2, 3, 4, 5, 6, 7, 8, 10, 12, 16};
+        const int cnt_128[10] = {96, 81, 161, 97, 127, 128, 129, 193, 256, 225};
+        const int kExp = 10, cap = 256;
         int total_a = 0;
-        for (int e = 0; e < E9; ++e) total_a += cnt_128[e];
-        std::vector<int> h_cnt(cnt_128, cnt_128 + E9), h_grp(size_t(E9) * cap, -1);
+        for (int e = 0; e < kExp; ++e) total_a += cnt_128[e];
+        std::vector<int> h_cnt(cnt_128, cnt_128 + kExp), h_grp(size_t(kExp) * cap, -1);
         int cur_a = 0;
-        for (int e = 0; e < E9; ++e)
+        for (int e = 0; e < kExp; ++e)
             for (int i = 0; i < cnt_128[e]; ++i) h_grp[size_t(e) * cap + i] = cur_a++;
         // Split into 8 narrow-only passes (<= 32/expert) for bitwise wide128+wide64+narrow == narrow-only check.
         constexpr int kNarPasses = 8;
         std::array<std::vector<int>, kNarPasses> n_cnt, n_grp;
         std::array<int *, kNarPasses> d_ng{};
         for (int p = 0; p < kNarPasses; ++p) {
-            n_cnt[size_t(p)].assign(E9, 0);
-            n_grp[size_t(p)].assign(size_t(E9) * 32, -1);
-            for (int e = 0; e < E9; ++e) {
+            n_cnt[size_t(p)].assign(kExp, 0);
+            n_grp[size_t(p)].assign(size_t(kExp) * 32, -1);
+            for (int e = 0; e < kExp; ++e) {
                 const int c = std::max(0, std::min(32, cnt_128[e] - p * 32));
                 n_cnt[size_t(p)][size_t(e)] = c;
                 for (int i = 0; i < c; ++i) n_grp[size_t(p)][size_t(e) * 32 + i] = h_grp[size_t(e) * cap + p * 32 + i];
@@ -1255,7 +1259,7 @@ int main(int argc, char ** argv) try {
             const int rows = tc.rows, cols = tc.cols;
             const size_t out_el = size_t(total_a) * size_t(rows);
             std::vector<char> raw9;
-            for (int e = 0; e < E9; ++e) {
+            for (int e = 0; e < kExp; ++e) {
                 const uint32_t words = uint32_t(8 * kh_all[e]);
                 const X3Record rec = x3_record_make(uint32_t(rows), uint32_t(cols), words, X3_CODEC_MUL1);
                 raw9.insert(raw9.end(), reinterpret_cast<const char *>(&rec),
@@ -1271,7 +1275,7 @@ int main(int argc, char ** argv) try {
                                 reinterpret_cast<const char *>(&h) + 2);
                 }
             }
-            const Mat m9 = wf->load(raw9, rows * E9, cols, upload, s);
+            const Mat m9 = wf->load(raw9, rows * kExp, cols, upload, s);
             check(wf->has_native_expert_gemm(m9, rows) == wf->has_matvec_ld(),
                   "has_native_expert_gemm tracks window availability for X3 banks");
             const size_t x_rows = tc.per_slot ? size_t(total_a) : size_t((total_a + tc.topk - 1) / tc.topk);
@@ -1285,11 +1289,11 @@ int main(int argc, char ** argv) try {
             ck(cudaMemsetAsync(dy_w128, 0xA5, (out_el + 2 * pad_el) * 2, s));
             for (int p = 0; p < kNarPasses; ++p) {
                 check(wf->expert_gemm_with_host_counts(m9, dx, dy_nar, rows, nullptr, n_cnt[size_t(p)].data(),
-                                                       d_ng[size_t(p)], 32, E9, tc.topk, tc.per_slot, s),
+                                                       d_ng[size_t(p)], 32, kExp, tc.topk, tc.per_slot, s),
                       "wide128 ref narrow pass cols=" + std::to_string(cols));
             }
             check(wf->expert_gemm_with_host_counts(m9, dx, dy_w128 + pad_el, rows, nullptr, h_cnt.data(), dgw,
-                                                   cap, E9, tc.topk, tc.per_slot, s),
+                                                   cap, kExp, tc.topk, tc.per_slot, s),
                   "wide128+wide64+narrow pass cols=" + std::to_string(cols));
             ck(cudaStreamSynchronize(s));
             const auto r_nar = down(dy_nar, out_el);
@@ -1725,11 +1729,11 @@ int main(int argc, char ** argv) try {
     {   // Padded slots (x3_record.hpp): a strided bank whose slots hold different widths, 1.0 bpw included. Every launch
         // equals the descriptor bank of the same experts bit for bit, whatever slot an expert sits in; every K1.0 output
         // is also checked against a host GEMV of its dequantised weights.
-        constexpr int KH[E] = {2, 5, 3, 4, 2, 5};
+        constexpr int KH[E] = {2, 5, 3, 4, 16, 5};
         const int slot_of[E] = {4, 0, 5, 2, 1, 3};
         for (const auto & dims : {std::array<int, 2>{512, 1024}, std::array<int, 2>{1024, 512}, std::array<int, 2>{384, 3072}}) {
             const int rows = dims[0], cols = dims[1];
-            const size_t slot_b = x3_padded_slot_bytes(rows, cols, 40);
+            const size_t slot_b = x3_padded_slot_bytes(rows, cols, 128);
             std::vector<char> recs, slots(size_t(E) * slot_b, char(0x5a));  // the unused tails stay 0x5a
             std::vector<uint8_t> layouts(E);
             for (int e = 0; e < E; ++e) {

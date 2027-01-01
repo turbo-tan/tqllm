@@ -921,7 +921,7 @@ private:
             for (int e = 0; e < experts && layouts_known; ++e) {
                 if (!cnt_ptr[size_t(e)]) continue;
                 const int kh = m.slot_layouts[size_t(e)];
-                slot_codec[size_t(e)] = kh < 16 ? rb.bank.codec_of[kh] : x3::XwBank::XW_NO_CODEC;
+                slot_codec[size_t(e)] = rb.bank.codec_at(uint32_t(kh));
                 layouts_known = slot_codec[size_t(e)] != x3::XwBank::XW_NO_CODEC;
             }
         }

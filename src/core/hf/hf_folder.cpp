@@ -1191,10 +1191,10 @@ GgufTensor HfFolder::stack(const std::vector<std::string> & modules, bool requir
         }
         t.slot_bytes = x3_padded_slot_bytes(rows, cols, most);
         for (size_t e = 0; e < slices->size(); ++e)
-            if (x3_padded_slot_words(rows, cols, t.slot_bytes) != most || (*slices)[e].rec.words % 8 || (*slices)[e].rec.words < 16)
+            if (x3_padded_slot_words(rows, cols, t.slot_bytes) != most || !x3_mul1_words_ok((*slices)[e].rec.words))
                 throw std::runtime_error("hf: expert " + modules[e] + " has no padded slot (" + std::to_string(rows) + " x " +
                                          std::to_string(cols) + ", " + std::to_string((*slices)[e].rec.words) +
-                                         " trellis words; needs 128-aligned dims and 1.0 to 6.0 bpw)");
+                                         " trellis words; needs 128-aligned dims and 1.0 to 6.0 or 8.0 bpw)");
         t.slice_layouts = std::move(layouts);
     }
     ShardMaps::ShardTable st(shard_maps());

@@ -18,6 +18,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -199,6 +200,57 @@ int num_sms() {
         g_sms = v > 0 ? v : 82;
     }
     return g_sms;
+}
+
+// The weights a tile stands for, read by a plain bit-by-bit decoder on the host: weight t is the 16 bits that end at bit
+// (t + 1) * K of the tile's ring (words of 32 bits, high bit first), hashed, its four bytes summed. The kernels' tile before the
+// Hadamard steps must hold these 256 values. Sorted: where a weight sits in its tile is the reconstruct's part, equal for every K.
+void host_decode(const x3::X3Codec* c, int K) {
+    const int rows = 128, cols = 128, words32 = 8 * K;
+    std::vector<uint16_t> trellis(size_t(rows / 16) * (cols / 16) * c->words);
+    for (auto& v : trellis) v = uint16_t(lcg() >> 13);
+    std::vector<half> one(128, __float2half(1.f));
+    uint16_t* d_t = dev_up(trellis);
+    half *d_one = dev_up(one), *d_W = nullptr;
+    cudaMalloc(&d_W, size_t(rows) * cols * sizeof(half));
+    c->dequant(d_W, d_t, d_one, d_one, rows, cols, 0);
+    const std::vector<half> h = down(d_W, size_t(rows) * cols);
+    std::vector<float> W(h.size());
+    for (size_t i = 0; i < W.size(); ++i) W[i] = __half2float(h[i]);
+    for (int axis = 0; axis < 2; ++axis)  // H128 is its own inverse
+        for (int l = 0; l < 128; ++l)
+            for (int step = 1; step < 128; step *= 2)
+                for (int i = 0; i < 128; ++i)
+                    if (!(i & step)) {
+                        float& a = axis ? W[size_t(i) * 128 + l] : W[size_t(l) * 128 + i];
+                        float& b = axis ? W[size_t(i + step) * 128 + l] : W[size_t(l) * 128 + i + step];
+                        const float u = a, v = b;
+                        a = (u + v) * 0.70710678f;
+                        b = (u - v) * 0.70710678f;
+                    }
+    float worst = 0.f;
+    for (int kb = 0; kb < 8; ++kb)
+        for (int nb = 0; nb < 8; ++nb) {
+            const auto* ring = reinterpret_cast<const uint32_t*>(&trellis[size_t(kb * 8 + nb) * c->words]);
+            std::vector<float> want, got;
+            for (int t = 0; t < 256; ++t) {
+                uint32_t w = 0;
+                for (int b = 0; b < 16; ++b) {
+                    const int at = ((t + 1) * K - 16 + b + words32 * 32) % (words32 * 32);
+                    w = w << 1 | (ring[at / 32] >> (31 - at % 32) & 1u);
+                }
+                w *= 0x83DCD12Du;
+                want.push_back(float((w & 255) + (w >> 8 & 255) + (w >> 16 & 255) + (w >> 24)));
+                got.push_back(W[size_t(kb * 16 + t / 16) * 128 + nb * 16 + t % 16]);
+            }
+            std::sort(want.begin(), want.end());
+            std::sort(got.begin(), got.end());
+            // 0x1eee and 0xc931 as numbers: the codebook's step and offset (the sum starts at half 1024.0, one per unit)
+            for (int t = 0; t < 256; ++t)
+                worst = std::max(worst, std::fabs(got[t] - ((1024.f + want[t]) * 0.0067673f - 10.3828f)));
+        }
+    check(worst < 0.02f, std::string(c->name) + ": tile == host bit-by-bit decode (worst " + std::to_string(worst) + ")");
+    cudaFree(d_t); cudaFree(d_one); cudaFree(d_W);
 }
 
 // The window GEMV (gemv_window.cuh, the serving default): one part, n = 1..16. Column j must be
@@ -635,15 +687,18 @@ int main() {
     int count = 0;
     const x3::X3Codec* table = x3::x3_codec_table(count);
     check(count >= 10, "codec table has the mul1 K rows (K1.0..K6.0) + testscalar");
-    bool has_k5 = false, has_k6 = false;
+    bool has_k5 = false, has_k6 = false, has_k8 = false;
     for (int i = 0; i < count; ++i) {
         if (table[i].words == 80) has_k5 = true;   // 16*K uint16 per tile: K = 5
         if (table[i].words == 96) has_k6 = true;   // K = 6
+        if (table[i].id == X3_CODEC_MUL1 && table[i].words == 128) has_k8 = true;   // K = 8: an output head
     }
     check(has_k5, "codec table has mul1 K5.0 (80 uint16 per 16x16 tile)");
     check(has_k6, "codec table has mul1 K6.0 (96 uint16 per 16x16 tile)");
+    check(has_k8, "codec table has mul1 K8.0 (128 uint16 per 16x16 tile)");
     for (int i = 0; i < count; ++i) {
         test_row(&table[i], 256, 256);
+        if (table[i].id == X3_CODEC_MUL1 && table[i].words % 16 == 0) host_decode(&table[i], int(table[i].words) / 16);
         rows_identity(&table[i], 256, 384, 392);
         rows_identity(&table[i], 384, 256, 256);
         rows_range_identity(&table[i], 384, 256);
