@@ -25,6 +25,7 @@ struct NemoChonkSplitMoeMeta {
     std::vector<uint8_t> fitq2;          // 1 iff either up/down is GGML_FITQ2_EXPS (rank-local coalescing)
     std::vector<uint8_t> x3;             // 1 iff either up/down is GGML_X3 (capped floor packing eligibility)
     std::vector<uint8_t> down_col;       // 0=not MXFP4 col-layout, 1=MXFP4 col-layout ineligible, 2=eligible
+    std::vector<uint8_t> fast_fitq2;     // 1 iff AVX2 FITQ2 CPU-lane decode eligible on this host
     bool any_fitq2 = false;
     bool direct_io_ok = true;
     size_t model_total_bytes = 0;
@@ -157,21 +158,36 @@ inline size_t nemochonk_host_tier_max_chunks(const std::vector<int> & per_class,
     return need;
 }
 
+// Fast CPU-lane decode (AVX2 FITQ 2.0, or sparse col-major MXFP4 under NVMe spill) reclaims permanent
+// decode transient scratch into `sw_transient_slots` (borrowed transiently during super-window prefill)
+// so the reclaimed VRAM goes directly to permanent expert banks without decode DDR/PCIe contention.
+inline constexpr bool nemochonk_reclaim_decode_scratch(
+    bool all_fast_cpu_decode, bool est_nvme_spill, bool fitq2_experts) noexcept {
+    return all_fast_cpu_decode && (est_nvme_spill || fitq2_experts);
+}
+
 inline bool split_ht_default_proj_has_aux(const GgufTensor & t) noexcept {
     return t.type != GGML_FITQ2_EXPS && t.type != GGML_X3 &&
            t.type != GGML_F32 && t.type != GGML_BF16 && t.type != GGML_F16;
 }
 
-template <typename HasAuxFn, typename DownColFn>
-inline NemoChonkSplitMoeMeta nemochonk_inspect_split_moe(const GgufFile & g, const NemoChonkConfig & cfg,
-                                                         bool use_mtp, HasAuxFn && has_aux_fn,
-                                                         DownColFn && down_col_fn) {
+inline uint8_t split_ht_default_down_col(const GgufTensor &, const GgufTensor &) noexcept { return 0u; }
+inline bool split_ht_default_fast_fitq2(const GgufTensor &, const GgufTensor &) noexcept { return false; }
+
+template <typename HasAuxFn = bool (*)(const GgufTensor &) noexcept,
+          typename DownColFn = uint8_t (*)(const GgufTensor &, const GgufTensor &) noexcept,
+          typename FastFitq2Fn = bool (*)(const GgufTensor &, const GgufTensor &) noexcept>
+inline NemoChonkSplitMoeMeta nemochonk_inspect_split_moe(
+    const GgufFile & g, const NemoChonkConfig & cfg, bool use_mtp,
+    HasAuxFn && has_aux_fn = split_ht_default_proj_has_aux,
+    DownColFn && down_col_fn = split_ht_default_down_col,
+    FastFitq2Fn && fast_fitq2_fn = split_ht_default_fast_fitq2) {
     NemoChonkSplitMoeMeta out{};
     bool any_unbuffered = false;
     auto inspect = [&](const std::string & up_name, const std::string & dn_name) {
         const auto itu = g.tensors.find(up_name);
         const auto itd = g.tensors.find(dn_name);
-        uint8_t banked = 0u, b_sized = 0u, compact = 0u, is_fq2 = 0u, is_x3 = 0u, dcol = 0u;
+        uint8_t banked = 0u, b_sized = 0u, compact = 0u, is_fq2 = 0u, is_x3 = 0u, dcol = 0u, ffq2 = 0u;
         if (itu != g.tensors.end() && itd != g.tensors.end()) {
             const uint32_t ut = itu->second.type, dt = itd->second.type;
             banked = (ut == GGML_F32 && dt == GGML_F32) ? 0u : 1u;
@@ -180,11 +196,13 @@ inline NemoChonkSplitMoeMeta nemochonk_inspect_split_moe(const GgufFile & g, con
                 any_unbuffered = true;
             }
             const bool no_aux = !has_aux_fn(itu->second) && !has_aux_fn(itd->second);
+            const bool both_fq2 = (ut == GGML_FITQ2_EXPS && dt == GGML_FITQ2_EXPS);
             b_sized = (banked && no_aux) ? 1u : 0u;
-            compact = (b_sized && ut == GGML_FITQ2_EXPS && dt == GGML_FITQ2_EXPS) ? 1u : 0u;
+            compact = (b_sized && both_fq2) ? 1u : 0u;
             is_fq2 = (ut == GGML_FITQ2_EXPS || dt == GGML_FITQ2_EXPS) ? 1u : 0u;
             is_x3 = (ut == GGML_X3 || dt == GGML_X3) ? 1u : 0u;
             dcol = banked ? down_col_fn(itu->second, itd->second) : 0u;
+            ffq2 = (both_fq2 && fast_fitq2_fn(itu->second, itd->second)) ? 1u : 0u;
             if (is_fq2) out.any_fitq2 = true;
         }
         out.banked.push_back(banked);
@@ -193,6 +211,7 @@ inline NemoChonkSplitMoeMeta nemochonk_inspect_split_moe(const GgufFile & g, con
         out.fitq2.push_back(is_fq2);
         out.x3.push_back(is_x3);
         out.down_col.push_back(dcol);
+        out.fast_fitq2.push_back(ffq2);
     };
     for (int blk = 0; blk < cfg.n_layer; ++blk) {
         if (size_t(blk) < cfg.layers.size() && cfg.layers[size_t(blk)].has_moe) {
@@ -256,23 +275,11 @@ inline NemoChonkSplitMoeMeta nemochonk_inspect_split_moe(const GgufFile & g, con
     for (size_t i = 0; i < out.banked.size(); ++i) {
         mix(uint64_t(out.banked[i]) | (uint64_t(out.bank_sized[i]) << 1) |
             (uint64_t(out.compact_sized[i]) << 2) | (uint64_t(out.fitq2[i]) << 3) |
-            (uint64_t(out.x3[i]) << 4) | (uint64_t(out.down_col[i]) << 5));
+            (uint64_t(out.x3[i]) << 4) | (uint64_t(out.down_col[i]) << 5) |
+            (uint64_t(out.fast_fitq2[i]) << 7));
     }
     out.layout_digest = h;
     return out;
-}
-
-template <typename HasAuxFn>
-inline NemoChonkSplitMoeMeta nemochonk_inspect_split_moe(const GgufFile & g, const NemoChonkConfig & cfg,
-                                                         bool use_mtp, HasAuxFn && has_aux_fn) {
-    return nemochonk_inspect_split_moe(
-        g, cfg, use_mtp, std::forward<HasAuxFn>(has_aux_fn),
-        [](const GgufTensor &, const GgufTensor &) noexcept -> uint8_t { return 0u; });
-}
-
-inline NemoChonkSplitMoeMeta nemochonk_inspect_split_moe(const GgufFile & g, const NemoChonkConfig & cfg,
-                                                         bool use_mtp) {
-    return nemochonk_inspect_split_moe(g, cfg, use_mtp, split_ht_default_proj_has_aux);
 }
 
 // Deterministic digest of single-host HostTier policy + model layout inputs mixed into check_nemochonk_split()
@@ -851,6 +858,7 @@ struct NemoChonkSplitHostTierOpts {
     std::vector<uint8_t> moe_fitq2;          // empty => none FITQ2 coalesced
     std::vector<uint8_t> moe_x3;             // empty => none EXL3
     std::vector<uint8_t> moe_down_col;       // 0=not MXFP4 col-layout, 1=MXFP4 col-layout ineligible, 2=eligible
+    std::vector<uint8_t> moe_fast_fitq2;     // 1 iff AVX2 FITQ2 CPU-lane decode eligible on this host
 };
 
 inline std::vector<size_t> nemochonk_plan_split_host_tier(
@@ -949,6 +957,7 @@ inline std::vector<size_t> nemochonk_plan_split_host_tier(
         bool rank_fitq2 = false;
         bool rank_x3 = false;
         bool compact_mc = false;
+        bool reclaim_decode_scratch = false;
         size_t max_slot_b = 0;
         size_t min_bank_b = 0;
         size_t tier_chunk_b = 0;
@@ -971,7 +980,7 @@ inline std::vector<size_t> nemochonk_plan_split_host_tier(
             detail::split_ht_sat_mul(detail::split_ht_ceil_div(grant_bytes, size_t(1) << 30), kCoordPtBytesPerGib);
         const size_t tier_vram_ovh = detail::split_ht_sat_add(rc.side_vram_ovh, est_pt_vram);
         size_t vram_avail = (rc.base_vram_avail > tier_vram_ovh) ? (rc.base_vram_avail - tier_vram_ovh) : 0u;
-        if (!opts.expect_nvme_spill && vram_avail > rc.min_bank_b) {
+        if (!rc.reclaim_decode_scratch && vram_avail > rc.min_bank_b) {
             const int scr_slots = nemochonk_transient_scratch_slots(
                 vram_avail - rc.min_bank_b, rc.max_slot_b, kExpertBankMaxPadding, cfg.n_expert, cfg.n_expert_used);
             if (scr_slots >= 2) {
@@ -1096,6 +1105,7 @@ inline std::vector<size_t> nemochonk_plan_split_host_tier(
         std::vector<int> rank_blks;
         bool any_compact_r = false, any_sized_r = false, rank_fitq2 = false, rank_x3 = false;
         bool want_col_down = false, all_mxfp4_col_down = true;
+        bool rank_all_fast_cpu = opts.cpu_lane_enabled;
         size_t max_slot_b = 0, min_bank_b = 0, rank_bank_full_b = 0, rank_raw_total_b = 0;
 
         auto add_moe = [&](size_t mi, int blk) {
@@ -1113,9 +1123,16 @@ inline std::vector<size_t> nemochonk_plan_split_host_tier(
             if (cmp) any_compact_r = true;
             if (is_fitq2(mi)) rank_fitq2 = true;
             if (is_x3(mi)) rank_x3 = true;
-            if (opts.cpu_lane_enabled && mi < opts.moe_down_col.size()) {
-                if (opts.moe_down_col[mi] == 2u) want_col_down = true;
-                else if (opts.moe_down_col[mi] == 1u) all_mxfp4_col_down = false;
+            if (opts.cpu_lane_enabled) {
+                const uint8_t dc = (mi < opts.moe_down_col.size()) ? opts.moe_down_col[mi] : 0u;
+                if (dc == 2u) {
+                    want_col_down = true;
+                } else {
+                    if (dc == 1u) all_mxfp4_col_down = false;
+                    const bool fast_fq2 =
+                        is_fitq2(mi) && mi < opts.moe_fast_fitq2.size() && opts.moe_fast_fitq2[mi] != 0u;
+                    if (!fast_fq2) rank_all_fast_cpu = false;
+                }
             }
             rank_banks.push_back(b);
             rank_slots_b.push_back(b.slot);
@@ -1205,12 +1222,17 @@ inline std::vector<size_t> nemochonk_plan_split_host_tier(
         rc.rank_fitq2 = rank_fitq2;
         rc.rank_x3 = rank_x3;
         rc.compact_mc = rc.ec.per_expert && rc.ec.sizes.size() > 1u;
+        if (!all_mxfp4_col_down) {
+            want_col_down = false;
+            rank_all_fast_cpu = false;
+        }
+        rc.reclaim_decode_scratch = nemochonk_reclaim_decode_scratch(
+            rank_all_fast_cpu, opts.expect_nvme_spill, rank_fitq2);
         rc.max_slot_b = max_slot_b;
         rc.min_bank_b = min_bank_b;
         rc.tier_chunk_b = tier_chunk_b;
         rc.min_class_blocks = min_class_blocks;
         rc.min_total_blocks = min_total_blocks;
-        if (!all_mxfp4_col_down) want_col_down = false;
         const size_t down_trans_vram = want_col_down ? max_slot_b : 0u;
         rc.min_viable_ch = min_viable_ch;
         rc.max_chunks_cap = max_chunks_cap;

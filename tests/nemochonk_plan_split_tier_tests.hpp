@@ -1098,12 +1098,15 @@ inline void run_split_host_tier_tests(CheckFn && check) {
         check(b_ample[0] >= 2 * kChunk && b_ample[1] >= 10 * kGiB,
               "split_host_tier: borderline resident rank gets viable cushion from unused ample surplus");
 
-        // Context-shrink spill=true -> spill=false: with 16 MiB slots, transient scratch (~768 MiB > 1 chunk)
-        // strictly increases planned demand when spill turns off.
+        // Context-shrink spill=true -> spill=false: on fast-CPU non-FITQ2 ranks (MXFP4 col-major),
+        // transient scratch (~768 MiB > 1 chunk) is reclaimed under spill=true and restored under spill=false,
+        // while non-fast-CPU ranks keep permanent decode scratch in both regimes.
         NemoChonkVramPlan vp_sp{}; vp_sp.layer_non_expert_bytes.assign(20, 0u);
         for (int i = 0; i < 20; ++i) vp_sp.moe_bank.push_back({16 * kMiB, nullptr});
         NemoChonkSplitHostTierOpts o_sp{};
         o_sp.host_avail = 120 * kGiB; o_sp.host_total = 512 * kGiB; o_sp.model_total_bytes = 160 * kGiB;
+        o_sp.cpu_lane_enabled = true;
+        o_sp.moe_down_col.assign(20, 2u);
         o_sp.expect_nvme_spill = true;
         const auto b_sp_t = nemochonk_plan_split_host_tier(
             cfg_v, vp_sp, {{0u, 10u}, {10u, 20u}}, {60 * kGiB, 60 * kGiB}, o_sp);
@@ -1112,6 +1115,17 @@ inline void run_split_host_tier_tests(CheckFn && check) {
             cfg_v, vp_sp, {{0u, 10u}, {10u, 20u}}, {60 * kGiB, 60 * kGiB}, o_sp);
         check(b_sp_f[0] > b_sp_t[0] && b_sp_f[1] > b_sp_t[1],
               "split_host_tier: spill=true -> spill=false transition strictly increases planned demand for transient scratch");
+        // Without fast CPU lane, spill=true keeps permanent decode scratch (matching runtime setup_experts()).
+        NemoChonkSplitHostTierOpts o_sp_nocpu = o_sp;
+        o_sp_nocpu.cpu_lane_enabled = false;
+        o_sp_nocpu.expect_nvme_spill = true;
+        const auto b_sp_nc_t = nemochonk_plan_split_host_tier(
+            cfg_v, vp_sp, {{0u, 10u}, {10u, 20u}}, {60 * kGiB, 60 * kGiB}, o_sp_nocpu);
+        o_sp_nocpu.expect_nvme_spill = false;
+        const auto b_sp_nc_f = nemochonk_plan_split_host_tier(
+            cfg_v, vp_sp, {{0u, 10u}, {10u, 20u}}, {60 * kGiB, 60 * kGiB}, o_sp_nocpu);
+        check(b_sp_nc_t == b_sp_nc_f && b_sp_nc_t[0] > b_sp_t[0] && b_sp_nc_t[1] > b_sp_t[1],
+              "split_host_tier: disabled CPU keeps permanent decode scratch even when expect_nvme_spill=true");
 
         // Dense-only rank (0 MoE layers) gets 0, peer with MoE gets full deficit.
         NemoChonkConfig cfg_d{}; cfg_d.n_layer = 4; cfg_d.n_expert = 512; cfg_d.n_expert_used = 10;
@@ -1269,6 +1283,196 @@ inline void run_split_host_tier_tests(CheckFn && check) {
         NemoChonkRebalanceRank det{0, 60, 10, 500, kChunk, 4 * kGiB, 1 * kGiB};
         nemochonk_apply_rebalance_full_guard(det, 50, true, false);
         check(det.max_chunks == 60 && det.min_viable == 10, "rebalance_guard: detached rank is untouched");
+    }
+
+    // Fast-CPU FITQ2 decode transient scratch reclamation in coordinated split planning:
+    // Mirrors runtime `setup_experts()` reclaiming permanent decode scratch into `sw_transient_slots`
+    // via `nemochonk_reclaim_decode_scratch(all_fast_cpu_decode, est_nvme_spill, fitq2_experts)`.
+    {
+        constexpr size_t kFq2Slot = 9686016u;
+        constexpr size_t kMtpSlot = 11698176u;
+        NemoChonkConfig cfg_fq{};
+        cfg_fq.n_layer = 16; cfg_fq.n_expert = 512; cfg_fq.n_expert_used = 10;
+        cfg_fq.moe_latent_dim = 2048; cfg_fq.has_mtp = true;
+        cfg_fq.layers.resize(16);
+        for (int i = 0; i < 16; ++i) cfg_fq.layers[size_t(i)].has_moe = true;
+        NemoChonkVramPlan vp_fq{};
+        vp_fq.layer_non_expert_bytes.assign(16, 0u);
+        vp_fq.moe_bank.assign(16, {kFq2Slot, nullptr});
+        vp_fq.moe_bank.push_back({kMtpSlot, nullptr});
+        const std::vector<LayerRange> rng_fq = {{0u, 8u}, {8u, 16u}};
+        const std::vector<uint64_t> vram_fq = {uint64_t(17200) * kMiB, uint64_t(19800) * kMiB};
+
+        NemoChonkSplitHostTierOpts o_base{};
+        o_base.host_avail = 200 * kGiB; o_base.host_total = 256 * kGiB; o_base.model_total_bytes = 82 * kGiB;
+        o_base.expect_nvme_spill = false;
+        o_base.env = parse_host_tier_env("110", "auto", "nemochonk");
+        o_base.pf_chunk = 512;
+        o_base.cpu_lane_enabled = true;
+        o_base.moe_fitq2.assign(17, 1u); o_base.moe_fitq2[16] = 0u;
+        o_base.moe_down_col.assign(17, 0u); o_base.moe_down_col[16] = 2u;  // eligible MXFP4 MTP
+
+        NemoChonkSplitHostTierOpts o_fast = o_base;
+        o_fast.moe_fast_fitq2 = o_base.moe_fitq2;
+        auto plan_fq = [&](const NemoChonkSplitHostTierOpts & o) {
+            return nemochonk_plan_split_host_tier(cfg_fq, vp_fq, rng_fq, vram_fq, o);
+        };
+        auto plan_mut = [&](auto fn) {
+            auto o = o_fast;
+            fn(o);
+            return plan_fq(o);
+        };
+
+        const auto b_scalar = plan_fq(o_base);
+        const auto b_fast = plan_fq(o_fast);
+        check(b_scalar.size() == 2u && b_fast.size() == 2u &&
+                  b_fast[0] < b_scalar[0] && b_fast[1] < b_scalar[1],
+              "split_host_tier: fast-CPU FITQ2 reclaims decode transient scratch on both pure FITQ2 and FITQ2+MXFP4-MTP ranks");
+
+        // Tight (non-cushioned) runtime replay through runtime_finalize_split (including runtime MTP <75%
+        // weighting halving): proves reclaimed exact `need_c` covers 100% with 0 permanent decode scratch,
+        // and would fall short if permanent decode scratch were still subtracted.
+        const size_t cpu_v = nemochonk_cpu_pf_max_asg(512, 10, kNemoChonkCpuSmallMax) * (size_t(2048) * 2u + sizeof(int));
+        for (size_t r = 0; r < 2; ++r) {
+            const bool is_r1 = (r == 1);
+            std::vector<LayerBankBytes> rb;
+            std::vector<size_t> rs;
+            size_t raw_tot = 0, max_sb = 0, min_b = 0;
+            for (uint32_t blk = rng_fq[r].lo; blk < rng_fq[r].hi; ++blk) {
+                rb.push_back(vp_fq.moe_bank[blk]);
+                rs.push_back(vp_fq.moe_bank[blk].slot);
+            }
+            if (is_r1) { rb.push_back(vp_fq.moe_bank[16]); rs.push_back(kMtpSlot); }
+            for (size_t i = 0; i < rs.size(); ++i) {
+                raw_tot += rs[i] * size_t(cfg_fq.n_expert);
+                max_sb = std::max(max_sb, rs[i]);
+                min_b += rb[i].at(10);
+            }
+            const size_t chunk_r = nemochonk_trim_homogeneous_chunk_bytes(kChunk, raw_tot, rs, max_sb, false);
+            check(b_fast[r] > 4u * chunk_r, "split_host_tier: fast-CPU FITQ2 grant exceeds 4-chunk low-cap cushion");
+            const size_t tight_b = b_fast[r] - 4u * chunk_r;
+            const size_t side = cpu_v + (is_r1 ? kMtpSlot : 0u);
+            const size_t va_no_scr = size_t(vram_fq[r]) - rb.size() * kExpertBankMaxPadding - (size_t(16) << 20) -
+                                     side - ((tight_b + kGiB - 1u) >> 30) * (size_t(4) << 20);
+            std::vector<double> sp_w(rb.size(), is_r1 ? 1.0 : 0.0);
+            if (is_r1) sp_w.back() = nemochonk_mtp_vram_spread(/*expect_nvme_spill=*/false, true);
+            const auto sp_no_scr = expert_layer_slots(va_no_scr, rb, sp_w, 10, 512);
+            std::vector<int> wt_slots = sp_no_scr.slots;
+            if (is_r1 && wt_slots.back() < (512 * 3) / 4) wt_slots.back() /= 2;
+            const auto st_ok = runtime_finalize_split(
+                tight_b, chunk_r, 512, 10, rs, {}, wt_slots, sp_no_scr.slots,
+                kHostTierDefaultCoalesceRatio, true, /*high_ht_cap=*/false, /*use_coord=*/true, 2);
+            const auto pk_ok = HostExpertTier::pack_chunk(
+                rs, st_ok.chunk_bytes, 512, st_ok.use_deficit_class_weights ? st_ok.tier_vram_slots : std::vector<int>{},
+                kHostTierDefaultCoalesceRatio, st_ok.tier_cap_chunks, {});
+            const auto cls_b = host_tier_coalesce_size_classes(rs, kHostTierDefaultCoalesceRatio);
+            const int need_no_scr = nemochonk_tier_need_chunks(cls_b, pk_ok.per_layer, sp_no_scr.slots, 512);
+            check(st_ok.holds_all_chunks > 0 && st_ok.elastic_chunks >= need_no_scr &&
+                      need_no_scr <= int(tight_b / chunk_r),
+                  "split_host_tier: tight fast-CPU FITQ2 grant covers 100% with 0 permanent decode scratch");
+
+            const int scr_s = nemochonk_transient_scratch_slots(va_no_scr - min_b, max_sb, kExpertBankMaxPadding, 512, 10);
+            const size_t va_with_scr = va_no_scr - (max_sb * size_t(scr_s) + kExpertBankMaxPadding);
+            const auto sp_scr = expert_layer_slots(va_with_scr, rb, sp_w, 10, 512);
+            std::vector<int> wt_scr = sp_scr.slots;
+            if (is_r1 && wt_scr.back() < (512 * 3) / 4) wt_scr.back() /= 2;
+            const auto st_scr = runtime_finalize_split(
+                tight_b, chunk_r, 512, 10, rs, {}, wt_scr, sp_scr.slots,
+                kHostTierDefaultCoalesceRatio, true, /*high_ht_cap=*/false, /*use_coord=*/true, 2);
+            check(st_scr.holds_all_chunks == 0 || st_scr.holds_all_chunks > int(tight_b / chunk_r),
+                  "split_host_tier: tight fast-CPU FITQ2 grant fails 100% coverage if permanent scratch is subtracted");
+        }
+
+        // Ineligible layer on rank 0 (fast_fitq2=0) or rank 1 (MXFP4 MTP down_col=1) disables reclaim ONLY on that rank.
+        const auto b_bad0 = plan_mut([](auto & o) { o.moe_fast_fitq2[0] = 0u; });
+        check(b_bad0[0] == b_scalar[0] && b_bad0[1] == b_fast[1],
+              "split_host_tier: single ineligible FITQ2 layer disables scratch reclaim only on that rank");
+
+        const auto b_bad1 = plan_mut([](auto & o) { o.moe_down_col[16] = 1u; });
+        check(b_bad1[0] == b_fast[0] && b_bad1[1] > b_fast[1],
+              "split_host_tier: ineligible MXFP4 MTP layer disables fast-CPU scratch reclaim on rank 1");
+
+        // Disabled CPU lane, scalar FITQ2, or ineligible mixed layer keep permanent scratch even when spill=true.
+        const auto b_nocpu = plan_mut([](auto & o) { o.cpu_lane_enabled = false; });
+        check(b_nocpu[0] > b_fast[0] && b_nocpu[1] > b_fast[1],
+              "split_host_tier: cpu_lane_enabled=false keeps permanent decode scratch even when moe_fast_fitq2 is set");
+
+        const auto b_spill_scalar = plan_mut([](auto & o) {
+            o.expect_nvme_spill = true;
+            o.moe_fast_fitq2.assign(17, 0u);
+        });
+        const auto b_spill_fast = plan_mut([](auto & o) { o.expect_nvme_spill = true; });
+        const auto b_spill_nocpu = plan_mut([](auto & o) {
+            o.expect_nvme_spill = true;
+            o.cpu_lane_enabled = false;
+        });
+        const auto b_spill_bad0 = plan_mut([](auto & o) {
+            o.expect_nvme_spill = true;
+            o.moe_fast_fitq2[0] = 0u;
+        });
+        check(b_spill_scalar[0] > b_spill_fast[0] && b_spill_scalar[1] > b_spill_fast[1] &&
+                  b_spill_nocpu[0] > b_spill_fast[0] && b_spill_nocpu[1] > b_spill_fast[1] &&
+                  b_spill_bad0[0] == b_spill_scalar[0] && b_spill_bad0[1] == b_spill_fast[1],
+              "split_host_tier: expect_nvme_spill=true keeps permanent scratch on scalar/disabled/ineligible ranks");
+
+        // Defensive gating: spurious moe_fast_fitq2=1 on a non-FITQ2 layer (moe_fitq2=0) does NOT reclaim scratch.
+        const auto b_spurious = plan_mut([](auto & o) {
+            o.moe_fitq2[0] = 0u;  // layer 0 not FITQ2 despite moe_fast_fitq2[0]=1
+        });
+        check(b_spurious[0] == b_scalar[0] && b_spurious[1] == b_fast[1],
+              "split_host_tier: moe_fast_fitq2 on non-FITQ2 layer is ignored and keeps permanent scratch");
+
+        // MXFP4-only fast-CPU ranks (rank_fitq2=false, moe_down_col=2): keep permanent scratch under no-spill
+        // and reclaim under spill (Rank 1 compared at matching spill=true so mtp_spread=3.4 stays identical).
+        const auto b_mx_nospill = plan_mut([](auto & o) {
+            o.moe_fitq2.assign(17, 0u);
+            o.moe_fast_fitq2.assign(17, 0u);
+            o.moe_down_col.assign(17, 2u);
+        });
+        const auto b_mx_spill = plan_mut([](auto & o) {
+            o.expect_nvme_spill = true;
+            o.moe_fitq2.assign(17, 0u);
+            o.moe_fast_fitq2.assign(17, 0u);
+            o.moe_down_col.assign(17, 2u);
+        });
+        const auto b_mx_spill_bad1 = plan_mut([](auto & o) {
+            o.expect_nvme_spill = true;
+            o.moe_fitq2.assign(17, 0u);
+            o.moe_fast_fitq2.assign(17, 0u);
+            o.moe_down_col.assign(17, 2u);
+            o.moe_down_col[16] = 1u;
+        });
+        check(b_mx_nospill[0] > b_mx_spill[0] && b_mx_spill_bad1[0] == b_mx_spill[0] &&
+                  b_mx_spill_bad1[1] > b_mx_spill[1],
+              "split_host_tier: MXFP4-only fast-CPU rank keeps decode scratch under no-spill and reclaims under spill");
+
+        // nemochonk_inspect_split_moe 6-arg call populates fast_fitq2 for banked FITQ2 only and mixes into layout_digest.
+        GgufFile g_fq{};
+        NemoChonkConfig cfg_i{};
+        cfg_i.n_layer = 2; cfg_i.n_expert = 8; cfg_i.n_expert_used = 2; cfg_i.has_mtp = true;
+        cfg_i.layers.resize(2);
+        cfg_i.layers[0].has_moe = true; cfg_i.layers[1].has_moe = true;
+        auto add_pair = [&](const std::string & up_n, const std::string & dn_n, uint32_t ty) {
+            GgufTensor tu{}; tu.type = ty; tu.bytes = 1024u; tu.ne = {64u, 64u, 8u};
+            GgufTensor td = tu;
+            g_fq.tensors[up_n] = std::move(tu);
+            g_fq.tensors[dn_n] = std::move(td);
+        };
+        add_pair(nemochonk_tensor_name(cfg_i, 0, NemoChonkRole::FfnUpExps),
+                 nemochonk_tensor_name(cfg_i, 0, NemoChonkRole::FfnDownExps), GGML_FITQ2_EXPS);
+        add_pair(nemochonk_tensor_name(cfg_i, 1, NemoChonkRole::FfnUpExps),
+                 nemochonk_tensor_name(cfg_i, 1, NemoChonkRole::FfnDownExps), GGML_F32);
+        add_pair(nemochonk_mtp_tensor_name(cfg_i, NemoChonkRole::FfnUpExps),
+                 nemochonk_mtp_tensor_name(cfg_i, NemoChonkRole::FfnDownExps), GGML_MXFP4);
+        const auto m_off = nemochonk_inspect_split_moe(g_fq, cfg_i, true);
+        const auto m_on = nemochonk_inspect_split_moe(
+            g_fq, cfg_i, true, split_ht_default_proj_has_aux, split_ht_default_down_col,
+            [](const GgufTensor &, const GgufTensor &) noexcept -> bool { return true; });
+        check(m_on.banked == std::vector<uint8_t>({1u, 0u, 1u}) &&
+                  m_off.fast_fitq2 == std::vector<uint8_t>({0u, 0u, 0u}) &&
+                  m_on.fast_fitq2 == std::vector<uint8_t>({1u, 0u, 0u}) &&
+                  m_on.layout_digest != m_off.layout_digest,
+              "inspect_split_moe: fast_fitq2 tracks banked FITQ2 layers only (excluding F32 and MXFP4 MTP) and mixes into layout_digest");
     }
 }
 

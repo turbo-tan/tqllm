@@ -3,6 +3,7 @@
 #include "device_free.hpp"
 #include "fp8_gemm.cuh"
 #include "formats/weight/nvfp4_mma_experts.cuh"
+#include "cpu_fitq2.hpp"
 #include "device_caps.hpp"
 #include "hf_folder.hpp"
 #include "host_expert_tier_plan.hpp"
@@ -114,6 +115,22 @@ std::unique_ptr<LockstepEngine> split_nemochonk_engine_rank(const GgufFile & g, 
         const size_t host_total = host_ram_bytes();
         const bool wsl = is_wsl();
         const bool cpu_lane_on = coord_local_tier && (HostTierCpuExec::default_threads() > 0);
+        const bool fitq2_fast = cpu_lane_on && cpu::fitq2_cpu_fast();
+        auto try_cpu_desc = [&](const GgufTensor & tu, const GgufTensor & td,
+                                HostTierCpuLayerDesc & d, int & ff) -> bool {
+            const WeightFormat * wfu = nullptr;
+            const WeightFormat * wfd = nullptr;
+            if (!expert_proj_layout(tu, wfu, d.piece[2], d.piece[3]) ||
+                !expert_proj_layout(td, wfd, d.piece[4], d.piece[5])) {
+                return false;
+            }
+            ff = (tu.ne.size() > 1 && tu.ne[1] > 0) ? int(tu.ne[1]) : cfg.ff_exp_default;
+            d.up_type = tu.type;
+            d.down_type = td.type;
+            d.activation = HostTierMoeAct::ClampedReluSqr;
+            d.relu_clamp = cfg.relu_clamp;
+            return true;
+        };
         const NemoChonkSplitMoeMeta moe_meta = coord_local_tier
             ? nemochonk_inspect_split_moe(
                   g, cfg, use_mtp,
@@ -123,26 +140,22 @@ std::unique_ptr<LockstepEngine> split_nemochonk_engine_rank(const GgufFile & g, 
                       return expert_proj_layout(t, wf, st, ax) && ax > 0;
                   },
                   [&](const GgufTensor & tu, const GgufTensor & td) -> uint8_t {
-                      const WeightFormat * wfu = nullptr;
-                      const WeightFormat * wfd = nullptr;
-                      size_t stu = 0, axu = 0, std_ = 0, axd = 0;
-                      if (!expert_proj_layout(tu, wfu, stu, axu) || !expert_proj_layout(td, wfd, std_, axd)) return 0u;
+                      HostTierCpuLayerDesc d{};
+                      int ff = 0;
+                      if (!try_cpu_desc(tu, td, d, ff)) return 0u;
                       const int rows_d = int(td.ne.size() > 1 ? td.ne[1] : 0u);
                       const int cols_d = int(td.ne.size() > 0 ? td.ne[0] : 0u);
-                      if (td.type != GGML_MXFP4 || axd == 0 || (rows_d & 31) != 0 || (cols_d & 31) != 0) return 0u;
+                      if (td.type != GGML_MXFP4 || d.piece[5] == 0 || (rows_d & 31) != 0 || (cols_d & 31) != 0)
+                          return 0u;
                       if (!cpu_lane_on) return 1u;
-                      const int ff = (tu.ne.size() > 1 && tu.ne[1] > 0) ? int(tu.ne[1]) : cfg.ff_exp_default;
-                      HostTierCpuLayerDesc d{};
-                      d.up_type = tu.type;
-                      d.down_type = td.type;
-                      d.piece[2] = stu;
-                      d.piece[3] = axu;
-                      d.piece[4] = std_;
-                      d.piece[5] = axd;
-                      d.activation = HostTierMoeAct::ClampedReluSqr;
-                      d.relu_clamp = cfg.relu_clamp;
                       d.down_col_major = true;
                       return HostTierCpuExec::supports_layer(d, cfg.moe_latent_dim, ff) ? 2u : 1u;
+                  },
+                  [&](const GgufTensor & tu, const GgufTensor & td) -> bool {
+                      HostTierCpuLayerDesc d{};
+                      int ff = 0;
+                      return fitq2_fast && try_cpu_desc(tu, td, d, ff) &&
+                             HostTierCpuExec::supports_layer(d, cfg.moe_latent_dim, ff);
                   })
             : NemoChonkSplitMoeMeta{};
         const uint64_t host_policy_digest = coord_local_tier
@@ -284,6 +297,7 @@ std::unique_ptr<LockstepEngine> split_nemochonk_engine_rank(const GgufFile & g, 
                 ht_opts.moe_fitq2 = moe_meta.fitq2;
                 ht_opts.moe_x3 = moe_meta.x3;
                 ht_opts.moe_down_col = moe_meta.down_col;
+                ht_opts.moe_fast_fitq2 = moe_meta.fast_fitq2;
                 const auto budgets = nemochonk_plan_split_host_tier(cfg, plan_ctx, ranges, ctx_budgets, ht_opts);
                 if (budgets.size() == size_t(comm->world())) {
                     rank_ht_budget = budgets[size_t(comm->rank())];

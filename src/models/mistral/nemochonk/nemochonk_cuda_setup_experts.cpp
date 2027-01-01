@@ -548,10 +548,11 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
                 (fitq2_or_x3_experts() && ht_plan.want_bytes > 0
                      ? nemochonk_host_tier_scan_guard(ht_plan.want_bytes, total_all_experts_b, est_vram_host_b, est_true_partial)
                      : est_true_partial);
-            if (all_fast_cpu_decode && est_nvme_spill && transient_slots >= 2) {
-                // Fast CPU-lane decode (sparse col-major MXFP4 or AVX2 FITQ 2.0) under NVMe spill uses 0
+            if (nemochonk_reclaim_decode_scratch(all_fast_cpu_decode, est_nvme_spill, fitq2_experts) &&
+                transient_slots >= 2) {
+                // Fast CPU-lane decode (AVX2 FITQ 2.0, or sparse col-major MXFP4 under NVMe spill) uses 0
                 // permanent decode transient scratch slots; borrow them transiently during super-window prefill
-                // so the reclaimed VRAM goes directly to permanent expert banks.
+                // so the reclaimed VRAM goes directly to permanent expert banks without decode DDR/PCIe contention.
                 sw_transient_slots = transient_slots;
                 transient_slots = 0;
             } else if (transient_slots >= 2) {
