@@ -231,6 +231,26 @@ int main() {
         check(tqserve::template_thinks_by_default("{{ '<think>' }}", false), "<think>: thinks");
         check(tqserve::template_thinks_by_default("{{ reasoning_effort }}", true), "effort levels: thinks");
         check(!tqserve::template_thinks_by_default("{{ messages }}", false), "no thinking in the template");
+        // Lines 186 to 198 of the chat_template.jinja that google/gemma-4-E2B-it ships.
+        const std::string gemma = R"TPL({%- set enable_thinking = enable_thinking | default(false) -%}
+{%- set preserve_thinking = preserve_thinking | default(false) -%}
+{{- bos_token -}}
+{#- Handle System/Tool Definitions Block -#}
+{%- if enable_thinking or tools or (messages and messages[0]['role'] in ['system', 'developer']) -%}
+    {{- '<|turn>system\n' -}}
+    {#- Inject Thinking token at the very top of the FIRST system turn -#}
+    {%- if enable_thinking -%}
+        {{- '<|think|>\n' -}}
+        {%- set ns.prev_message_type = 'think' -%}
+    {%- endif -%}
+    {%- if messages and messages[0]['role'] in ['system', 'developer'] -%}
+        {%- if messages[0]['content'] is string -%})TPL";
+        check(!tqserve::template_thinks_by_default(gemma, false), "the real Gemma 4 template does not think");
+        check(!tqserve::thinks_at_start(gemma, false, false, "xhigh"), "Gemma 4, no flag: does not think");
+        check(tqserve::thinks_at_start(gemma, false, true, "xhigh"), "Gemma 4, --reasoning-effort xhigh: thinks");
+        check(tqserve::thinks_at_start(gemma, false, true, "medium"), "Gemma 4, --reasoning-effort medium: thinks");
+        check(!tqserve::thinks_at_start(gemma, false, true, "none"), "Gemma 4, --reasoning-effort none: does not think");
+        check(!tqserve::thinks_at_start("{{ messages }}", false, true, "high"), "an effort does not make a template think that cannot");
     }
     std::filesystem::remove_all(dir);
     std::printf(fail ? "inkling2-reasoning-split: FAIL\n" : "inkling2-reasoning-split: PASS\n");

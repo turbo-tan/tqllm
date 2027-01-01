@@ -70,11 +70,21 @@ inline std::string_view drop_think_label(std::string_view reasoning, const std::
 }
 // What a template does without enable_thinking, as Hugging Face, vLLM and llama.cpp render it: one that gives it the
 // default false (Gemma 4) does not think; the others that name it, or <think>, do.
-inline bool template_thinks_by_default(std::string_view src, bool has_effort) {
+inline std::string without_blanks(std::string_view src) {
     std::string s;
     for (char c : src) if (c != ' ' && c != '\n' && c != '\t' && c != '\r') s += c;
-    if (s.find("enable_thinking|default(false") != std::string::npos) return false;
-    return has_effort || s.find("enable_thinking") != std::string::npos || s.find("<think>") != std::string::npos;
+    return s;
+}
+inline bool template_can_think(std::string_view src, bool has_effort) {
+    return has_effort || src.find("enable_thinking") != std::string_view::npos || src.find("<think>") != std::string_view::npos;
+}
+inline bool template_thinks_by_default(std::string_view src, bool has_effort) {
+    return without_blanks(src).find("enable_thinking|default(false") == std::string::npos && template_can_think(src, has_effort);
+}
+// Started without --reasoning: a named --reasoning-effort other than off / none asks a template that can think to do so.
+inline bool thinks_at_start(std::string_view src, bool has_effort, bool effort_set, const std::string & effort) {
+    return template_thinks_by_default(src, has_effort) ||
+           (effort_set && effort != "off" && effort != "none" && template_can_think(src, has_effort));
 }
 
 // Resolves ServeOptions effort flags, server default effort, and monitor UI effort levels/selection from

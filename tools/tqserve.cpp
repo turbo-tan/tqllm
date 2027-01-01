@@ -1208,11 +1208,11 @@ int main(int argc, char ** argv) {
             template_src = std::move(src);
             has_template = true;
             template_te = tqserve::detect_template_effort(template_src);
-            if (!reasoning_set && tqserve::template_thinks_by_default(template_src, template_te.has_effort)) {
+            if (!reasoning_set && tqserve::thinks_at_start(template_src, template_te.has_effort, effort_set, effort)) {
                 reasoning = true;
                 tqserve::serve_options().tools_effort_low =  // agent requests (tools) think briefly
                     tqserve::tools_effort_low_by_default(reasoning_set, effort_set);
-                std::cerr << "tqserve: thinking on by the template's default; requests with tools: effort low unless they name one"
+                std::cerr << "tqserve: thinking on by " << (effort_set ? "--reasoning-effort" : "the template's default") << "; requests with tools: effort low unless they name one"
                              " (--reasoning on|off to set it for all)\n";
             }
         }
