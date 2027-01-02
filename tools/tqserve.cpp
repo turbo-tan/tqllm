@@ -141,13 +141,15 @@ bool send_all(int fd, const std::string & data) {
     return true;
 }
 
-std::string response(int status, const std::string & body) {
+std::string response(int status, const std::string & body, const std::string & request_id = {}) {
     const char * reason = status == 200 ? "OK" : status == 400 ? "Bad Request" : status == 401 ? "Unauthorized" :
         status == 404 ? "Not Found" : status == 405 ? "Method Not Allowed" : status == 409 ? "Conflict" :
         status == 413 ? "Payload Too Large" :
         status == 431 ? "Request Header Fields Too Large" : "Internal Server Error";
     return "HTTP/1.1 " + std::to_string(status) + " " + reason +
-           "\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: " + std::to_string(body.size()) +
+           "\r\nContent-Type: application/json; charset=utf-8" +
+           (request_id.empty() ? std::string() : "\r\nX-Request-Id: " + request_id) +
+           "\r\nContent-Length: " + std::to_string(body.size()) +
            "\r\nConnection: close\r\n\r\n" + body;
 }
 
@@ -369,6 +371,7 @@ int serve_embeddings(const std::string & model_path, const tqllm::Tokenizer & to
     models += ",\"object\":\"model\",\"owned_by\":\"tqllm\"}]}";
     std::mutex gpu;
     std::atomic<int> inflight{0};
+    std::atomic<uint64_t> next_req_id{0};
     // one thread per connection (at most 64): a slow client, or a long request, never holds up /health or another accept
     auto handle = [&](int client) {
             tqnet::set_recv_timeout(client, 30);
@@ -376,9 +379,13 @@ int serve_embeddings(const std::string & model_path, const tqllm::Tokenizer & to
             std::string error;
             int status = 400;
             std::string body;
-            if (!receive_request(client, request, error, status)) {
+            const bool received = receive_request(client, request, error, status);
+            const std::string req_id = tqserve::resolve_request_id(
+                received ? request.request_id : std::string(),
+                next_req_id.fetch_add(1, std::memory_order_relaxed) + 1);
+            if (!received) {
                 body = tqserve::json_error(error);
-            } else if (!api_key.empty() && request.authorization != "Bearer " + api_key) {
+            } else if (!tqserve::request_authorized(request, api_key)) {
                 status = 401; body = tqserve::json_error("invalid or missing API key");
             } else if (request.method == "GET" && request.path == "/health") {  // never waits for the GPU
                 status = 200; body = "{\"status\":\"ok\"}";
@@ -393,7 +400,7 @@ int serve_embeddings(const std::string & model_path, const tqllm::Tokenizer & to
                                                        [&](const std::function<void()> & fwd) { std::lock_guard<std::mutex> lock(gpu); fwd(); });
             }
         tqnet::set_send_timeout(client, 30);  // a client that stops reading cannot hold its thread forever
-        send_all(client, response(status, body));
+        send_all(client, response(status, body, req_id));
         tqnet::close(client);
     };
     IdleWatch idle{idle_exit_seconds};
@@ -1244,6 +1251,7 @@ int main(int argc, char ** argv) {
         if (!scheduler) ahead_worker.look_for_work();
 
         IdleWatch idle{idle_exit_seconds};
+        std::atomic<uint64_t> next_req_id{0};
         while (running.load(std::memory_order_relaxed)) {
             if (idle.expired(inflight.load())) {
                 std::cerr << "tqserve: idle for " << idle.limit_s << " s with no request in flight; exiting cleanly\n";
@@ -1275,8 +1283,12 @@ int main(int argc, char ** argv) {
             tqserve::Request request;
             std::string error;
             int status = 400;
-            if (!receive_request(client, request, error, status)) {
-                send_all(client, response(status, tqserve::json_error(error)));
+            const bool received = receive_request(client, request, error, status);
+            const std::string req_id = tqserve::resolve_request_id(
+                received ? request.request_id : std::string(),
+                next_req_id.fetch_add(1, std::memory_order_relaxed) + 1);
+            if (!received) {
+                send_all(client, response(status, tqserve::json_error(error), req_id));
                 tqnet::close(client);
                 return;
             }
@@ -1287,8 +1299,8 @@ int main(int argc, char ** argv) {
                 if (!monitor_server->serve(client, request)) tqnet::close(client);
                 return;
             }
-            if (!api_key.empty() && request.authorization != "Bearer " + api_key) {
-                send_all(client, response(401, tqserve::json_error("invalid or missing API key")));
+            if (!tqserve::request_authorized(request, api_key)) {
+                send_all(client, response(401, tqserve::json_error("invalid or missing API key"), req_id));
                 tqnet::close(client);
                 return;
             }
@@ -1307,7 +1319,7 @@ int main(int argc, char ** argv) {
             if (!scheduler && !status_path) hold.lock();
             const auto t_single_q1 = std::chrono::steady_clock::now();
             if (!model.available()) {
-                send_all(client, response(503, tqserve::json_error("layer split unavailable: lost a rank", "server_error")));
+                send_all(client, response(503, tqserve::json_error("layer split unavailable: lost a rank", "server_error"), req_id));
                 tqnet::close(client);
                 return;
             }
@@ -1593,8 +1605,11 @@ int main(int argc, char ** argv) {
                     // multi-box: query every box at once, pick the one expected to answer first (serve/router.hpp)
                     std::vector<tqserve::BoxStatus> boxes(peers.size() + 1);
                     std::vector<std::thread> asks;
+                    const std::string peer_auth = !request.authorization.empty()
+                        ? request.authorization
+                        : (!request.api_key.empty() ? "Bearer " + request.api_key : std::string());
                     for (size_t i = 0; i < peers.size(); ++i)
-                        asks.emplace_back([&, i] { boxes[i + 1] = tqserve::peer_status(peers[i], parsed.prompt_text, request.authorization, 100); });
+                        asks.emplace_back([&, i] { boxes[i + 1] = tqserve::peer_status(peers[i], parsed.prompt_text, peer_auth, 100); });
                     boxes[0] = scheduler->route_status(parsed.prompt_text);
                     boxes[0].state = state_addr;
                     boxes[0].helped = engine.split_experts && engine.tp_rank == 0;
@@ -1698,7 +1713,7 @@ int main(int argc, char ** argv) {
                 } else if (parsed.stream) {
                     stream_started = true;
                     send_all(client, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n"
-                                     "Connection: close\r\n\r\n");
+                                     "X-Request-Id: " + req_id + "\r\nConnection: close\r\n\r\n");
                     // a heartbeat whenever the answer is quiet for 5 s (prefill, a tool call held back): a real event of
                     // the stream's API, so agent clients with an event-idle watchdog keep the stream (stream_heartbeat.hpp)
                     std::unique_ptr<tqserve::ResponsesSse> rsse;
@@ -1914,7 +1929,7 @@ int main(int argc, char ** argv) {
                 }
                 if (parsed.observation) parsed.observation->finish(status == 200 ? "complete" : "failed");
                 if (status != 200 && api == tqserve::Api::Messages) body = tqserve::messages_error(body);
-                send_all(client, response(status, body));
+                send_all(client, response(status, body, req_id));
                 tqnet::close(client);
                 if (status == 200 && parsed.ok && adapt_error.empty() && !scheduler && parsed.batch_prompts.empty()) {
                     // Post idle drain / prefill-ahead strictly after sending and closing the HTTP reply
@@ -1929,7 +1944,7 @@ int main(int argc, char ** argv) {
                 status = known_path ? 405 : 404;
                 body = tqserve::json_error(known_path ? "method not allowed" : "not found");
             }
-            send_all(client, response(status, body));
+            send_all(client, response(status, body, req_id));
             tqnet::close(client);
             };
             if (scheduler || monitor) {

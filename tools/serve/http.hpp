@@ -19,6 +19,8 @@ struct Request {
     std::string path;                 // target, no query string
     std::string query;                // empty when absent
     std::string authorization;
+    std::string api_key;              // x-api-key (Anthropic SDKs and compatible clients)
+    std::string request_id;           // x-request-id (client correlation id, echoed when valid)
     std::string content_type, origin, host, tenant_id;
     bool routed = false;              // X-Tqllm-Routed: sent here by a front door (tqserve --peer); never routed again
     std::string state_owner;          // X-Tqllm-State-Owner (front door only: "host:port;positions=N"): fetch the state from there
@@ -34,7 +36,33 @@ struct Request {
 //  - the header block is capped at max_header bytes (reject, never loop on a hostile client);
 //  - at most one Content-Length header, value v with 0 <= v <= body_limit; body is the first v
 //    bytes; a Content-Length above body_limit is an error;
-//  - any Transfer-Encoding is refused (no chunked); authorization, origin, host and content type are retained; other headers are ignored.
+//  - any Transfer-Encoding is refused (no chunked); authorization, x-api-key, x-request-id, origin, host and content type are retained; other headers are ignored.
+inline bool secret_equals(const std::string & a, const std::string & b) {
+    if (a.size() != b.size()) return false;
+    unsigned char diff = 0;
+    for (size_t i = 0; i < a.size(); ++i) diff |= static_cast<unsigned char>(a[i] ^ b[i]);
+    return diff == 0;
+}
+
+inline bool request_authorized(const Request & req, const std::string & expected_key) {
+    if (expected_key.empty()) return true;
+    static constexpr const char kBearer[] = "Bearer ";
+    if (req.authorization.size() > 7 && req.authorization.compare(0, 7, kBearer) == 0 &&
+        secret_equals(req.authorization.substr(7), expected_key))
+        return true;
+    return !req.api_key.empty() && secret_equals(req.api_key, expected_key);
+}
+
+inline bool valid_request_id(const std::string & id) {
+    if (id.empty() || id.size() > 128) return false;
+    for (unsigned char c : id)
+        if (c <= 0x20 || c >= 0x7f) return false;
+    return true;
+}
+
+inline std::string resolve_request_id(const std::string & incoming, uint64_t seq) {
+    return valid_request_id(incoming) ? incoming : ("req_" + std::to_string(seq));
+}
 inline Request split_request(const uint8_t * in, size_t len, uint64_t body_limit,
                              uint64_t max_header = 65536) {
     Request req;
@@ -114,6 +142,12 @@ inline Request split_request(const uint8_t * in, size_t len, uint64_t body_limit
             return fail("transfer-encoding not supported");
         } else if (name == "authorization") {
             req.authorization = val;
+        } else if (name == "x-api-key") {
+            while (!val.empty() && (val.back() == ' ' || val.back() == '\t')) val.pop_back();
+            req.api_key = val;
+        } else if (name == "x-request-id") {
+            while (!val.empty() && (val.back() == ' ' || val.back() == '\t')) val.pop_back();
+            req.request_id = val;
         } else if (name == "content-type") {
             req.content_type = val;
         } else if (name == "origin") {

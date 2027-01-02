@@ -5,6 +5,7 @@
 // No engine and no CUDA here, so the unit test runs in the CPU build.
 #include "json_out.hpp"
 
+#include <cmath>
 #include <functional>
 #include <map>
 #include <string>
@@ -476,9 +477,13 @@ inline std::string messages_to_chat(const std::string & body, std::string & erro
                 msgs.push_back(std::move(msg));
             } else {
                 for (const auto & b : c->arr)
-                    if (is_str(field(b, "type"), "tool_result"))
+                    if (is_str(field(b, "type"), "tool_result")) {
+                        std::string content = text_parts(field(b, "content"));
+                        if (const auto * ie = field(b, "is_error"); ie && ie->kind == Json::Bool && ie->num != 0)
+                            content = content.empty() ? "[tool error]" : "[tool error] " + content;
                         msgs.push_back(O({{"role", S("tool")}, {"tool_call_id", S(messages_tool_id(str_of(field(b, "tool_use_id"))))},
-                                          {"content", S(text_parts(field(b, "content")))}}));
+                                          {"content", S(std::move(content))}}));
+                    }
                 bool any = false;
                 for (const auto & b : c->arr) {
                     const auto * t = field(b, "type");
@@ -517,13 +522,27 @@ inline std::string messages_to_chat(const std::string & body, std::string & erro
             out.obj.emplace_back("tool_choice", O({{"type", S("function")}, {"function", O({{"name", S(str_of(field(*tc, "name")))}})}}));
     }
     if (const auto * th = field(in, "thinking")) {
-        const bool has_budget = field(*th, "budget_tokens") != nullptr;
+        const auto * budget = field(*th, "budget_tokens");
+        const bool has_budget = budget != nullptr;
         if (is_str(field(*th, "type"), "disabled") && !(has_budget && has_mk)) {
             out.obj.emplace_back("chat_template_kwargs", O({{"enable_thinking", B(false)}}));
         } else if (has_mk) {
             // Preserve Anthropic enabled/adaptive/budgeted/unknown thinking blocks so parse_request fails closed.
             out.obj.emplace_back("thinking", *th);
             out.obj.emplace_back("chat_template_kwargs", O({{"enable_thinking", B(true)}}));
+        } else if (is_str(field(*th, "type"), "enabled") || is_str(field(*th, "type"), "adaptive")) {
+            out.obj.emplace_back("chat_template_kwargs", O({{"enable_thinking", B(true)}}));
+            if (budget && budget->kind == Json::Number) {
+                if (!std::isfinite(budget->num) || budget->num < 0 || budget->num > 2147483647.0 ||
+                    std::floor(budget->num) != budget->num) {
+                    error = "thinking.budget_tokens must be a non-negative integer";
+                    return {};
+                }
+                out.obj.emplace_back("thinking_budget_tokens", *budget);
+            } else if (budget && budget->kind != Json::Null) {
+                error = "thinking.budget_tokens must be a non-negative integer";
+                return {};
+            }
         }
     }
     if (const auto * oc = field(in, "output_config")) {
