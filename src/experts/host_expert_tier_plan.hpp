@@ -638,6 +638,8 @@ inline HostTierTrimResult host_tier_trim_chunk_plan(size_t chunk_bytes, int elas
 }
 
 namespace detail {
+// C++17 std::type_identity_t: CUDA sources include this header as C++17; keeps Pack deduced from pack only.
+template <class T> struct host_tier_identity { using type = T; };
 struct HostTierAcceptTrim {
     constexpr bool operator()(const HostTierTrimResult &) const noexcept { return true; }
 };
@@ -648,7 +650,7 @@ struct HostTierAcceptTrim {
 // total planned bytes do not exceed `want_bytes`, and optional caller predicate `accept_fn` holds.
 template <class Pack, class PackFn, class AcceptFn = detail::HostTierAcceptTrim>
 inline bool host_tier_try_trim_chunks(size_t & chunk_bytes, int & elastic_chunks, size_t & want_bytes,
-                                      const Pack & pack, std::type_identity_t<Pack> * pack_out, int * min_viable_out,
+                                      const Pack & pack, typename detail::host_tier_identity<Pack>::type * pack_out, int * min_viable_out,
                                       size_t max_slot_bytes, size_t min_total_blocks, size_t min_class_blocks,
                                       PackFn && pack_fn, AcceptFn && accept_fn = {}) {
     const size_t trim_align = (pack.packed_bytes >= size_t(kHostThpPageBytes)) ? size_t(kHostThpPageBytes) : size_t(4096);
