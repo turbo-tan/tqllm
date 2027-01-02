@@ -47,7 +47,7 @@ models). Other models and hardware: [docs/SUPPORTED.md](docs/SUPPORTED.md), [Mac
    `--list` shows the model catalog and downloads with a sha256 check).
 
 If it fails: no GPU in the container -> install the NVIDIA Container Toolkit; out of memory -> a smaller file or a
-smaller `CONTEXT`; a GPU older than RTX 30 cannot use the Docker image. A Tesla V100 runs the models whose row in
+smaller `CONTEXT`; a GPU older than RTX 20 cannot use the Docker image, and an RTX 20 runs only Qwen4. A Tesla V100 runs the models whose row in
 [docs/SUPPORTED.md](docs/SUPPORTED.md) names it, from a [source build](docs/guides/quickstart.md#native-build).
 
 ### Recommended settings per model

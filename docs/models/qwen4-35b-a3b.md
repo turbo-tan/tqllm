@@ -26,6 +26,8 @@ For a file in several parts, keep all parts in one folder and pass the first one
 
 - **RTX 3090 24 GB, Tesla V100 16 GB:** tested with a full check. V100 needs a
   [source build](../guides/quickstart.md#native-build).
+- **RTX 20:** from the Docker image or a source build. A contributor ran `Q4_K_M` on two RTX 2080 Ti (source build,
+  `--split layer`, #789); the full check has not been run on RTX 20.
 - **RTX 5060 Ti 16 GB, GB10:** speeds are in [Benchmarks](../BENCHMARKS.md).
 - **Mac:** M5 Pro with 48 GB.
 - **AMD RDNA4 (ROCm, source build):** Radeon AI PRO R9700 32 GiB (`gfx1201`), ROCm 7.1.1, tested with a full coherence gate on `UD-IQ4_XS`, `UD-Q4_K_XL`, and `Q8_0` (host expert tier), DFlash2, native MTP, and `--mmproj` vision. RDNA3 (`gfx1100`) builds, not run yet.

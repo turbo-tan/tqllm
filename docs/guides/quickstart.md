@@ -9,8 +9,9 @@ toolkit): tqserve comes inside it and NVIDIA's CUDA 13 runtime libraries come as
 
 Check the card before the download: `nvidia-smi --query-gpu=name,compute_cap --format=csv`. GPU code by compute
 capability: the x86-64 wheel has 8.6 (RTX 30; RTX 40, 8.9, uses the same code) and 12.0 (RTX 50), the x86-64 image has 7.5
-(RTX 20), 8.6, 8.9 and 12.0, the arm64 wheel and image have 12.1 (GB10). RTX 20 runs Qwen4, tested on two RTX 2080 Ti; FITQ files
-need 8.0 or newer. GTX 16 and T4 (7.5) are not tested. Tesla V100 (7.0) needs a [native build](#native-build); A100 (8.0) is in
+(RTX 20), 8.6, 8.9 and 12.0, the arm64 wheel and image have 12.1 (GB10). RTX 20 runs Qwen4: a contributor tested it
+on two RTX 2080 Ti (source build), the release check has not been run on RTX 20; FITQ files need 8.0 or newer. GTX 16 and
+T4 (7.5) are not tested. Tesla V100 (7.0) needs a [native build](#native-build); A100 (8.0) is in
 none of them and not tested.
 
 ```sh
@@ -46,7 +47,7 @@ docker pull ytan2000/tqllm:latest
 ## Docker quick start
 
 Requires Linux, an NVIDIA GPU, Docker Compose, and NVIDIA Container Toolkit.
-One image tag covers x86-64 PCs with RTX 30, 40 or 50 series GPUs (CUDA architectures 86, 89, 120) and arm64
+One image tag covers x86-64 PCs with RTX 20 (Qwen4 only), 30, 40 or 50 series GPUs (CUDA architectures 75, 86, 89, 120) and arm64
 GB10 / DGX Spark systems (121); `docker pull` picks the right platform and the engine picks its kernels for your GPU at
 start. The image does not cover Apple Silicon: on a Mac, install with `brew install turbo-tan/tap/tqllm` ([Mac guide](mac.md)). On Windows, run the image
 through WSL 2, or build `tqserve.exe` natively ([Windows guide](windows.md)).

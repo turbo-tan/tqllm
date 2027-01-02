@@ -1,5 +1,6 @@
 FROM nvidia/cuda:13.0.1-devel-ubuntu24.04 AS build
-# empty: x86-64 -> RTX 20 / 30 / 40 / 50 series (75;86;89;120), arm64 -> GB10 / DGX Spark (121); the engine picks kernels per GPU
+# empty: x86-64 -> RTX 20 / 30 / 40 / 50 series (75-real;86;89;120), arm64 -> GB10 / DGX Spark (121); the engine picks kernels per GPU
+# 75-real: machine code only. With plain 75 the driver would translate it for an A100 (8.0) and run kernels made for RTX 20.
 ARG CUDA_ARCHITECTURES=
 ARG TARGETARCH
 ARG BUILD_JOBS=4
@@ -68,7 +69,7 @@ COPY third_party ./third_party
 # stays out of the layer (only the three binaries are kept). A stamped tree (CI) checks `tqserve --version` names the commit.
 RUN --mount=type=cache,target=/root/.cache/ccache \
     arch="${CUDA_ARCHITECTURES}"; \
-    if [ -z "$arch" ]; then case "${TARGETARCH:-$(dpkg --print-architecture)}" in arm64) arch=121 ;; *) arch="75;86;89;120" ;; esac; fi; \
+    if [ -z "$arch" ]; then case "${TARGETARCH:-$(dpkg --print-architecture)}" in arm64) arch=121 ;; *) arch="75-real;86;89;120" ;; esac; fi; \
     echo "CUDA architectures: $arch"; \
     export CCACHE_DIR=/root/.cache/ccache CCACHE_MAXSIZE=3G CCACHE_COMPILERCHECK=content; ccache -z; \
     cmake -S . -B /tmp/build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES="$arch" -DBUILD_TESTING=OFF \
