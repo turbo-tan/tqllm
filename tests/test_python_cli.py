@@ -541,6 +541,45 @@ class Cli(unittest.TestCase):
                 self.assertEqual(str(cm.exception), f"tqllm: {value.split('/', 2)[2]} is not a file name inside a repository.")
         self.assertEqual(self.asked, [])
 
+    def test_linux_hub_model_with_file_docker_and_native(self):
+        c = cli.linux_command(["--model", "someone/Some-27B-GGUF/some-Q4.gguf"], vram=24, download=self.fake)
+        self.assertEqual(self.asked, [("someone/Some-27B-GGUF", "some-Q4.gguf")])
+        self.assertEqual(c[c.index("--model") + 1], "/models/some-Q4.gguf")
+
+        self.asked.clear()
+        c_nat = cli.linux_command(["-m", "someone/Some-27B-GGUF/some-Q4.gguf"], vram=24, native="/opt/tqserve", download=self.fake)
+        self.assertEqual(self.asked, [("someone/Some-27B-GGUF", "some-Q4.gguf")])
+        self.assertEqual(c_nat[c_nat.index("-m") + 1], str(cli.models_dir() / "some-Q4.gguf"))
+
+        self.asked.clear()
+        c_eq = cli.linux_command(["--model=someone/Some-27B-GGUF/some-Q4.gguf"], vram=24, download=self.fake)
+        self.assertEqual(self.asked, [("someone/Some-27B-GGUF", "some-Q4.gguf")])
+        self.assertIn("--model=/models/some-Q4.gguf", c_eq)
+
+        self.asked.clear()
+        local_f = cli.models_dir() / "local-Q4.gguf"
+        local_f.parent.mkdir(parents=True, exist_ok=True)
+        local_f.write_bytes(b"x")
+        c_local_eq = cli.linux_command([f"--model={local_f}"], vram=24, download=self.fake)
+        self.assertEqual(self.asked, [])
+        self.assertIn("--model=/models/local-Q4.gguf", c_local_eq)
+
+    def test_linux_hub_repo_single_file_and_traversal_refused(self):
+        c = cli.linux_command(
+            ["--model", "someone/Repo"],
+            vram=24,
+            native="/opt/tqserve",
+            download=self.fake,
+            list_files=lambda r: ["README.md", "m.gguf", "m-draft.gguf"],
+        )
+        self.assertEqual(self.asked, [("someone/Repo", "m.gguf")])
+        self.assertEqual(c[c.index("--model") + 1], str(cli.models_dir() / "m.gguf"))
+
+        self.asked.clear()
+        with self.assertRaises(SystemExit):
+            cli.linux_command(["--model", "someone/Repo/../../x"], vram=24, download=self.fake)
+        self.assertEqual(self.asked, [])
+
     # Linux driver checks and tqllm doctor (1.9.0)
     def test_driver_missing_says_how_to_install(self):
         m = cli.driver_problem("", True)

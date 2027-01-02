@@ -171,6 +171,28 @@ def hub_model(value, download, list_files=None):
     return str(models_dir() / f)
 
 
+def resolve_hub_model_arg(args, download, list_files=None):
+    """Replace any Hugging Face --model / -m value (owner/repo or owner/repo/file.gguf) with its local path."""
+    out = list(args)
+    i = 0
+    while i < len(out):
+        a = out[i]
+        if a in ("--model", "-m") and i + 1 < len(out):
+            local = hub_model(out[i + 1], download, list_files=list_files)
+            if local:
+                out[i + 1] = local
+            i += 2
+            continue
+        for prefix in ("--model=", "-m="):
+            if a.startswith(prefix):
+                local = hub_model(a[len(prefix):], download, list_files=list_files)
+                if local:
+                    out[i] = prefix + local
+                break
+        i += 1
+    return out
+
+
 def vram_gb() -> float:
     """The first NVIDIA card's memory (0 without nvidia-smi)."""
     try:
@@ -324,12 +346,12 @@ def linux_plan(vram, flash_next=False, skip=()):
     return files, args
 
 
-def linux_command(args, vram=None, native=None, download=None):
+def linux_command(args, vram=None, native=None, download=None, list_files=None):
     """The command that serves on Linux: the files of linux_plan downloaded (unless --model is given), then the Docker image
     with the models folder at /models, or a native tqserve with absolute paths."""
     download = download or fetch
     flash_next = "--flash-next" in args
-    out = [a for a in args if a != "--flash-next"]
+    out = resolve_hub_model_arg([a for a in args if a != "--flash-next"], download, list_files=list_files)
     if has_option(out, "--model", "-m"):  # the option wins: settings.yaml is not read at all
         files, model_args, s = [], [], {}
     else:
@@ -360,8 +382,25 @@ def linux_command(args, vram=None, native=None, download=None):
             rel.append("/models/" + a)
         else:
             rel.append(a)
-    pre = str(d) + os.sep  # a model picked from the cache: its host path as the container sees it
-    out = ["/models/" + a[len(pre):] if a.startswith(pre) else a for a in out]
+    prefixes = tuple(dict.fromkeys((str(d) + os.sep, str(d.resolve()) + os.sep)))
+    rewritten = []
+    for a in out:
+        hit = False
+        for pre in prefixes:
+            if a.startswith(pre):
+                rewritten.append("/models/" + a[len(pre):])
+                hit = True
+                break
+            for opt in ("--model=", "-m="):
+                if a.startswith(opt + pre):
+                    rewritten.append(opt + "/models/" + a[len(opt) + len(pre):])
+                    hit = True
+                    break
+            if hit:
+                break
+        if not hit:
+            rewritten.append(a)
+    out = rewritten
     if not has_option(out, "--host"):
         out += ["--host", "0.0.0.0"]
     if not has_option(out, "--port"):
@@ -389,12 +428,7 @@ def serve_args(args, ram=None, download=fetch, exists=remote_exists):
     given_model = has_option(args, "--model", "-m")  # the person's own model: the settings file is not read for it
     model = drafter = vocab = None
     own = []
-    for name in ("--model", "-m"):
-        if name in out and out.index(name) + 1 < len(out):
-            i = out.index(name) + 1
-            local = hub_model(out[i], download)
-            if local:
-                out[i] = local
+    out = resolve_hub_model_arg(out, download)
     if has_option(out, "--model", "-m"):
         given = option(out, "--model") or option(out, "-m") or ""
         # the drafter is for Qwen3.8-27B GGUFs only; with another model tqserve ends
