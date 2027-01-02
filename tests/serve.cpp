@@ -4,6 +4,7 @@
 // (spawns the listener on a loopback port, fires one request, checks the reply);
 // skipped silently when the flag is absent so a CI host can run the pure tests.
 #include "serve/http.hpp"
+#include "serve/peer.hpp"
 #include "serve/server_lease.hpp"
 #include "src/models/muse/glimmer/muse_continuation.hpp"
 #include "tools/serve/api_adapters.hpp"
@@ -95,6 +96,68 @@ void test_split() {
     { // malformed: no method
         auto h = tqserve::split_request(raw("\r\n"), 1u << 20);
         check(!h.ok(), "empty line rejected");
+    }
+    { // Anthropic x-api-key + X-Request-Id parsing, auth parity, and request-id validation
+        const std::string req =
+            "POST /v1/messages HTTP/1.1\r\n"
+            "Host: localhost\r\n"
+            "X-API-Key: sk-anth-123  \r\n"
+            "X-Request-Id: trace_abc-42 \r\n"
+            "Content-Length: 2\r\n"
+            "\r\n{}";
+        auto h = tqserve::split_request(reinterpret_cast<const uint8_t *>(req.data()), req.size(), 1u << 20);
+        check(h.ok(), "anthropic headers split ok");
+        check(h.api_key == "sk-anth-123", "x-api-key parsed and trimmed");
+        check(h.request_id == "trace_abc-42", "x-request-id parsed and trimmed");
+        check(tqserve::request_authorized(h, "sk-anth-123"), "x-api-key authorized");
+        check(!tqserve::request_authorized(h, "wrong-key"), "wrong x-api-key rejected");
+        check(tqserve::request_authorized(h, ""), "empty server key allows request");
+
+        tqserve::Request bearer_only;
+        bearer_only.authorization = "Bearer sk-bearer-9";
+        check(tqserve::request_authorized(bearer_only, "sk-bearer-9"), "bearer authorized");
+        check(!tqserve::request_authorized(bearer_only, "other"), "wrong bearer rejected");
+
+        tqserve::Request no_auth;
+        check(!tqserve::request_authorized(no_auth, "sk-anth-123"), "missing auth rejected");
+
+        check(tqserve::resolve_request_id(h.request_id, 7) == "trace_abc-42", "valid X-Request-Id echoed");
+        check(tqserve::resolve_request_id("", 7) == "req_7", "missing X-Request-Id generates req_seq");
+        check(tqserve::resolve_request_id("bad id\r\nX-Inject: 1", 8) == "req_8", "unsafe X-Request-Id replaced");
+        check(tqserve::resolve_request_id(std::string(129, 'a'), 9) == "req_9", "oversized X-Request-Id replaced");
+    }
+    { // forward_bytes must carry x-api-key auth and safe X-Request-Id to peer boxes
+        tqserve::Request orig;
+        orig.method = "POST";
+        orig.path = "/v1/messages";
+        orig.content_type = "application/json";
+        orig.api_key = "sk-anth-123";
+        orig.request_id = "trace_peer-99";
+        orig.body = raw("{}");
+        const std::string wire = tqserve::forward_bytes(orig, tqserve::Peer{"10.0.0.2", 8086});
+        const auto fwd = tqserve::split_request(reinterpret_cast<const uint8_t *>(wire.data()), wire.size(), 1u << 20);
+        check(fwd.ok(), "forwarded request parses cleanly");
+        check(tqserve::request_authorized(fwd, "sk-anth-123"), "forwarded x-api-key request stays authorized on peer");
+        check(fwd.request_id == "trace_peer-99", "forwarded request preserves valid X-Request-Id");
+
+        // Unsafe client X-Request-Id must never be forwarded into peer headers
+        orig.request_id = "bad\r\nX-Inject: 1";
+        const std::string wire_unsafe = tqserve::forward_bytes(orig, tqserve::Peer{"10.0.0.2", 8086});
+        check(wire_unsafe.find("X-Inject") == std::string::npos, "unsafe X-Request-Id not forwarded");
+        const auto fwd_unsafe = tqserve::split_request(
+            reinterpret_cast<const uint8_t *>(wire_unsafe.data()), wire_unsafe.size(), 1u << 20);
+        check(fwd_unsafe.ok() && fwd_unsafe.request_id.empty(), "unsafe X-Request-Id omitted cleanly");
+    }
+    { // End-to-end Anthropic Messages thinking.budget_tokens -> parse_request
+        std::string aerr;
+        const std::string chat = tqserve::messages_to_chat(
+            R"({"model":"tqllm","max_tokens":256,"thinking":{"type":"enabled","budget_tokens":2048},"messages":[{"role":"user","content":"solve"}]})",
+            aerr);
+        check(aerr.empty(), "messages_to_chat thinking.budget_tokens ok");
+        const auto parsed = tqserve::parse_request(chat, 512, "", true, false, "xhigh");
+        check(parsed.ok, "parse_request accepts forwarded thinking_budget_tokens: " + parsed.error);
+        check(parsed.thinking && parsed.budget_set && parsed.thinking_budget == 2048,
+              "Anthropic thinking.budget_tokens reaches parse_request");
     }
 }
 

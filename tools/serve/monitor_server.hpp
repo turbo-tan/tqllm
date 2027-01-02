@@ -103,7 +103,7 @@ private:
         std::lock_guard<std::mutex> request_lock(request_mutex_);
         if (req.method == "GET" && (req.path == "/chat" || req.path == "/chat/" || req.path == "/arena" || req.path == "/arena/" || (!standalone_ && req.path == "/"))) { send_response(fd, 200, chat_page, true, true); return false; }
         if (req.method == "GET" && (req.path == "/" || req.path == "/monitor" || req.path == "/monitor/")) { send_response(fd, 200, monitor_page, true); return false; }
-        if (!key_.empty() && req.authorization != "Bearer " + key_) {
+        if (!request_authorized(req, key_)) {
             send_response(fd, 401, "{\"error\":\"API key required\"}"); return false;
         }
         if (req.method == "POST" && req.path == "/api/monitor/v1/chat/completions") {
