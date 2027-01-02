@@ -113,7 +113,8 @@ V2DenseRuntimePlan plan_v2_dense_runtime(int rows, int cols, int tokens, uint32_
 void multiply_v2_dense(const Mat & m, const void * x, V2DenseActKind act_kind, void * y, A8OutMode mode, int n,
                        cudaStream_t s, void * workspace, const A8Act * shared_act, float clamp_scale = 0.0f) {
     if (n <= 0) return;
-    if (!m.p || !m.aux || !m.meta || m.rows <= 0 || (m.rows & 127) != 0 || m.cols <= 0 || (m.cols & 127) != 0)
+    if (!m.p || !m.aux || !m.meta || !fitq2_rows_ok(m.rows, m.type == GGML_FITQ2_PLAIN8, (m.layout >> 8) != 0u) ||
+        m.cols <= 0 || (m.cols & 127) != 0)
         throw std::invalid_argument("FITQ2: invalid dense matrix shape or pointers");
     const V2TypeSpec spec = v2_type_spec(m.type);
     require_v2_s8(spec.name);
@@ -448,6 +449,10 @@ public:
     }
     void dequant_h(const Mat & m, __half * out, cudaStream_t s) const override {
         v2_dequantize(m, out, s);
+    }
+    bool has_matvec_ws() const override { return v2_s8_supported(); }
+    void matvec_ws(const Mat & m, const __half * x, void * y, A8OutMode mode, int n, cudaStream_t s, void * ws) const override {
+        multiply_v2_dense(m, x, V2DenseActKind::F16, y, mode, n, s, ws, nullptr);
     }
     void matvec(const Mat & m, const __half * x, __nv_bfloat16 * y, int n, cudaStream_t s) const override {
         multiply_v2_dense(m, x, V2DenseActKind::F16, y, A8OutMode::BF16, n, s, nullptr, nullptr);

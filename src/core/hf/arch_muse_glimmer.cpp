@@ -215,7 +215,8 @@ void hf_map_muse_glimmer(const HfFolder & h, GgufFile & f) {
 
     const std::string P = (h.has("model.language_model.embed_tokens.weight") ||
                            h.has("model.language_model.embed_tokens.weight_packed") ||
-                           h.has("model.language_model.embed_tokens.trellis"))
+                           h.has("model.language_model.embed_tokens.trellis") ||
+                           h.has_fitq2_int8row("model.language_model.embed_tokens"))
         ? "model.language_model."
         : "model.";
     // Pre-quantized MLX affine/MXFP4 checkpoints store U32 packed weights + .scales/.biases;
@@ -226,7 +227,10 @@ void hf_map_muse_glimmer(const HfFolder & h, GgufFile & f) {
         return;
     }
     auto & T = f.tensors;
-    T["token_embd.weight"] = h.has(P + "embed_tokens.trellis")
+    // FITQ 2.0: the token table int8row (.weight.q + .weight.scales), read by row.
+    T["token_embd.weight"] = h.has_fitq2_int8row(P + "embed_tokens")
+        ? h.fitq2_int8row(P + "embed_tokens")
+        : h.has(P + "embed_tokens.trellis")
         ? h.rotated_table(P + "embed_tokens", n_embd)
         : (h.has(P + "embed_tokens.weight_packed") || h.has(P + "embed_tokens.weight_scale_2"))
             ? h.matrix(P + "embed_tokens")
@@ -235,7 +239,8 @@ void hf_map_muse_glimmer(const HfFolder & h, GgufFile & f) {
     T["output_norm.weight"] = h.norm(P + "norm.weight", false);
     std::string head = P + "embed_tokens";  // tied, unless the folder stores a head
     for (const std::string & m : {std::string("lm_head"), P + "lm_head"})
-        if (h.has(m + ".weight") || h.has(m + ".weight_packed") || h.has(m + ".trellis")) {
+        if (h.has(m + ".weight") || h.has(m + ".weight_packed") || h.has(m + ".trellis") || h.has_fitq2_plain8(m) ||
+            h.has_fitq2_packed(m)) {
             head = m;
             break;
         }

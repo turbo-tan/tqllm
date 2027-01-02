@@ -109,6 +109,7 @@ struct DevCtx {
     Buf x, norm, qkvg, q, attn, proj, proj2, peer_proj, gate_up, mlp;
     Buf xh, gemm_w, gemm_c, part, dpos;
     Buf fq4_xt, fq4_meta;
+    Buf a8_ws;  // work buffer of matvec_ws for the largest matrix of this card and a full prompt block
     Buf d_tree_dep, d_tree_anc, d_tree_path, d_tree_kv_descs;
     int tree_kv_descs_slot = -1;
     std::unique_ptr<tqllm_cuda::Int8Gemm> i8;
@@ -415,6 +416,7 @@ struct MuseEngine final : Engine, MemoryLoans {
     void embed_gather(const uint32_t * dtok, int n, bf16 * out);
     void prep_input(Basis b, const bf16 * x, int cols, int n, cudaStream_t s_override = nullptr);
     void gemm_dequant_cublas(const Mat & m, const __half * xh, bf16 * output, int n);
+    bool mul_a8(const Mat & m, const __half * xh, void * y, A8OutMode mode, int n, cudaStream_t s, int step = 0);
     void linear_prepared(const Mat & m, const bf16 * fallback_in, bf16 * output, int n, mk::PrepOut prepared_mode, bool exact_verify = false);
     void linear(const Mat & m, const bf16 * input, bf16 * output, int n, const bf16 * & xh_src, Basis & xh_basis, bool exact_verify = false);
     void linear_head_prepared(const bf16 * last_bf16, mk::PrepOut mode);

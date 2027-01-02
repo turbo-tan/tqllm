@@ -439,8 +439,8 @@ void v2_mma_plain8(const Mat & m, A8Act act, int tokens, int tile, int splits, f
                    void * out, A8OutMode mode, cudaStream_t s,
                    const V2DenseSlices * slices) {
     if (tokens <= 0) return;
-    if (m.rows <= 0 || (m.rows & 127) != 0 || m.cols <= 0 || (m.cols & 127) != 0)
-        throw std::invalid_argument("FITQ2 plain8: rows and cols must be positive multiples of 128");
+    if (!fitq2_rows_ok(m.rows, true, (m.layout >> 8) != 0u || tile != 8) || m.cols <= 0 || (m.cols & 127) != 0)
+        throw std::invalid_argument("FITQ2 plain8: cols must be a multiple of 128, rows of 16 (of 128 for prefill or output rotation)");
     if (splits != 1) throw std::invalid_argument("FITQ2 plain8: splits must be 1");
     require_v2_s8("FITQ2 plain8");
     if (tile == 8) {

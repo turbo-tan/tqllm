@@ -64,6 +64,10 @@ int main() {
         !v2_plan_uses_fused(plan_v2_dense_mma(256, 4096, 4, /*plain8=*/true), 0u) ||
         !v2_plan_uses_fused(plan_v2_dense_mma(256, 4096, 4, /*plain8=*/true), 7u) ||
         v2_plan_uses_fused(plan_v2_dense_mma(256, 4096, 4, /*plain8=*/true), 7u << 8) ||
+        plan_v2_dense_mma(202048, 5632, 64, /*plain8=*/true).tile != 8 ||  // a head that is no multiple of 128 rows
+        plan_v2_dense_mma(202048, 5632, 64, /*plain8=*/true).cap != 8 ||
+        plan_v2_dense_mma(202112, 5632, 64, /*plain8=*/true).tile != 32 ||
+        plan_v2_dense_mma(202112, 5632, 64, /*plain8=*/true).cap != 64 ||
         v2_exact_workspace_bytes(256, 4096, 8, true, 0u, /*plain8=*/true) != 0u ||
         v2_exact_workspace_bytes(256, 4096, 8, true, 7u << 8, /*plain8=*/true) == 0u ||
         v2_exact_workspace_bytes(262144, 5632, 8, true, 7u) != 0u ||

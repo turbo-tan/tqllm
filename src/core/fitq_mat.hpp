@@ -289,6 +289,15 @@ constexpr uint8_t fitq2_layout_code(uint8_t layout) {
     return uint8_t(layout & 0x7fu);
 }
 
+// Row counts a FITQ 2.0 matrix may have. Output rotation and the packed codes work in blocks of 128 rows; a plain8 matrix
+// without output rotation is stored row by row, so a head may have any multiple of 16 (a vocabulary of 202,048 rows).
+#if defined(__CUDACC__) || defined(TQLLM_DEVICE_CODE)
+__host__ __device__
+#endif
+constexpr bool fitq2_rows_ok(int64_t rows, bool plain8, bool rot_out) {
+    return rows > 0 && rows % (plain8 && !rot_out ? 16 : 128) == 0;
+}
+
 #if defined(__CUDACC__) || defined(TQLLM_DEVICE_CODE)
 __host__ __device__
 #endif
