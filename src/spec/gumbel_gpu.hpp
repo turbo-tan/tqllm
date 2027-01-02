@@ -13,7 +13,7 @@ namespace tqllm {
 class GumbelGpuSampler {
 public:
     static constexpr int kMaxRows = 16;
-    static constexpr int kBlocksPerRow = 32;
+    static constexpr int kBlocksPerRow = 64;
     static constexpr int kMaxPenalties = 80;
 
     GumbelGpuSampler() = default;

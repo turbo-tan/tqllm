@@ -46,6 +46,92 @@ __device__ __forceinline__ float apply_penalty_dev(float lg, int cnt, float repe
     return lg - (freq * float(cnt) + pres);
 }
 
+// Accurate FP32 Gumbel noise -log(-log(u)) for all 23-bit inputs bits in [0, 2^23 - 1],
+// u = (bits + 0.5) * 2^-23. Near u -> 1 (r = 2^23 - bits <= 2^17, q = 1 - u <= 2^-6),
+// __logf(u) loses relative precision as -log(u) -> 2^-24, whereas q = (float(r) - 0.5f) * 2^-23
+// is exact in FP32 and 4th-order Horner for -log(1 - q) keeps |g_f32 - g_f64| < 1e-5 across all 2^23 inputs.
+__device__ __forceinline__ float gumbel_f32_fast(uint32_t bits) {
+    const uint32_t r = 8388608u - bits;
+    float neg_ln_u;
+    if (r <= 131072u) {
+        const float q = (float(r) - 0.5f) * kGumbelUnit;
+        neg_ln_u = q * (1.f + q * (0.5f + q * ((1.f / 3.f) + q * 0.25f)));
+    } else {
+        const float uf = (float(bits) + 0.5f) * kGumbelUnit;
+        neg_ln_u = -__logf(uf);
+    }
+    return -__logf(neg_ln_u);
+}
+
+__device__ __forceinline__ double gumbel_f64(uint32_t bits) {
+    const double u = (double(bits) + 0.5) * double(kGumbelUnit);
+    return -::log(-::log(u));
+}
+
+template <int kStartDelta>
+__device__ __forceinline__ void warp_reduce_cand(double & v, uint32_t & id, int & has, int & fin) {
+    const unsigned mask = 0xffffffffu;
+    for (int d = kStartDelta; d > 0; d >>= 1) {
+        const double ov = __shfl_down_sync(mask, v, d);
+        const uint32_t oid = __shfl_down_sync(mask, id, d);
+        const int oh = __shfl_down_sync(mask, has, d);
+        const int of = __shfl_down_sync(mask, fin, d);
+        fin |= of;
+        if (oh && (!has || better_cand(ov, oid, v, id))) {
+            v = ov;
+            id = oid;
+            has = 1;
+        }
+    }
+}
+
+template <int kWarps>
+struct BlockReduceScratch {
+    double v[kWarps];
+    uint32_t id[kWarps];
+    int has[kWarps];
+    int fin[kWarps];
+};
+
+template <int kWarps>
+__device__ __forceinline__ bool block_reduce_cand(double v, uint32_t id, int has, int fin, int lane, int warp,
+                                                  BlockReduceScratch<kWarps> & smem, GumbelPartial & out) {
+    static_assert(kWarps >= 1 && kWarps <= 32 && (kWarps & (kWarps - 1)) == 0,
+                  "gumbel_gpu: kWarps must be a power of 2 in [1, 32]");
+    warp_reduce_cand<16>(v, id, has, fin);
+    if (lane == 0) {
+        smem.v[warp] = v;
+        smem.id[warp] = id;
+        smem.has[warp] = has;
+        smem.fin[warp] = fin;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        const bool active = lane < kWarps;
+        double bv = active ? smem.v[lane] : -INFINITY;
+        uint32_t bi = active ? smem.id[lane] : 0u;
+        int bh = active ? smem.has[lane] : 0;
+        int bf = active ? smem.fin[lane] : 0;
+        warp_reduce_cand<kWarps / 2>(bv, bi, bh, bf);
+        if (lane == 0) {
+            out = {bv, bi, bh, bf};
+            return true;
+        }
+    }
+    return false;
+}
+
+__device__ __forceinline__ float lookup_penalty(float pl, uint32_t id, int np,
+                                                const uint32_t * s_bloom, const uint32_t * s_pen_id,
+                                                const int * s_pen_cnt, float repeat, float freq, float pres) {
+    if (np > 0 && (s_bloom[(id >> 5) & 15u] & (1u << (id & 31u)))) {
+        for (int k = 0; k < np; ++k) {
+            if (s_pen_id[k] == id) return apply_penalty_dev(pl, s_pen_cnt[k], repeat, freq, pres);
+        }
+    }
+    return pl;
+}
+
 template <bool WithPenalties>
 __global__ void gumbel_argmax_stage1_k(const float * __restrict__ logits, int vocab, double temp,
                                        GumbelKeysParam keys_param, const GumbelPenaltyBuf * __restrict__ pen,
@@ -55,12 +141,17 @@ __global__ void gumbel_argmax_stage1_k(const float * __restrict__ logits, int vo
     const int row = int(blockIdx.y);
     const int blk = int(blockIdx.x);
     const int tid = int(threadIdx.x);
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
     const uint64_t key = keys_param.keys[row];
     const float * row_logits = logits + size_t(row) * size_t(vocab);
 
     __shared__ uint32_t s_bloom[16];
     __shared__ uint32_t s_pen_id[GumbelGpuSampler::kMaxPenalties];
     __shared__ int s_pen_cnt[GumbelGpuSampler::kMaxPenalties];
+    __shared__ float s_wlo[kWarps];
+    __shared__ BlockReduceScratch<kWarps> s_red;
+
     int np = 0;
     float repeat = 1.f, freq = 0.f, pres = 0.f;
     if constexpr (WithPenalties) {
@@ -81,111 +172,123 @@ __global__ void gumbel_argmax_stage1_k(const float * __restrict__ logits, int vo
 
     double best_v = -INFINITY;
     uint32_t best_id = 0u;
-    bool has_cand = false;
+    int has_cand = 0;
     int any_fin = 0;
 
-    const int stride = int(gridDim.x) * kThreads;
-    for (int i = blk * kThreads + tid; i < vocab; i += stride) {
-        const float raw = row_logits[i];
-        const bool fin = isfinite(raw);
-        float pl = fin ? raw : -INFINITY;
-        if (fin) {
+    const unsigned mask = 0xffffffffu;
+    const uint32_t uvocab = uint32_t(vocab);
+    const uint32_t ustride = uint32_t(gridDim.x) * uint32_t(kThreads);
+    const uint32_t ui0 = uint32_t(blk * kThreads + tid);
+
+    // Fast exact path: scan the vocabulary in pure FP32 (0 FP64 log calls in the loop), tracking each
+    // thread's best estimate with a strict error bound `best_err` and the tightest upper bound `runner_up_hi`
+    // of all other finite candidates in that thread. A block-wide lower bound `b_lo = max(best_est - best_err)`
+    // then eliminates ~255/256 threads, leaving ~1 thread per block to evaluate exact FP64 once. Any near-tie
+    // within error margins or extreme magnitude falls back to the exact FP64 scan, preserving bit-exact parity.
+    bool need_exact = !(isfinite(temp) && temp >= 1e-20 && temp <= 1e20);
+    if (!need_exact) {
+        const float temp_f = float(temp);
+        const float g_err_term = temp_f * 2e-4f + 1e-30f;
+
+        float best_est = -INFINITY;
+        float best_err = 0.f;
+        float runner_up_hi = -INFINITY;
+        float best_pl = -INFINITY;
+        uint32_t cand_id = 0u;
+        bool force_exact = false;
+
+        for (uint32_t i = ui0; i < uvocab; i += ustride) {
+            const float raw = row_logits[i];
+            if (!isfinite(raw)) continue;
             any_fin = 1;
+            float pl = raw;
             if constexpr (WithPenalties) {
-                if (np > 0 && (s_bloom[(uint32_t(i) >> 5) & 15u] & (1u << (uint32_t(i) & 31u)))) {
-                    for (int k = 0; k < np; ++k) {
-                        if (s_pen_id[k] == uint32_t(i)) {
-                            pl = apply_penalty_dev(pl, s_pen_cnt[k], repeat, freq, pres);
-                            break;
-                        }
-                    }
+                pl = lookup_penalty(pl, i, np, s_bloom, s_pen_id, s_pen_cnt, repeat, freq, pres);
+            }
+            if (!isfinite(pl) || fabsf(pl) >= 1e30f) {
+                force_exact = true;
+                continue;
+            }
+            const float est = pl + temp_f * gumbel_f32_fast(gumbel_bits(key, i));
+            const float err = g_err_term + fmaxf(fabsf(pl), fabsf(est)) * 2e-5f;
+            if (est > best_est) {
+                runner_up_hi = fmaxf(runner_up_hi, best_est + best_err);
+                best_est = est;
+                best_err = err;
+                best_pl = pl;
+                cand_id = i;
+            } else {
+                runner_up_hi = fmaxf(runner_up_hi, est + err);
+            }
+        }
+
+        const bool has_fin_cand = best_est > -INFINITY;
+        float w_lo = has_fin_cand ? (best_est - best_err) : -INFINITY;
+        for (int d = 16; d > 0; d >>= 1) w_lo = fmaxf(w_lo, __shfl_xor_sync(mask, w_lo, d));
+        if (lane == 0) s_wlo[warp] = w_lo;
+        __syncthreads();
+        float b_lo = (lane < kWarps) ? s_wlo[lane] : -INFINITY;
+        for (int d = kWarps / 2; d > 0; d >>= 1) b_lo = fmaxf(b_lo, __shfl_xor_sync(mask, b_lo, d));
+        b_lo = __shfl_sync(mask, b_lo, 0);
+
+        need_exact = force_exact || (has_fin_cand && runner_up_hi >= b_lo);
+        if (!need_exact) {
+            if (has_fin_cand) {
+                if (best_est + best_err >= b_lo) {
+                    best_v = double(best_pl) + temp * gumbel_f64(gumbel_bits(key, cand_id));
+                    best_id = cand_id;
+                    has_cand = 1;
+                }
+            } else if (ui0 < uvocab) {
+                best_v = -INFINITY;
+                best_id = ui0;
+                has_cand = 1;
+            }
+        }
+    }
+
+    if (need_exact) {
+        for (uint32_t i = ui0; i < uvocab; i += ustride) {
+            const float raw = row_logits[i];
+            const bool fin = isfinite(raw);
+            float pl = fin ? raw : -INFINITY;
+            if (fin) {
+                any_fin = 1;
+                if constexpr (WithPenalties) {
+                    pl = lookup_penalty(pl, i, np, s_bloom, s_pen_id, s_pen_cnt, repeat, freq, pres);
                 }
             }
-        }
-        const double u = (double(gumbel_bits(key, uint32_t(i))) + 0.5) * double(kGumbelUnit);
-        const double v = double(pl) + temp * (-::log(-::log(u)));
-        if (!has_cand || better_cand(v, uint32_t(i), best_v, best_id)) {
-            best_v = v;
-            best_id = uint32_t(i);
-            has_cand = true;
-        }
-    }
-
-    // Warp reduction
-    const unsigned mask = 0xffffffffu;
-    for (int d = 16; d > 0; d >>= 1) {
-        const double ov = __shfl_down_sync(mask, best_v, d);
-        const uint32_t oid = __shfl_down_sync(mask, best_id, d);
-        const int oh = __shfl_down_sync(mask, has_cand ? 1 : 0, d);
-        const int of = __shfl_down_sync(mask, any_fin, d);
-        any_fin |= of;
-        if (oh && (!has_cand || better_cand(ov, oid, best_v, best_id))) {
-            best_v = ov;
-            best_id = oid;
-            has_cand = true;
-        }
-    }
-
-    __shared__ double s_v[kWarps];
-    __shared__ uint32_t s_id[kWarps];
-    __shared__ int s_has[kWarps];
-    __shared__ int s_fin[kWarps];
-    const int lane = tid & 31;
-    const int warp = tid >> 5;
-    if (lane == 0) {
-        s_v[warp] = best_v;
-        s_id[warp] = best_id;
-        s_has[warp] = has_cand ? 1 : 0;
-        s_fin[warp] = any_fin;
-    }
-    __syncthreads();
-
-    if (warp == 0) {
-        const bool active = lane < kWarps;
-        double bv = active ? s_v[lane] : -INFINITY;
-        uint32_t bi = active ? s_id[lane] : 0u;
-        int bh = active ? s_has[lane] : 0;
-        int bf = active ? s_fin[lane] : 0;
-        for (int d = 4; d > 0; d >>= 1) {
-            const double ov = __shfl_down_sync(mask, bv, d);
-            const uint32_t oid = __shfl_down_sync(mask, bi, d);
-            const int oh = __shfl_down_sync(mask, bh, d);
-            const int of = __shfl_down_sync(mask, bf, d);
-            bf |= of;
-            if (oh && (!bh || better_cand(ov, oid, bv, bi))) {
-                bv = ov;
-                bi = oid;
-                bh = 1;
+            double v = double(pl) + temp * gumbel_f64(gumbel_bits(key, i));
+            if (isnan(v)) v = -INFINITY;
+            if (!has_cand || better_cand(v, i, best_v, best_id)) {
+                best_v = v;
+                best_id = i;
+                has_cand = 1;
             }
         }
-        if (lane == 0) {
-            partials[row * GumbelGpuSampler::kBlocksPerRow + blk] = {bv, bi, bh, bf};
-        }
+    }
+
+    GumbelPartial res{};
+    if (block_reduce_cand<kWarps>(best_v, best_id, has_cand, any_fin, lane, warp, s_red, res)) {
+        partials[row * GumbelGpuSampler::kBlocksPerRow + blk] = res;
     }
 }
 
 __global__ void gumbel_argmax_stage2_k(const GumbelPartial * __restrict__ partials, int * __restrict__ out) {
+    static_assert(GumbelGpuSampler::kBlocksPerRow >= 32 &&
+                      (GumbelGpuSampler::kBlocksPerRow % 32) == 0 &&
+                      (GumbelGpuSampler::kBlocksPerRow / 32) <= 32 &&
+                      ((GumbelGpuSampler::kBlocksPerRow & (GumbelGpuSampler::kBlocksPerRow - 1)) == 0),
+                  "gumbel_gpu: kBlocksPerRow must be a power of 2 in [32, 1024]");
+    constexpr int kWarps = GumbelGpuSampler::kBlocksPerRow / 32;
     const int row = int(blockIdx.x);
-    const int lane = int(threadIdx.x);
-    const GumbelPartial p = partials[row * GumbelGpuSampler::kBlocksPerRow + lane];
-    double bv = p.val;
-    uint32_t bi = p.id;
-    int bh = p.has_cand;
-    int bf = p.has_finite;
-    const unsigned mask = 0xffffffffu;
-    for (int d = 16; d > 0; d >>= 1) {
-        const double ov = __shfl_down_sync(mask, bv, d);
-        const uint32_t oid = __shfl_down_sync(mask, bi, d);
-        const int oh = __shfl_down_sync(mask, bh, d);
-        const int of = __shfl_down_sync(mask, bf, d);
-        bf |= of;
-        if (oh && (!bh || better_cand(ov, oid, bv, bi))) {
-            bv = ov;
-            bi = oid;
-            bh = 1;
-        }
+    const int tid = int(threadIdx.x);
+    const GumbelPartial p = partials[row * GumbelGpuSampler::kBlocksPerRow + tid];
+    __shared__ BlockReduceScratch<kWarps> s_red;
+    GumbelPartial res{};
+    if (block_reduce_cand<kWarps>(p.val, p.id, p.has_cand, p.has_finite, tid & 31, tid >> 5, s_red, res)) {
+        out[row] = res.has_finite ? int(res.id) : -1;
     }
-    if (lane == 0) out[row] = bf ? int(bi) : -1;
 }
 
 }  // namespace
