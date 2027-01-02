@@ -36,6 +36,8 @@ void test_dense_codes_and_shapes() {
         {GGML_FITQ2_PLAIN8, kFitqCodePlain8, 256, 512,  false, true,  {1, 4, 8, 9, 33}}, // rot_in=1, rot_out=128
         {GGML_FITQ2_PLAIN8, kFitqCodePlain8, 256, 512,  true,  false, {1, 4, 8, 9, 33}}, // rot_in=128, rot_out=1
         {GGML_FITQ2_PLAIN8, kFitqCodePlain8, 256, 512,  true,  true,  {1, 4, 8, 9, 33}}, // rot_in=128, rot_out=128
+        {GGML_FITQ2_PLAIN8, kFitqCodePlain8, 192, 512,  true,  false, {1, 4, 8, 9, 33, 130}}, // a head of 64 rows more than a multiple of 128
+        {GGML_FITQ2_PLAIN8, kFitqCodePlain8, 272, 512,  false, false, {1, 8, 9, 33}},         // 16 rows more
     };
 
     uint32_t seed = 100u;

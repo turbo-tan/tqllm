@@ -797,8 +797,8 @@ V2MatParts resolve_v2_matrix_parts(const V2Manifest & manifest,
                                    const std::map<std::string, SafeTensor> & st_index) {
     const bool plain8 = (code == kFitqCodePlain8);
     if (!plain8 && !fitq_is_v2_packed_code(code)) fail(name, "invalid FITQ 2.0 code");
-    if (rows == 0 || (rows % 128u) != 0 || cols == 0 || (cols % 128u) != 0)
-        fail(name, "rows/cols must be positive multiples of 128");
+    if (!fitq2_rows_ok(rows, plain8, rot_out_log2 != 0u) || cols == 0 || (cols % 128u) != 0)
+        fail(name, "rows/cols must be positive multiples of 128 (rows of 16 for plain8 without output rotation)");
     const bool rot_in_ok = plain8 ? (rot_in_log2 == 0u || rot_in_log2 == 7u) : (rot_in_log2 == 7u);
     if (!rot_in_ok || (rot_out_log2 != 0u && rot_out_log2 != 7u))
         fail(name, "invalid FITQ 2.0 rotation block");
@@ -947,7 +947,7 @@ bool try_validate_fitq2_header(const char * data, size_t size,
     if (expected_code >= 0 && hdr.code != uint8_t(expected_code)) return bad("type/code");
     const bool plain8 = hdr.code == kFitqCodePlain8;
     if (plain8 && require_expert == 1) return bad("code");
-    if (hdr.rows == 0 || (hdr.rows % 128u) != 0) return bad("rows");
+    if (!fitq2_rows_ok(hdr.rows, plain8, hdr.rot_out_log2 != 0)) return bad("rows");
     if (expected_rows > 0 && hdr.rows != uint64_t(expected_rows)) return bad("rows");
     if (hdr.cols == 0 || (hdr.cols % 128u) != 0) return bad("cols");
     if (expected_cols > 0 && hdr.cols != uint64_t(expected_cols)) return bad("cols");

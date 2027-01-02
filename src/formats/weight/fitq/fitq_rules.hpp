@@ -132,8 +132,10 @@ struct V2MmaPlan {
 constexpr V2MmaPlan plan_v2_dense_mma(int rows, int cols, int n, bool plain8 = false) {
     V2MmaPlan p{};
     if (rows <= 0 || cols <= 0 || n <= 0) return p;
-    p.tile = prefill_tile(n);
-    p.cap = n < kV2PrefillMaxCap ? n : kV2PrefillMaxCap;
+    // The prefill kernels own 128 rows per block; other row counts (a plain8 head) stay on the 16-row kernels, 8 tokens a call.
+    const int max_cap = (rows % 128) == 0 ? kV2PrefillMaxCap : 8;
+    p.cap = n < max_cap ? n : max_cap;
+    p.tile = prefill_tile(p.cap);
     p.splits = plain8 ? 1 : v2_split_k(cols, rows, n);
     return p;
 }

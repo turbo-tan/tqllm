@@ -113,7 +113,8 @@ V2DenseRuntimePlan plan_v2_dense_runtime(int rows, int cols, int tokens, uint32_
 void multiply_v2_dense(const Mat & m, const void * x, V2DenseActKind act_kind, void * y, A8OutMode mode, int n,
                        cudaStream_t s, void * workspace, const A8Act * shared_act, float clamp_scale = 0.0f) {
     if (n <= 0) return;
-    if (!m.p || !m.aux || !m.meta || m.rows <= 0 || (m.rows & 127) != 0 || m.cols <= 0 || (m.cols & 127) != 0)
+    if (!m.p || !m.aux || !m.meta || !fitq2_rows_ok(m.rows, m.type == GGML_FITQ2_PLAIN8, (m.layout >> 8) != 0u) ||
+        m.cols <= 0 || (m.cols & 127) != 0)
         throw std::invalid_argument("FITQ2: invalid dense matrix shape or pointers");
     const V2TypeSpec spec = v2_type_spec(m.type);
     require_v2_s8(spec.name);

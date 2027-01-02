@@ -71,11 +71,11 @@ int main() {
     fs::remove_all(dir);
     fs::create_directories(dir);
 
-    const uint64_t L = 2, H = 128, NH = 2, HD = 64, FF = 256, V = 128, QD = NH * HD, KD = HD;
+    const uint64_t L = 2, H = 128, NH = 2, HD = 64, FF = 256, V = 192, QD = NH * HD, KD = HD;
     std::ofstream(dir / "config.json") << R"({
         "architectures": ["MuseGlimmerForConditionalGeneration"],
         "text_config": {
-            "num_hidden_layers": 2, "vocab_size": 128, "max_position_embeddings": 4096, "hidden_size": 128,
+            "num_hidden_layers": 2, "vocab_size": 192, "max_position_embeddings": 4096, "hidden_size": 128,
             "intermediate_size": 256, "num_attention_heads": 2, "num_key_value_heads": 1, "head_dim": 64,
             "rms_norm_eps": 1e-5, "post_norm_eps": 1e-8, "sliding_window": 2048,
             "layer_types": ["sliding_attention", "full_attention"],
@@ -99,14 +99,14 @@ int main() {
     // The token table: int8row, the names of the published files.
     ts[P + "embed_tokens.weight.q"] = u8_rand(V, H, 11);
     ts[P + "embed_tokens.weight.scales"] = positive("F16", V, 0.002f, 0.003f, 12);
-    entry(P + "embed_tokens.weight", R"({"kind":"int8row","shape":[128,128],"parts":{"u8":")" + P +
+    entry(P + "embed_tokens.weight", R"({"kind":"int8row","shape":[192,128],"parts":{"u8":")" + P +
           R"(embed_tokens.weight.q","scale":")" + P + R"(embed_tokens.weight.scales"}})");
-    // The head: plain8 with input signs (rot_in 128).
+    // The head: plain8 with input signs (rot_in 128). 192 rows: a real vocabulary (202,048) is no multiple of 128.
     ts["HEAD.in.lm_head.signs"] = u32_rand({H / 32u}, 13);
     entry("HEAD.in.lm_head", R"({"kind":"signs","block":128,"n":128,"parts":{"bits":"HEAD.in.lm_head.signs"}})");
     ts["lm_head.weight.q"] = u8_rand(V, H, 14);
     ts["lm_head.weight.s_row"] = positive("F32", V, 0.001f, 0.002f, 15);
-    entry("lm_head.weight", R"({"kind":"plain8","shape":[128,128],"rot_in":128,"rot_out":1,"sign_in":"HEAD.in.lm_head",)"
+    entry("lm_head.weight", R"({"kind":"plain8","shape":[192,128],"rot_in":128,"rot_out":1,"sign_in":"HEAD.in.lm_head",)"
                             R"("parts":{"u8":"lm_head.weight.q","s_row":"lm_head.weight.s_row"}})");
     bf16(P + "norm.weight", {H}, 16, 0.05f, 1.0f);
     // Layer 0 down_proj packed fq4 (input signs over FF), every other matrix BF16.
