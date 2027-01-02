@@ -41,29 +41,6 @@ void erase_masked(std::vector<int> & v, const std::vector<uint8_t> & mask) {
 
 }  // namespace
 
-bool NemoChonkCuda::scan_super_moe(bool & local_has_partial, size_t * unbuilt_bank_b) const {
-    local_has_partial = false;
-    if (unbuilt_bank_b) *unbuilt_bank_b = 0;
-    auto add_unbuilt = [&](int mi) {
-        if (unbuilt_bank_b && mi >= 0 && !bank->bank_ready(mi) &&
-            size_t(mi) < moe_slot_bytes.size() && moe_slot_bytes[size_t(mi)] > 0) {
-            *unbuilt_bank_b += moe_bank_bytes(mi, bank->slots(mi)) + kExpertBankMaxPadding;
-        }
-    };
-    for (int blk = lo; blk < hi; ++blk) {
-        const auto & w = local[size_t(blk - lo)];
-        if (!w.has_moe) continue;
-        if (w.float_experts[0].p != nullptr || !bank) return false;
-        const int mi = w.moe_idx;
-        if (mi < 0 || size_t(mi) >= moe_res_first_eligible.size() || !moe_res_first_eligible[size_t(mi)])
-            return false;
-        if (bank->slots(mi) < cfg.n_expert) local_has_partial = true;
-        add_unbuilt(mi);
-    }
-    if (mtp.loaded && mtp.layer.has_moe && !mtp.layer.float_experts[0].p && bank) add_unbuilt(mtp.layer.moe_idx);
-    return true;
-}
-
 bool NemoChonkCuda::prompt_wants_super_window(int total) const {
     if (total < kNemoChonkSuperMinSingleChunkNvme || !has_bf16()) return false;
     bool local_has_partial = false;
@@ -133,6 +110,35 @@ int NemoChonkCuda::choose_super_window(int total, std::vector<int> * pass_widths
     const int min_single = nemochonk_super_min_single_chunk(fitq2_experts, host_tier_partial_ram || host_tier_scan_bypass);
     const bool local_wants_single = single_mode && local_has_partial && wave_slots > 0 && total >= min_single;
 
+    const uint32_t sw_horizon = uint32_t(std::min<uint64_t>(uint64_t(capacity), uint64_t(position) + uint64_t(total)));
+    size_t kv_grow_b = 0;
+    uint64_t in_vram_base_pad = 0u, in_vram_ext_scr_b = 0u, meta_add_b = 0u, cached_ids_elems = 0u;
+    bool all_a8 = false;
+    int in_vram_cap_w = 0;
+    if (can_super && shared_floor_b() == 0u) {
+        if (dsa_kv.lazy() || dsa_ik_kv.lazy()) {
+            const int clamped_h = int(std::min<uint32_t>(sw_horizon, capacity));
+            const int step_rows = std::min(
+                int(capacity),
+                ((clamped_h + kNemoChonkLazyKvStepRows - 1) / kNemoChonkLazyKvStepRows) * kNemoChonkLazyKvStepRows);
+            kv_grow_b = dsa_kv.bytes_needed_for(step_rows) + dsa_ik_kv.bytes_needed_for(step_rows);
+        }
+        in_vram_base_pad = nemochonk_sat_add_u64(
+            uint64_t(unbuilt_planned_bytes()),
+            uint64_t(remaining_lazy_vram_pad(sw_horizon, /*include_verify_snaps=*/false)));
+        in_vram_ext_scr_b = uint64_t(sw_in_vram_ext_scr_est());
+        (void)sw_shared_a8_format(all_a8);
+        in_vram_cap_w = single_mode ? total : std::min({total, max_win, kNemoChonkInVramStreamsMaxTokens});
+        const int in_vram_eff_c = std::min(chunk, std::max(1, in_vram_cap_w));
+        const uint64_t meta_ints = nemochonk_super_meta_ints(cfg.n_expert, in_vram_eff_c, std::max(1, cfg.n_expert_used));
+        for (int b = 0; b < 4; ++b) {
+            if (uint64_t(sw_cache.meta[size_t(b)].host.size()) < meta_ints) {
+                meta_add_b = nemochonk_sat_add_u64(meta_add_b, nemochonk_sat_mul_u64(meta_ints, sizeof(int)));
+            }
+        }
+        cached_ids_elems = uint64_t(sw_cache.pinned_ids.size());
+    }
+
     auto compute_local_w = [&](size_t fv) {
         const size_t eff_free_vram = fv > (unbuilt_bank_b + lazy_idx_b) ? (fv - unbuilt_bank_b - lazy_idx_b) : 0;
         auto try_win = [&](uint64_t ring_b, bool single) {
@@ -149,6 +155,15 @@ int NemoChonkCuda::choose_super_window(int total, std::vector<int> * pass_widths
         if (w == 0 && nvme_ring_b > 0 && !single_mode) {
             // Optional NVMe staging falls back cleanly on OOM; never force tight-RAM hosts out of multi-chunk super-window.
             w = try_win(0u, false);
+        }
+        if (can_super && shared_floor_b() == 0u && w < in_vram_cap_w) {
+            const size_t fv_post_kv = fv > kv_grow_b ? (fv - kv_grow_b) : 0u;
+            const int vram_w = nemochonk_choose_in_vram_super_window(
+                total, chunk, max_win, cfg.hidden, cfg.hc_mult, cfg.moe_latent_dim, cfg.n_expert_used,
+                uint64_t(fv_post_kv), in_vram_base_pad, in_vram_ext_scr_b,
+                cfg.n_expert, all_a8, single_mode,
+                uint64_t(avail_host), meta_add_b, cached_ids_elems, uint64_t(shared_floor_b()));
+            if (vram_w > w) w = vram_w;
         }
         return w;
     };
@@ -272,8 +287,8 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids_all, int wpos_
     }
     valid = false;
     pending_async_promotes.clear();
-    const int max_pass_w = *std::max_element(passes.begin(), passes.end());
-    const int max_pass_subs = (max_pass_w + chunk - 1) / chunk + 2;
+    int max_pass_w = *std::max_element(passes.begin(), passes.end());
+    int max_pass_subs = (max_pass_w + chunk - 1) / chunk + 2;
 
     // Declare RAII work buffers BEFORE `try` so `catch -> fail() -> drain_streams()` finishes all
     // in-flight CUDA kernels/DMAs before device and pinned-host buffers are freed.
@@ -311,45 +326,64 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids_all, int wpos_
         double sw_nvme_wait_ms = 0.0, sw_nvme_gpu_ms = 0.0, sw_ram_gpu_ms = 0.0, sw_cpu_wait_ms = 0.0, sw_fin_ms = 0.0;
         uint64_t sw_res_exps = 0, sw_ram_exps = 0, sw_cpu_exps = 0, sw_nvme_exps = 0, sw_pass_a_nvme_exps = 0;
 
+        bool all_banked_moe_a8 = false;
+        const WeightFormat * const sw_a8_wf = sw_shared_a8_format(all_banked_moe_a8);
+
         // Any pass with max_pass_w <= chunk stays resident in GPU `streams_buf` (zero h_host, zero D2H/H2D bounce).
-        // For medium passes (chunk < max_pass_w <= 6144), keep streams resident in a temporary VRAM allocation when
-        // free VRAM has >= 320 MiB headroom above unbuilt banks + lazy KV pads (eliminates 100% of PCIe/CPU
-        // stream bounce across all 52 layers on incremental prefills).
+        // For medium passes (chunk < max_pass_w <= kNemoChonkInVramStreamsMaxTokens), keep streams resident in a
+        // temporary VRAM allocation when free VRAM has safe headroom above unbuilt banks, lazy pads, arena, and scratch.
+        // If VRAM stream allocation fails and host RAM cannot afford `h_host` fallback, step down pass width in lockstep
+        // across ranks so VRAM-only admission can never fall back to an unaffordable host allocation.
+        const int local_ranks = std::max(1, tp ? tp->local_ranks() : 1);
         const uint32_t sw_horizon = uint32_t(wpos_all + W_all);
-        bool in_vram_streams = (max_pass_w <= chunk);
-        if (!in_vram_streams && max_pass_w <= 6144) {
-            const size_t stream_vram_b = size_t(max_pass_w) * h_stride * sizeof(float);
+        const size_t sw_lazy_pad = remaining_lazy_vram_pad(sw_horizon, /*include_verify_snaps=*/false);
+        const uint64_t in_vram_base_pad = nemochonk_sat_add_u64(uint64_t(unbuilt_planned_bytes()), uint64_t(sw_lazy_pad));
+        const uint64_t in_vram_ext_scr = uint64_t(sw_in_vram_ext_scr_est());
+        auto try_alloc_vram_streams = [&](int cand_w) -> bool {
+            if (cand_w <= chunk) return true;
+            if (cand_w > kNemoChonkInVramStreamsMaxTokens) return false;
+            const uint64_t need_vram = nemochonk_super_in_vram_total_vram_bytes(
+                cand_w, chunk, H, S, L, K, E, all_banked_moe_a8,
+                in_vram_base_pad, in_vram_ext_scr, uint64_t(shared_floor_b()));
+            if (need_vram == std::numeric_limits<uint64_t>::max()) return false;
             size_t free_v = device_free_bytes();
-            const size_t unbuilt_b = unbuilt_planned_bytes();
-            const size_t lazy_b = remaining_lazy_vram_pad(sw_horizon);
-            size_t lazy_idx_b = 0;
-            if (!attn_caches.empty() && capacity > uint32_t(cfg.idx_top_k)) {
-                const size_t idx_horizon = (dsa_kv.lazy() || dsa_ik_kv.lazy())
-                    ? size_t(std::min<uint32_t>(capacity, std::max<uint32_t>(uint32_t(kNemoChonkLazyKvInitRows), sw_horizon)))
-                    : size_t(capacity);
-                const size_t want_idx = size_t(std::min(chunk, kNemoChonkIdxChunk)) * idx_horizon;
-                if (dsa_idx_scores_cap < want_idx) lazy_idx_b = want_idx * sizeof(float);
-            }
-            const size_t ext_scr_est = (bank && bank->transient_scratch_slots() == 0 && sw_transient_slots >= 2 &&
-                                        max_slot_b > 0 && host_tier_enabled_in_bank && host_tier)
-                                           ? (size_t(sw_transient_slots) * max_slot_b + (size_t(1) << 20))
-                                           : 0u;
-            const size_t dev_arena_est =
-                size_t(max_pass_w) * size_t(L) * (sizeof(float) + sizeof(__half)) +
-                size_t(max_pass_w) * size_t(K) * sizeof(float) +
-                size_t(std::min(chunk, max_pass_w) * K) * size_t(L) * sizeof(__half) + (size_t(16) << 20);
-            const size_t keep_pad = shared_floor_b() + std::max(size_t(320) << 20,
-                                             unbuilt_b + lazy_b + lazy_idx_b + ext_scr_est + dev_arena_est + (size_t(256) << 20));
-            if (free_v <= keep_pad + stream_vram_b) {
+            if (uint64_t(free_v) <= need_vram) {
                 trim_cuda_mempool();
                 free_v = device_free_bytes();
             }
-            if (free_v > keep_pad + stream_vram_b) {
-                sp.vram_streams_mem = nemochonk_detail::try_alloc_async(stream_vram_b, s());
-                if (sp.vram_streams_mem) {
-                    sp.vram_streams = static_cast<float *>(sp.vram_streams_mem.get());
-                    in_vram_streams = true;
-                }
+            if (uint64_t(free_v) <= need_vram) return false;
+            const uint64_t stream_vram_b = nemochonk_super_streams_vram_bytes(cand_w, H, S);
+            sp.vram_streams_mem = nemochonk_detail::try_alloc_async(size_t(stream_vram_b), s());
+            if (!sp.vram_streams_mem) return false;
+            sp.vram_streams = static_cast<float *>(sp.vram_streams_mem.get());
+            return true;
+        };
+        bool in_vram_streams = (max_pass_w <= chunk) || try_alloc_vram_streams(max_pass_w);
+        int ok_w = max_pass_w;
+        if (!in_vram_streams && max_pass_w > chunk) {
+            const uint64_t host_avail_tot = uint64_t(host_available_ram_bytes());
+            const uint64_t host_fallback_b = nemochonk_super_prefill_host_bytes(max_pass_w, H, S, K, chunk, 0u, false);
+            if (!nemochonk_super_host_fallback_fits(host_fallback_b, host_avail_tot / uint64_t(local_ranks),
+                                                    host_avail_tot, uint64_t(shared_floor_b()))) {
+                ok_w = nemochonk_super_step_down_vram_streams(
+                    max_pass_w, chunk, uint64_t(shared_floor_b()), try_alloc_vram_streams);
+                in_vram_streams = true;  // either stepped-down vram_streams or chunk-sized streams_buf (0 B h_host)
+            }
+        }
+        if (tp && tp->world() > 1 && max_pass_w > chunk) {
+            const int32_t mine_w = int32_t(ok_w);
+            std::vector<int32_t> all_w(size_t(tp->world()), mine_w);
+            tp->ctl_all_gather(&mine_w, all_w.data(), sizeof(int32_t));
+            ok_w = int(*std::min_element(all_w.begin(), all_w.end()));
+        }
+        if (ok_w < max_pass_w) {
+            passes = nemochonk_split_passes_to_cap(W_all, chunk, ok_w);
+            max_pass_w = *std::max_element(passes.begin(), passes.end());
+            max_pass_subs = (max_pass_w + chunk - 1) / chunk + 2;
+            if (max_pass_w <= chunk) {
+                sp.vram_streams_mem.reset();
+                sp.vram_streams = nullptr;
+                in_vram_streams = true;
             }
         }
         // Allow CPU-lane Pass-B offload up to the partial-RAM super-window cap (async_x_f32_ compacts to active rows).
@@ -363,30 +397,6 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids_all, int wpos_
                 }
             }
         }
-        auto layer_a8_fmt = [&](const NemoChonkLayer & lw) -> const WeightFormat * {
-            if (lw.moe_idx < 0 || size_t(lw.moe_idx) >= moe_a8_in_desc.size()) return nullptr;
-            const auto & d = moe_a8_in_desc[size_t(lw.moe_idx)];
-            if (!d.meta || !d.fmt || !d.fmt->has_expert_a8() || !d.fmt->has_expert_a8_shared_row_map() ||
-                d.fmt->runtime_expert_format() != d.fmt) {
-                return nullptr;
-            }
-            return d.fmt;
-        };
-        const WeightFormat * sw_a8_wf = nullptr;
-        bool all_banked_moe_a8 = true;
-        int n_banked_moe = 0;
-        for (int blk = lo; blk < hi; ++blk) {
-            const auto & lw = local[size_t(blk - lo)];
-            if (!lw.has_moe || lw.float_experts[0].p || !bank) continue;
-            ++n_banked_moe;
-            if (const WeightFormat * fmt = layer_a8_fmt(lw)) {
-                if (!sw_a8_wf) sw_a8_wf = fmt;
-                else if (sw_a8_wf != fmt) all_banked_moe_a8 = false;
-            } else {
-                all_banked_moe_a8 = false;
-            }
-        }
-        if (n_banked_moe == 0) all_banked_moe_a8 = false;
 
         cudaStream_t copy_s = bank_miss_stream ? bank_miss_stream : (miss_stream ? miss_stream.get() : s());
         cudaStream_t d2h_s = (d2h_stream && d2h_stream.get() != s()) ? d2h_stream.get() : copy_s;
@@ -396,12 +406,11 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids_all, int wpos_
             const size_t alt_b = size_t(chunk) * h_stride * sizeof(float);
             const int eff_chunk_est = std::min(max_pass_w, chunk);
             const size_t arena_est = size_t(nemochonk_super_prefill_dev_bytes(
-                max_pass_w, L, K, eff_chunk_est * K, E, eff_chunk_est));
+                max_pass_w, L, K, eff_chunk_est * K, E, eff_chunk_est, all_banked_moe_a8));
             const size_t free_v = device_free_bytes();
-            alt_need_pad = shared_floor_b() + unbuilt_planned_bytes() + remaining_lazy_vram_pad(sw_horizon) + (size_t(160) << 20);
+            alt_need_pad = shared_floor_b() + unbuilt_planned_bytes() + sw_lazy_pad + (size_t(160) << 20);
             if (free_v > alt_need_pad + arena_est + alt_b) allow_streams_alt = true;
         }
-        const int local_ranks = std::max(1, tp ? tp->local_ranks() : 1);
         sp.allocate(max_pass_w, chunk, H, S, L, E, K, s(), copy_s, d2h_s, sw_cache, nvme_wave_slots, max_slot_b,
                     in_vram_streams, any_cpu_layer, pinned_cpu_x, max_pass_subs, allow_streams_alt, local_ranks,
                     all_banked_moe_a8 ? sw_a8_wf : nullptr, alt_need_pad, shared_floor_b());
@@ -414,15 +423,8 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids_all, int wpos_
             }
         } temp_dq_guard{dequant_half, dequant_half_elems, dequant_half, dequant_half_elems, bank.get(), false};
         const bool want_dq = (!dequant_half && dequant_half_max_elems > 0 && max_pass_w > 288);
-        const bool want_ext_scr = (bank && bank->transient_scratch_slots() == 0 && sw_transient_slots >= 2 &&
-                                   max_slot_b > 0 && host_tier_enabled_in_bank && host_tier);
-        size_t sw_lazy_pad = remaining_lazy_vram_pad(sw_horizon);
-        if (!gdp_states.empty() && !verify_snapshots_ready) {
-            const size_t snap_b = gdp_states.size() * gdp_verify_snapshot_bytes_per_layer(cfg);
-            sw_lazy_pad = (sw_lazy_pad > snap_b) ? (sw_lazy_pad - snap_b) : 0u;
-        }
-        const size_t borrow_pad = unbuilt_planned_bytes() + sw_lazy_pad +
-                                  std::max(nemochonk_indexer_shrink_keep(bank_keep_free, kNemoChonkMinDecodeReserve), shared_floor_b());
+        const bool want_ext_scr = can_borrow_ext_scratch();
+        const size_t borrow_pad = sw_borrow_pad(sw_horizon);
         const bool shared_dq_scratch = sp.borrow_dequant_and_scratch(
             want_dq, dequant_half_max_elems, want_ext_scr, sw_transient_slots, max_slot_b,
             device_free_bytes(), borrow_pad,
@@ -660,7 +662,7 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids_all, int wpos_
                                         !do_sample && !(mtp.loaded && ingest_mtp) &&
                                         !moe_dump->wants(blk);
             const bool sp_layer_a8_ready =
-                is_banked_moe && !skip_final_moe && sp.whole_a8.q != nullptr && layer_a8_fmt(w) == sw_a8_wf;
+                is_banked_moe && !skip_final_moe && sp.whole_a8.q != nullptr && sw_layer_a8_format(w.moe_idx) == sw_a8_wf;
             // Snapshot CPU-lane eligibility before Pass A so Pass B never reads unstaged sp.h_lat_h if plan_slots shrinks.
             const bool sp_layer_cpu_ready = is_banked_moe && !skip_final_moe && sw_cpu_ready && cpu_lane_active(w.moe_idx);
             const bool need_full_h_d2h = !in_vram_streams &&
@@ -740,8 +742,11 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids_all, int wpos_
             bool dense_cold_deferred = false;
 
             const auto t_pa0 = prof_sw ? SwClock::now() : SwClock::time_point{};
-            const bool upfront_vram_recv = (in_vram_streams && !p_last);
-            if (blk == lo && lo > 0 && upfront_vram_recv) {
+            const bool upfront_recv = (blk == lo && lo > 0 && !p_last);
+            const bool upfront_vram_recv = upfront_recv && in_vram_streams;
+            const bool upfront_host_recv = upfront_recv && !in_vram_streams && M >= 2 && sp.h_host != nullptr;
+            const bool load_from_host = (blk > lo) || upfront_host_recv;
+            if (upfront_vram_recv) {
                 // Drain all M incoming peer sub-chunks into resident VRAM upfront on non-final passes so upstream
                 // Finalize finishes after peer copies (~10-20 ms) instead of blocking behind blk==lo Pass-A compute.
                 ScopedStreamSlice recv_slice(streams_buf, streams_buf);
@@ -750,8 +755,27 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids_all, int wpos_
                     relay_streams(/*send=*/false, subs[size_t(rwi)].second);
                     if (rwi == 0) synchronize_blocking("waiting for super-window peer relay");
                 }
+            } else if (upfront_host_recv) {
+                // Drain all M incoming peer sub-chunks into sp.h_host upfront on non-final passes so upstream
+                // Finalize avoids waiting for blk==lo Pass-A compute under Host-TCP backpressure.
+                for (int rwi = 0; rwi < M; ++rwi) {
+                    const int rw_off = subs[size_t(rwi)].first;
+                    const int rw_n = subs[size_t(rwi)].second;
+                    const size_t rslot = size_t(rwi & 1);
+                    ScopedStreamSlice recv_slice(streams_buf, async_stream_io ? async_dev_s[rslot] : streams_base);
+                    if (async_stream_io) sp.d2h_fence(rslot).before(s(), "nemochonk: upfront peer recv D2H");
+                    relay_streams(/*send=*/false, rw_n);
+                    if (rwi == 0) synchronize_blocking("waiting for super-window peer relay");
+                    if (async_stream_io) {
+                        sp.dev_comp[rslot].record(s(), "nemochonk: upfront peer recv ready");
+                        sp.save_async_h_sub(async_dev_s[rslot], rslot, rw_off, rw_n);
+                    } else {
+                        sp.save_h_sub(streams_buf, rw_off, rw_n, rwi, 0);
+                    }
+                }
+                sp.flush_h_out();
             }
-            if (async_stream_io && blk > lo && M > 0) {
+            if (async_stream_io && load_from_host && M > 0) {
                 sp.stage_h2d(async_dev_s, subs, 0, need_full_h_d2h);
             }
             // ---------------- Pass A: sub-chunked Mixer + Shortcut Router + Shared Expert ----------------
@@ -791,7 +815,7 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids_all, int wpos_
                         ? async_dev_s[cur_slot]
                         : (in_vram_streams ? (streams_base + size_t(woff) * h_stride) : streams_base));
 
-                if (blk == lo) {
+                if (!load_from_host) {
                     if (async_stream_io) sp.d2h_fence(cur_slot).before(s(), "nemochonk: Pass-A stream save");
                     if (lo == 0) {
                         if (wi > 0) {
@@ -926,19 +950,7 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids_all, int wpos_
                 if (async_stream_io) {
                     sp.dev_comp[cur_slot].record(s(), "nemochonk: Pass-A compute");
                     if (need_full_h_d2h) {
-                        const size_t bytes = size_t(nw) * h_stride * sizeof(float);
-                        float * dst_host = sp.h_host + size_t(woff) * h_stride;
-                        if (!sp.h_host_reg) {
-                            sp.finish_h_out_slot(cur_slot, "waiting for async Pass-A D2H stage");
-                            dst_host = sw_cache.h_out[cur_slot].host.data();
-                            sp.h_out_woff[cur_slot] = woff;
-                            sp.h_out_nw[cur_slot] = nw;
-                        }
-                        sp.dev_comp[cur_slot].before(d2h_s, "nemochonk: Pass-A compute before its save");
-                        nemochonk_check(cudaMemcpyAsync(dst_host, async_dev_s[cur_slot], bytes,
-                                                        cudaMemcpyDeviceToHost, d2h_s),
-                                        "async saving super-window streams");
-                        sp.d2h_fence(cur_slot).record(d2h_s, "nemochonk: Pass-A stream save");
+                        sp.save_async_h_sub(async_dev_s[cur_slot], cur_slot, woff, nw);
                     } else if (do_sample && wi + 1 == M) {
                         sp.save_h_sub(streams_buf, W - 1, 1, 0, nw - 1);
                     }

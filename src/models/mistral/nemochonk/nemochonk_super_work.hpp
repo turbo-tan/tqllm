@@ -237,6 +237,22 @@ struct NemoChonkSuperWork {
         h2d_fence(slot).record(copy_stream, "nemochonk: super-window stream upload");
     }
 
+    // Caller must have recorded `dev_comp[slot]` on `owner_stream` after writing `src_dev`.
+    void save_async_h_sub(const float * src_dev, size_t slot, int woff, int nw) {
+        const size_t bytes = size_t(nw) * stream_stride * sizeof(float);
+        float * dst_host = h_host + size_t(woff) * stream_stride;
+        if (!h_host_reg) {
+            finish_h_out_slot(slot, "waiting for async super-window stream D2H stage");
+            dst_host = stage->h_out[slot].host.data();
+            h_out_woff[slot] = woff;
+            h_out_nw[slot] = nw;
+        }
+        dev_comp[slot].before(d2h_stream, "nemochonk: super-window stream compute before its save");
+        nemochonk_check(cudaMemcpyAsync(dst_host, src_dev, bytes, cudaMemcpyDeviceToHost, d2h_stream),
+                        "async saving super-window streams");
+        d2h_fence(slot).record(d2h_stream, "nemochonk: super-window stream save");
+    }
+
     ~NemoChonkSuperWork() noexcept {
         settle_fences();
         if (copy_stream && copy_stream != owner_stream) (void)cudaStreamSynchronize(copy_stream);
@@ -347,7 +363,7 @@ struct NemoChonkSuperWork {
 
         auto align256 = [](size_t b) noexcept { return (b + 255u) & ~size_t(255u); };
         // + 2 * batch_cap: the token-sorted scatter map (sorted assignment, source row) of sorted_scatter_map()
-        const size_t meta_ints = size_t(E) + max_group_ints + 4u * size_t(batch_cap);
+        const size_t meta_ints = size_t(nemochonk_super_meta_ints(E, eff_chunk, K));
         const bool arena_a8 = (all_a8_wf != nullptr && all_a8_wf->a8_act_bytes(L, W) > 0);
         const size_t sz_whole_a8 = arena_a8 ? align256(all_a8_wf->a8_act_bytes(L, W)) : 0u;
         const size_t sz_lat_h = arena_a8 ? 0u : align256(size_t(W) * size_t(L) * sizeof(__half));
@@ -433,12 +449,17 @@ struct NemoChonkSuperWork {
         if (scr_half > 0 && max_expert_slot_bytes > 0) {
             const size_t stride = (max_expert_slot_bytes + 4095u) & ~size_t(4095u);
             const int target_wave = std::max(scr_half, 24);
+            const uint64_t host_avail_tot = uint64_t(host_available_ram_bytes());
+            const uint64_t avail_host_rank = host_avail_tot / uint64_t(std::max(1, local_ranks));
             int tried = -1;
             for (int cap : {target_wave, std::max(scr_half, target_wave / 2), scr_half}) {
                 if (cap == tried) continue;
                 tried = cap;
                 if (cache.nvme_holds(cap, stride)) break;
-                if (shared_floor && !nemochonk_shared_room(host_available_ram_bytes(), 2u * size_t(cap) * stride, shared_floor)) continue;
+                if (!nemochonk_super_nvme_ring_fits(cap, uint64_t(stride), avail_host_rank, host_avail_tot,
+                                                    uint64_t(shared_floor))) {
+                    continue;
+                }
                 if (try_take_all(cache.nvme, size_t(cap) * stride)) {  // else the ring of an earlier turn stays
                     cache.nvme_stride = stride;
                     cache.nvme_cap = cap;
@@ -466,11 +487,12 @@ struct NemoChonkSuperWork {
         if (!want_dq && !want_ext_scr) return false;
         const size_t dq_b = want_dq ? (dq_elems * sizeof(__half)) : 0u;
         auto scr_bytes_for = [&](int slots) -> size_t {
-            return max_slot_b * size_t(slots) + 6u * (size_t(65536) + 256u);
+            return size_t(nemochonk_super_ext_scratch_bytes(slots, uint64_t(max_slot_b)));
         };
+        const size_t avail = free_v > need_pad ? (free_v - need_pad) : 0u;
         int ext_slots = want_ext_scr ? sw_slots : 0;
         const size_t full_scr_b = want_ext_scr ? scr_bytes_for(ext_slots) : 0u;
-        if (want_dq && want_ext_scr && free_v > need_pad + dq_b + full_scr_b) {
+        if (want_dq && want_ext_scr && dq_b < avail && full_scr_b < avail - dq_b) {
             void *p_dq = nullptr, *p_scr = nullptr;
             if (cudaMalloc(&p_dq, dq_b) == cudaSuccess && p_dq &&
                 cudaMalloc(&p_scr, full_scr_b) == cudaSuccess && p_scr) {
@@ -488,22 +510,20 @@ struct NemoChonkSuperWork {
         }
         size_t alloc_b = 0;
         bool enable_dq = false;
-        if (want_dq && want_ext_scr && free_v > need_pad + std::max(dq_b, full_scr_b)) {
+        if (want_dq && want_ext_scr && std::max(dq_b, full_scr_b) < avail) {
             alloc_b = std::max(dq_b, full_scr_b);
             enable_dq = true;
-        } else if (want_dq && !want_ext_scr && free_v > need_pad + dq_b) {
+        } else if (want_dq && !want_ext_scr && dq_b < avail) {
             alloc_b = dq_b;
             enable_dq = true;
         }
         if (alloc_b == 0 && want_ext_scr) {
-            for (int sl = sw_slots; sl >= 2; sl -= 2) {
-                const size_t sb = scr_bytes_for(sl);
-                if (free_v > need_pad + sb) {
-                    alloc_b = sb;
-                    ext_slots = sl;
-                    enable_dq = want_dq && (sb >= dq_b);
-                    break;
-                }
+            const int sl = nemochonk_borrow_ext_scratch_slots(sw_slots, uint64_t(max_slot_b),
+                                                              uint64_t(free_v), uint64_t(need_pad));
+            if (sl >= 2) {
+                alloc_b = scr_bytes_for(sl);
+                ext_slots = sl;
+                enable_dq = want_dq && (alloc_b >= dq_b);
             }
         }
         if (alloc_b > 0) {

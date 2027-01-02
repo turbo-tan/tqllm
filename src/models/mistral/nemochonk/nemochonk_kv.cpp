@@ -185,9 +185,9 @@ void NemoChonkKv::init(KvMemory & mem, int layers, int rows, size_t key_row, siz
     if (!store->reserve(rows)) throw std::runtime_error("nemochonk: could not reserve flat KV");
 }
 
-size_t NemoChonkCuda::remaining_lazy_vram_pad(uint32_t horizon) const noexcept {
+size_t NemoChonkCuda::remaining_lazy_vram_pad(uint32_t horizon, bool include_verify_snaps) const noexcept {
     size_t pad = 0;
-    if (!gdp_states.empty() && !verify_snapshots_ready) {
+    if (include_verify_snaps && !gdp_states.empty() && !verify_snapshots_ready) {
         pad += gdp_states.size() * gdp_verify_snapshot_bytes_per_layer(cfg);
     }
     if (!attn_caches.empty() && capacity > uint32_t(cfg.idx_top_k)) {
@@ -215,6 +215,88 @@ size_t NemoChonkCuda::remaining_lazy_vram_pad(uint32_t horizon) const noexcept {
         pad += n_unbuilt * kExpertBankMaxPadding;
     }
     return pad;
+}
+
+size_t NemoChonkCuda::sw_borrow_pad(uint32_t horizon, bool protect_unbuilt_tiers) const noexcept {
+    const size_t unbuilt_b = unbuilt_planned_bytes();
+    const size_t base_keep = (protect_unbuilt_tiers && unbuilt_b > 0u)
+        ? std::max(bank_keep_free, kNemoChonkMinDecodeReserve)
+        : nemochonk_indexer_shrink_keep(bank_keep_free, kNemoChonkMinDecodeReserve);
+    return unbuilt_b + remaining_lazy_vram_pad(horizon, /*include_verify_snaps=*/false) +
+           std::max(base_keep, shared_floor_b());
+}
+
+const WeightFormat * NemoChonkCuda::sw_layer_a8_format(int moe_idx) const noexcept {
+    if (moe_idx < 0 || size_t(moe_idx) >= moe_a8_in_desc.size()) return nullptr;
+    const auto & d = moe_a8_in_desc[size_t(moe_idx)];
+    if (!d.meta || !d.fmt || !d.fmt->has_expert_a8() || !d.fmt->has_expert_a8_shared_row_map() ||
+        d.fmt->runtime_expert_format() != d.fmt) {
+        return nullptr;
+    }
+    return d.fmt;
+}
+
+const WeightFormat * NemoChonkCuda::sw_shared_a8_format(bool & all_banked_moe_a8) const noexcept {
+    all_banked_moe_a8 = false;
+    if (!bank) return nullptr;
+    const WeightFormat * sw_a8_wf = nullptr;
+    bool all_match = true;
+    for (int blk = lo; blk < hi; ++blk) {
+        const auto & lw = local[size_t(blk - lo)];
+        if (!lw.has_moe || lw.float_experts[0].p) continue;
+        const WeightFormat * fmt = sw_layer_a8_format(lw.moe_idx);
+        if (fmt) {
+            if (!sw_a8_wf) sw_a8_wf = fmt;
+            else if (sw_a8_wf != fmt) all_match = false;
+        } else {
+            all_match = false;
+        }
+    }
+    all_banked_moe_a8 = (sw_a8_wf != nullptr) && all_match;
+    return sw_a8_wf;
+}
+
+size_t NemoChonkCuda::sw_in_vram_ext_scr_est() const noexcept {
+    if (!can_borrow_ext_scratch()) return 0u;
+    return size_t(nemochonk_super_ext_scratch_bytes(
+        std::min(sw_transient_slots, kNemoChonkInVramExtScrCapSlots), uint64_t(max_moe_slot_bytes)));
+}
+
+bool NemoChonkCuda::scan_super_moe(bool & local_has_partial, size_t * unbuilt_bank_b) const {
+    local_has_partial = false;
+    if (unbuilt_bank_b) *unbuilt_bank_b = 0;
+    auto add_unbuilt = [&](int mi) {
+        if (unbuilt_bank_b && mi >= 0 && !bank->bank_ready(mi) &&
+            size_t(mi) < moe_slot_bytes.size() && moe_slot_bytes[size_t(mi)] > 0) {
+            *unbuilt_bank_b += moe_bank_bytes(mi, bank->slots(mi)) + kExpertBankMaxPadding;
+        }
+    };
+    for (int blk = lo; blk < hi; ++blk) {
+        const auto & w = local[size_t(blk - lo)];
+        if (!w.has_moe) continue;
+        if (w.float_experts[0].p != nullptr || !bank) return false;
+        const int mi = w.moe_idx;
+        if (mi < 0 || size_t(mi) >= moe_res_first_eligible.size() || !moe_res_first_eligible[size_t(mi)])
+            return false;
+        if (bank->slots(mi) < cfg.n_expert) local_has_partial = true;
+        add_unbuilt(mi);
+    }
+    if (mtp.loaded && mtp.layer.has_moe && !mtp.layer.float_experts[0].p && bank) add_unbuilt(mtp.layer.moe_idx);
+    return true;
+}
+
+bool NemoChonkCuda::has_ready_partial_trunk_bank() const noexcept {
+    if (!bank) return false;
+    for (int blk = lo; blk < hi; ++blk) {
+        const auto & lw = local[size_t(blk - lo)];
+        if (!lw.has_moe || lw.float_experts[0].p) continue;
+        const int mi = lw.moe_idx;
+        if (mi >= 0 && size_t(mi) < moe_slot_bytes.size() && moe_slot_bytes[size_t(mi)] > 0u &&
+            bank->bank_ready(mi) && bank->slots(mi) < cfg.n_expert) {
+            return true;
+        }
+    }
+    return false;
 }
 
 size_t NemoChonkCuda::unbuilt_floor_bytes() const noexcept {

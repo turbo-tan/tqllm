@@ -821,30 +821,6 @@ inline std::vector<uint64_t> nemochonk_split_costs(const NemoChonkVramPlan & pla
     return costs;
 }
 
-inline constexpr int kNemoChonkCpuSmallMax = 16;  // decode/verify + small incremental prefill CPU-lane threshold
-inline constexpr int kNemoChonkSuperMaxPartialRam = 32768;
-inline constexpr int kNemoChonkSuperMinSingleChunk = 64;  // full-RAM heavy-offload single-chunk threshold
-inline constexpr int kNemoChonkSuperMinSingleChunkNvme = kNemoChonkCpuSmallMax + 1;  // NVMe-spill single-chunk threshold
-
-// Shortest prompt a single-chunk super-window takes. The window streams cold experts past the RAM tier, so the answer
-// reads them from disk again: only FITQ 2.0 experts start below 64 tokens.
-inline constexpr int nemochonk_super_min_single_chunk(bool fitq2_experts, bool nvme_spill) noexcept {
-    return fitq2_experts && nvme_spill ? kNemoChonkSuperMinSingleChunkNvme : kNemoChonkSuperMinSingleChunk;
-}
-
-// Transient GPU VRAM required for a layer-outer super-window of `tokens` tokens with sub-batch `batch_cap`:
-// whole_lat_h [tokens, L] FP16 + whole_lat_acc [tokens, L] FP32 + whole_weights [tokens, K] FP32 +
-// d_batch_xh [batch_cap, L] FP16 + quad-buffered metadata (counts[E], groups[E * chunk], gather/scatter[2 * batch_cap]).
-inline uint64_t nemochonk_super_prefill_dev_bytes(int tokens, int latent_dim, int top_k, int batch_cap,
-                                                  int n_expert = 512, int chunk = 512) {
-    if (tokens <= 0 || latent_dim <= 0 || top_k <= 0 || batch_cap <= 0) return 0;
-    const uint64_t t = uint64_t(tokens), L = uint64_t(latent_dim), K = uint64_t(top_k), B = uint64_t(batch_cap);
-    const uint64_t E = uint64_t(std::max(0, n_expert));
-    const uint64_t C = uint64_t(std::max(0, chunk));
-    const uint64_t meta_b = 4u * (E + E * C + 2u * B) * 4u;
-    return t * (L * 6u + K * 4u) + B * L * 2u + meta_b + (uint64_t(4) << 20);
-}
-
 // Transient host RAM required for a layer-outer super-window of `tokens` tokens:
 // - Standard mode (`!in_vram_streams`): h_host [tokens, hc_mult, hidden] FP32 + pinned_ids [tokens, K] int
 //   + 4-slot pinned staging ring + optional NVMe ring.

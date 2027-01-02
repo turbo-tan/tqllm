@@ -1217,7 +1217,16 @@ struct NemoChonkCuda final : Engine, MemoryLoans, ChunkedPrefill {
     void allocate_state();
     void ensure_verify_snapshots();
     void ensure_indexer_scores(int n, int seq_len);
-    size_t remaining_lazy_vram_pad(uint32_t horizon = 0) const noexcept;
+    size_t remaining_lazy_vram_pad(uint32_t horizon = 0, bool include_verify_snaps = true) const noexcept;
+    size_t sw_borrow_pad(uint32_t horizon, bool protect_unbuilt_tiers = false) const noexcept;
+    const WeightFormat * sw_layer_a8_format(int moe_idx) const noexcept;
+    const WeightFormat * sw_shared_a8_format(bool & all_banked_moe_a8) const noexcept;
+    bool can_borrow_ext_scratch() const noexcept {
+        return bank && bank->transient_scratch_slots() == 0 && sw_transient_slots >= 2 &&
+               max_moe_slot_bytes > 0u && host_tier_enabled_in_bank && host_tier;
+    }
+    size_t sw_in_vram_ext_scr_est() const noexcept;
+    bool has_ready_partial_trunk_bank() const noexcept;
     size_t unbuilt_floor_bytes() const noexcept;
     size_t unbuilt_planned_bytes() const noexcept;
     void cap_unbuilt_to_free();
