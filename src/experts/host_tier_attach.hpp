@@ -6,8 +6,18 @@
 
 #include <algorithm>
 #include <cstddef>
+#if defined(__linux__) && defined(__GLIBC__)
+#include <malloc.h>
+#endif
 
 namespace tqllm {
+
+// Return freed glibc load-staging arenas to the OS before measuring MemAvailable or faulting THP chunks.
+inline void host_tier_trim_heap() noexcept {
+#if defined(__linux__) && defined(__GLIBC__)
+    (void) malloc_trim(0);
+#endif
+}
 
 struct HostTierAttachOutcome {
     int added = 0;

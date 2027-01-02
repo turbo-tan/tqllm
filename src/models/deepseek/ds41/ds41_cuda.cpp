@@ -322,7 +322,7 @@ void Ds41Cuda::set_prompt_images(const std::vector<PromptImage> &ims) {
                 throw std::runtime_error("deepseek41: prompt image embedding buffer size overflow");
             std::vector<float>().swap(mm_img_host);
             const size_t mm_bytes = total_rows * size_t(H) * sizeof(float);
-            if (mm_bytes > kDs41HostTierChunk) fit_host_tier(mm_bytes, /*allow_reattach=*/false);
+            if (mm_bytes > (host_tier ? host_tier->chunk_bytes() : kDs41HostTierChunk)) fit_host_tier(mm_bytes, /*allow_reattach=*/false);
             mm_img_host.resize(total_rows * size_t(H));
         }
         std::vector<Ds41PendingImage> pending;

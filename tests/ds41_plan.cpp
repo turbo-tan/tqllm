@@ -1,6 +1,7 @@
 // Pure CPU tests for DeepSeek-V4.1 VRAM budget, bank borrowing, and hot-preserving prefill lot planning.
 #include "bank_loans.hpp"
 #include "ds41_plan.hpp"
+#include "ds41_plan_host_tier_tests.hpp"
 #include "ds41_swa_points.hpp"
 #include "expert_heat_policy.hpp"
 #include "layer_split.hpp"
@@ -1987,6 +1988,7 @@ int main() {
     test_adaptive_heat_policy();
     test_coexec_partitioners();
     test_determinism_planners();
+    ds41_plan_tests::run_host_tier_tests(check);
     if (failures) return 1;
     std::puts("ds41_plan: ok");
     return 0;

@@ -175,7 +175,7 @@ int Ds41Cuda::prepare_super_prefill(int total, int win_cap, int cand_stride, Ds4
     const size_t pending_tier_b = (!host_tier_fitted_once && host_tier) ? (host_tier_plan.want_bytes * local_ranks) : 0;
     const size_t host_reserve =
         (host_tier ? host_tier_plan.reserve_bytes : kDs41MinDecodeReserve) + base_scratch + lazy_engram +
-        lazy_nvme_ring + kDs41HostTierChunk + (size_t(4) << 30);
+        lazy_nvme_ring + (host_tier ? host_tier->chunk_bytes() : kDs41HostTierChunk) + (size_t(4) << 30);
     const size_t effective_avail = cur_avail_ram > pending_tier_b ? (cur_avail_ram - pending_tier_b) : 0;
     const size_t unpinned_extra = effective_avail > host_reserve ? (effective_avail - host_reserve) : 0;
     const size_t base_free_host = unpinned_extra / local_ranks;

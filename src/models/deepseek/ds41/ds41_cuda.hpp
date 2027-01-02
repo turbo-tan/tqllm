@@ -47,7 +47,7 @@ void ds41_calibrate_cpu_lane(Engine &engine);
 // Planned HostTier budget summary for coordinating fair startup chunk caps across local multi-GPU ranks.
 Ds41HostTierBudget ds41_host_tier_budget(const Engine &engine);
 // Attach/fit elastic pinned host expert tier chunks after --fit settles (avoids pinning host RAM during OOM retries).
-void ds41_fit_host_tier(Engine &engine, int max_chunks = -1);
+void ds41_fit_host_tier(Engine &engine, int max_chunks = -1, int explicit_reserve_override = -1);
 // Tests: every layer-major prefill lends all banks (built ones through the ledger) as if memory were short, computing
 // borrowed layers on temporary banks of `temp_slots` (0: the default size); and the capacity of a layer's bank (0: none).
 void ds41_force_prefill_borrow(Engine &engine, bool on, int temp_slots = 0);
