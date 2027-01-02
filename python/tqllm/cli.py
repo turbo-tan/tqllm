@@ -591,7 +591,8 @@ def choose_model(args, mac, ask=input, out=sys.stderr, tty=None, default=None):
             continue
         e = models[n - 1] if n <= len(models) else None
         remember(str(e["path"]) if e else "default")
-        if own and (e is None or e["path"] == models_dir() / own[0][1][1]):  # the file's model: its own drafter and vocabulary
+        # the file's model: its own drafter and vocabulary; real paths on both sides (the file keeps one, a Mac's /var is a link)
+        if own and (e is None or e["path"].resolve() == (models_dir() / own[0][1][1]).resolve()):
             return []
         if e and not mac and e["path"].name == default:  # Linux: the default file keeps linux_plan's drafter + vocab
             return []

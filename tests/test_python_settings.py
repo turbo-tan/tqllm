@@ -9,10 +9,12 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "python"))
 from tqllm import cli, settings  # noqa: E402
 
+REAL_TMP = os.path.realpath(tempfile.gettempdir())  # a Mac's /var is a link to /private/var; settings.pair() keeps the real path
+
 
 class Settings(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp = tempfile.TemporaryDirectory(dir=REAL_TMP)
         patch = mock.patch.dict(os.environ, {"TQLLM_HOME": self.tmp.name})
         patch.start()
         self.addCleanup(patch.stop)  # XDG_CONFIG_HOME and TQLLM_HOME go back as they were
@@ -141,7 +143,7 @@ class LinuxOptions(unittest.TestCase):
     """The command line wins over settings.yaml, one option at a time (python/tqllm/cli.py)."""
 
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp = tempfile.TemporaryDirectory(dir=REAL_TMP)
         patch = mock.patch.dict(os.environ, {"TQLLM_HOME": self.tmp.name})
         patch.start()
         self.addCleanup(patch.stop)
@@ -198,7 +200,7 @@ class SettingsAndMenu(unittest.TestCase):
     """settings.yaml names the model of the numbered menu and of the Mac serve (python/tqllm/cli.py)."""
 
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp = tempfile.TemporaryDirectory(dir=REAL_TMP)
         patch = mock.patch.dict(os.environ, {"TQLLM_HOME": self.tmp.name})
         patch.start()
         self.addCleanup(patch.stop)
@@ -247,6 +249,28 @@ class SettingsAndMenu(unittest.TestCase):
         self.assertIn("3) C-7B.gguf", text)
         self.assertEqual(a, [])
         self.assertEqual(cli.last_choice(), str(self.d / "C-7B.gguf"))
+
+    def test_menu_of_the_file_model_through_a_linked_folder_returns_nothing(self):
+        """The models folder reached through a symbolic link, as every temporary folder on a Mac (/var is /private/var): the
+        file names the model by its real path, the cache by the linked one; picking it must still use the file's drafter and
+        vocabulary (4.0 Mac run, 2027-01-02)."""
+        real = Path(self.tmp.name) / "real"
+        real.mkdir()
+        link = Path(self.tmp.name) / "link"
+        link.symlink_to(real, target_is_directory=True)
+        with mock.patch.dict(os.environ, {"TQLLM_HOME": str(link)}):
+            self.d = cli.models_dir()
+            self.d.mkdir(parents=True)
+            self.cache("A-7B.gguf", "B-7B.gguf")
+            self.settings_files()
+            d = real / "models"  # the real paths, as settings.pair() keeps them
+            self.write(f"model: {d / 'C-7B.gguf'}\ndrafter: {d / 'C-7B-DFlash2.gguf'}\ndraft_vocab: {d / 'v.txt'}\n")
+            a, text, asked = self.picker(("3",))
+            self.assertIn("3) C-7B.gguf", text)
+            self.assertEqual(a, [])
+            a = cli.serve_args(a, ram=48, download=self.fake, exists=lambda r, f: True)
+            self.assertEqual(a[a.index("-md") + 1], str(d / "C-7B-DFlash2.gguf"))
+            self.assertEqual(a[a.index("--draft-vocab") + 1], str(d / "v.txt"))
 
     def test_menu_typed_number_is_that_model(self):
         self.cache("A-7B.gguf", "B-7B.gguf")
