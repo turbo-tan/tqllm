@@ -311,6 +311,7 @@ void MuseEngine::cleanup_cuda() {
         d.xh = Buf{};
         d.fq4_xt = Buf{};
         d.fq4_meta = Buf{};
+        d.a8_ws = Buf{};
         d.d_tree_dep = Buf{};
         d.d_tree_anc = Buf{};
         d.d_tree_path = Buf{};

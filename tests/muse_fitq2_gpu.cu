@@ -1,6 +1,8 @@
 // Muse Glimmer from a FITQ 2.0 folder on the GPU: the steps that run as recorded graphs (one token, and a verify block) get a
 // prepared work buffer, and the logits are those of the same weights stored as BF16, up to the 8-bit inputs of FITQ 2.0.
+// On one card, and with one layer on each of two cards (both halves on the same card when there is only one).
 #include "dequant_host.hpp"
+#include "dev_alloc.cuh"
 #include "gguf.hpp"
 #include "graph_capture.hpp"
 #include "muse_engine.hpp"
@@ -84,9 +86,23 @@ struct DeviceRows {
     float * out() const { return static_cast<float *>(p); }
 };
 
-// A prompt read in one block, then single tokens: each is a recorded graph, run again from the second one on.
-static std::vector<std::vector<float>> logits_of(const fs::path & dir) {
-    auto eng = make_muse_engine_gguf(gguf_open(dir.string()), "", 512u, "", "bf16", false, {}, {}, false, 1, 0);
+// Whether a card of the engine holds a recorded graph for steps of n tokens.
+static bool recorded(const muse_detail::MuseEngine & me, int n) {
+    for (const auto & d : me.devs_) {
+        const auto & plan = d.graph_runner.plan();
+        for (int i = 0; i < 64; ++i)
+            if (plan.slot_live(i) && std::get<0>(plan.slot_key(i)) == n) return true;
+    }
+    return false;
+}
+
+constexpr int kVerify = 12;  // more than the 8 tokens that one call of this head takes
+
+// A prompt read in one block, then single tokens, then a block of drafts with the logits of every row: one entry per row.
+static std::vector<std::vector<float>> logits_of(const fs::path & dir, const std::vector<int> & cards = {}) {
+    const bool split = !cards.empty();
+    auto eng = make_muse_engine_gguf(gguf_open(dir.string()), "", 512u, "", "bf16", split, split ? std::vector<uint32_t>{1u} : std::vector<uint32_t>{},
+                                     cards, false, 1, 0);
     auto & me = static_cast<muse_detail::MuseEngine &>(*eng);
     std::vector<uint32_t> prompt(70);
     for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = uint32_t(1 + (i * 7 + i / 5) % 180);
@@ -96,7 +112,14 @@ static std::vector<std::vector<float>> logits_of(const fs::path & dir) {
         me.step(3u + 11u * s, uint32_t(prompt.size()) + s, true, nullptr);
         out.push_back(host(me.logits(), mf::V));
     }
-    if (me.devs_[0].graph_runner.plan().live_count() == 0) throw std::runtime_error("the one-token step was not recorded as a graph");
+    uint32_t drafts[kVerify], next[kVerify];
+    for (int i = 0; i < kVerify; ++i) drafts[i] = uint32_t(5 + i * 13) % 180u;
+    for (int again = 0; again < 3; ++again) me.verify(drafts, kVerify, uint32_t(prompt.size()) + 4u, next);  // recorded, then run again
+    const auto rows = host(me.verify_logits(), size_t(kVerify) * mf::V);
+    for (int i = 0; i < kVerify; ++i) out.emplace_back(rows.begin() + i * int(mf::V), rows.begin() + (i + 1) * int(mf::V));
+    if (split) return out;  // steps over several cards are not recorded
+    if (!recorded(me, 1)) throw std::runtime_error("the one-token step was not recorded as a graph");
+    if (!recorded(me, kVerify)) throw std::runtime_error("the verify block was not recorded as a graph");
     // The drafter calls the head inside its own graph: recording it must work too, and give the head's own numbers.
     DeviceRows x(8u * mf::H), y(8u * mf::V), z(8u * mf::V);
     const auto head = me.dfl_head();
@@ -134,12 +157,20 @@ int main() {
         fs::create_directories(base / "plain");
         mf::write(base / "fitq2");
         write_plain(base / "fitq2", base / "plain");
-        const auto got = logits_of(base / "fitq2"), want = logits_of(base / "plain");
-        for (size_t s = 0; s < got.size(); ++s) {
-            const double c = correlation(got[s], want[s]);
-            std::printf("step %zu: correlation with the BF16 weights %.5f\n", s, c);
-            if (!(c > 0.995)) std::printf("FAIL: step %zu\n", s), ++failures;
-        }
+        const auto want = logits_of(base / "plain");
+        auto check = [&](const char * name, const std::vector<std::vector<float>> & got) {
+            double worst = 1.0;
+            for (size_t s = 0; s < got.size(); ++s) {
+                const double c = correlation(got[s], want[s]);
+                worst = std::min(worst, c);
+                if (!(c > 0.995)) std::printf("FAIL: %s, row %zu: correlation %.5f\n", name, s, c), ++failures;
+            }
+            std::printf("%s: 4 steps and %d verify rows, lowest correlation with the BF16 weights %.5f\n", name, kVerify, worst);
+        };
+        check("one card", logits_of(base / "fitq2"));
+        const size_t before = tqllm_cuda::dev_bytes();
+        check(devs > 1 ? "two cards" : "two halves on one card", logits_of(base / "fitq2", {0, devs > 1 ? 1 : 0}));
+        if (tqllm_cuda::dev_bytes() != before) std::puts("FAIL: the split engine left device memory behind"), ++failures;
     } catch (const std::exception & e) {
         std::printf("FAIL: %s\n", e.what());
         ++failures;
