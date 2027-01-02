@@ -8,6 +8,7 @@
 #include "ds41_dspark.hpp"
 #include "ds41_fitq2_test_util.hpp"
 #include "ds41_fp4_kv.cuh"
+#include "ds41_hip_dspark_tests.hpp"
 #include "ds41_kernels.cuh"
 #include "engine.hpp"
 #include "fitq_mat.hpp"
@@ -823,98 +824,8 @@ void test_indexer_and_mqa_and_dspark() {
         }
     }
 
-    // DSpark argmax tie-breaking + confidence dot + rowscale roundtrip + cublasGemmStridedBatchedEx.
-    {
-        const int V = 10000;
-        std::vector<float> lg(V, -1.0f), add(V, 0.25f);
-        lg[3721] = 4.5f; add[3721] = 0.5f;  // tied max = 5.0
-        lg[8192] = 4.0f; add[8192] = 1.0f;  // tied max = 5.0 -> lowest index 3721 must win
-        DevBuf<float> d_lg(V), d_add(V), d_tv(tqllm_cuda::kDsparkArgmaxBlocks);
-        DevBuf<int> d_ti(tqllm_cuda::kDsparkArgmaxBlocks), d_out(1);
-        d_lg.put(lg); d_add.put(add);
-        tqllm_cuda::ds41_dspark_add_argmax(d_lg.p, d_add.p, V, d_tv.p, d_ti.p, d_out.p, nullptr);
-        ck(cudaDeviceSynchronize());
-        CHK(d_out.get(1)[0] == 3721);
-
-        const int H = 128, R = 64;
-        std::vector<float> cw(H + R), hn(H), mv(R);
-        double dot = 0.3;
-        for (int i = 0; i < H; ++i) { cw[size_t(i)] = 0.02f * std::sin(float(i)); hn[size_t(i)] = std::cos(float(i)); dot += double(cw[size_t(i)]) * hn[size_t(i)]; }
-        for (int i = 0; i < R; ++i) { cw[size_t(H + i)] = 0.03f * std::cos(float(i)); mv[size_t(i)] = std::sin(float(i)); dot += double(cw[size_t(H + i)]) * mv[size_t(i)]; }
-        DevBuf<float> d_cw(cw.size()), d_hn(H), d_mv(R), d_prob(1);
-        d_cw.put(cw); d_hn.put(hn); d_mv.put(mv);
-        tqllm_cuda::ds41_dspark_conf_dot(d_cw.p, d_hn.p, d_mv.p, H, R, d_prob.p, nullptr, 0.3f);
-        ck(cudaDeviceSynchronize());
-        const double want_p = 1.0 / (1.0 + std::exp(-dot));
-        CHK(std::abs(d_prob.get(1)[0] - want_p) < 1e-6);
-
-        // Rowscale roundtrip: row 0 normal range (scale == 1), row 1 > 65504 (dynamic scale prevents FP16 inf).
-        const int rs_rows = 2, rs_cols = 64;
-        std::vector<float> rx(size_t(rs_rows * rs_cols));
-        for (int j = 0; j < rs_cols; ++j) {
-            rx[size_t(j)] = 3.5f * std::sin(float(j + 1));
-            rx[size_t(rs_cols + j)] = 100000.0f * std::cos(float(j + 1));
-        }
-        DevBuf<float> d_rx(rx.size()), d_rs(rs_rows), d_ry(rx.size());
-        DevBuf<__half> d_rh(rx.size());
-        d_rx.put(rx);
-        tqllm_cuda::ds41_dspark_f32_to_half_rowscale(d_rx.p, d_rh.p, d_rs.p, rs_rows, rs_cols, nullptr);
-        ck(cudaDeviceSynchronize());
-        const auto h_rh = d_rh.get(rx.size());
-        const auto h_scales = d_rs.get(rs_rows);
-        CHK(h_scales[0] == 1.0f && h_scales[1] > 1.0f);
-        std::vector<float> h_ry(rx.size());
-        for (size_t i = 0; i < rx.size(); ++i) {
-            h_ry[i] = __half2float(h_rh[i]);
-            CHK(std::isfinite(h_ry[i]));
-        }
-        d_ry.put(h_ry);
-        tqllm_cuda::ds41_dspark_scale_rows(d_ry.p, d_rs.p, rs_rows, rs_cols, nullptr);
-        ck(cudaDeviceSynchronize());
-        const auto got_ry = d_ry.get(rx.size());
-        for (size_t i = 0; i < rx.size(); ++i) {
-            CHK(std::isfinite(got_ry[i]));
-            const float tol = std::max(5e-3f, std::fabs(rx[i]) * 2e-3f);
-            CHK(std::fabs(got_ry[i] - rx[i]) <= tol);
-        }
-
-        // Direct cublasGemmStridedBatchedEx FP16->FP32 parity (exercises hipBLAS shim used by non-A8 DS4.1 OA).
-        const int batch = 2, bm = 16, bn = 8, bk = 32;
-        std::vector<__half> ha(size_t(batch * bm * bk)), hb(size_t(batch * bk * bn));
-        for (size_t i = 0; i < ha.size(); ++i) ha[i] = __float2half_rn(0.25f * std::sin(float(i + 1)));
-        for (size_t i = 0; i < hb.size(); ++i) hb[i] = __float2half_rn(0.25f * std::cos(float(i + 2)));
-        DevBuf<__half> d_ba(ha.size()), d_bb(hb.size());
-        DevBuf<float> d_bc(size_t(batch * bm * bn));
-        d_ba.put(ha); d_bb.put(hb);
-        cublasHandle_t blas = nullptr;
-        struct BlasGuard {
-            cublasHandle_t h = nullptr;
-            ~BlasGuard() { if (h) (void) cublasDestroy(h); }
-        } bg;
-        CHK(cublasCreate(&blas) == CUBLAS_STATUS_SUCCESS && blas != nullptr);
-        bg.h = blas;
-        const float alpha = 1.0f, beta = 0.0f;
-        CHK(cublasGemmStridedBatchedEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, bm, bn, bk, &alpha,
-                                       d_ba.p, CUDA_R_16F, bk, int64_t(bm * bk),
-                                       d_bb.p, CUDA_R_16F, bk, int64_t(bk * bn),
-                                       &beta, d_bc.p, CUDA_R_32F, bm, int64_t(bm * bn),
-                                       batch, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT) == CUBLAS_STATUS_SUCCESS);
-        ck(cudaDeviceSynchronize());
-        const auto got_bc = d_bc.get(size_t(batch * bm * bn));
-        for (int g = 0; g < batch; ++g) {
-            for (int n = 0; n < bn; ++n) {
-                for (int m = 0; m < bm; ++m) {
-                    double ref = 0.0;
-                    for (int k = 0; k < bk; ++k) {
-                        ref += double(__half2float(ha[size_t(g * bm * bk + m * bk + k)])) *
-                               double(__half2float(hb[size_t(g * bk * bn + n * bk + k)]));
-                    }
-                    const float got = got_bc[size_t(g * bm * bn + n * bm + m)];
-                    CHK(std::isfinite(got) && std::abs(double(got) - ref) < 2e-3);
-                }
-            }
-        }
-    }
+    // DSpark argmax (greedy + coupled Gumbel-max) + conf dot + rowscale + cublasGemmStridedBatchedEx.
+    ds41_hip_tests::run_dspark_and_batched_blas_tests();
     std::fprintf(stderr, "ds41-hip: indexer radix top-k + MQA (FP32/FP4/FP16/Split-K D=512&96) + DSpark + strided-batched GEMM OK\n");
 }
 
