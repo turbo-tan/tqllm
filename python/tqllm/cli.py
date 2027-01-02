@@ -151,6 +151,12 @@ def hub_model(value, download, list_files=None):
     if Path(value).exists() or value.count("/") < 1 or value.startswith(("/", ".", "~")):
         return None
     parts = value.split("/")
+    if ".." not in parts and "\\" not in value and ":" not in value:
+        candidate = models_dir() / value
+        if candidate.exists():
+            return str(candidate)
+    if len(parts) == 2 and value.lower().endswith(".gguf"):
+        raise SystemExit(f"tqllm: model file not found: {value} (checked local path and {models_dir() / value})")
     repo = "/".join(parts[:2])
     if len(parts) > 2:
         f = "/".join(parts[2:])
@@ -162,7 +168,11 @@ def hub_model(value, download, list_files=None):
                 raise SystemExit('huggingface_hub is missing: pip install "huggingface_hub>=0.24"')
             list_files = list_repo_files
         ggufs = [x for x in list_files(repo) if x.endswith(".gguf") and "draft" not in x.lower()]
-        if len(ggufs) != 1:
+        if not ggufs:
+            raise SystemExit(
+                f"tqllm: {repo} has no GGUF file (for a model folder such as EXL3 or FITQ, download it first and pass its local path with --model PATH)"
+            )
+        if len(ggufs) > 1:
             raise SystemExit(f"tqllm: {repo} has {len(ggufs)} model files; pick one: --model {repo}/FILE\n  " + "\n  ".join(ggufs))
         f = ggufs[0]
     from .download import safe_name

@@ -580,6 +580,52 @@ class Cli(unittest.TestCase):
             cli.linux_command(["--model", "someone/Repo/../../x"], vram=24, download=self.fake)
         self.assertEqual(self.asked, [])
 
+    def test_linux_model_subfolder_in_models_dir_and_missing_gguf_and_empty_repo(self):
+        # 1. Existing file in a subfolder of models_dir() must be used locally without asking Hugging Face.
+        sub = cli.models_dir() / "sub"
+        sub.mkdir(parents=True, exist_ok=True)
+        local_sub = sub / "a.gguf"
+        local_sub.write_bytes(b"x")
+        c_docker = cli.linux_command(
+            ["--model", "sub/a.gguf"],
+            vram=24,
+            download=self.fake,
+            list_files=lambda r: self.fail(f"should not query Hugging Face for {r}"),
+        )
+        self.assertEqual(self.asked, [])
+        self.assertEqual(c_docker[c_docker.index("--model") + 1], "/models/sub/a.gguf")
+
+        c_nat = cli.linux_command(
+            ["--model", "sub/a.gguf"],
+            vram=24,
+            native="/opt/tqserve",
+            download=self.fake,
+            list_files=lambda r: self.fail(f"should not query Hugging Face for {r}"),
+        )
+        self.assertEqual(self.asked, [])
+        self.assertEqual(c_nat[c_nat.index("--model") + 1], str(local_sub))
+
+        # 2. Mistyped one-slash local .gguf path reports missing file instead of querying Hugging Face.
+        with self.assertRaises(SystemExit) as cm_miss:
+            cli.linux_command(
+                ["--model", "sub/missing.gguf"],
+                vram=24,
+                download=self.fake,
+                list_files=lambda r: self.fail(f"should not query Hugging Face for {r}"),
+            )
+        self.assertIn("not found", str(cm_miss.exception).lower())
+        self.assertIn("sub/missing.gguf", str(cm_miss.exception))
+        self.assertEqual(self.asked, [])
+
+        # 3. Hugging Face repo with no GGUF (e.g. EXL3 / FITQ folder) explains it has no GGUF and how to pass a local folder.
+        with self.assertRaises(SystemExit) as cm_empty:
+            cli.hub_model("someone/Some-FITQ", self.fake, list_files=lambda r: ["config.json", "model.safetensors"])
+        msg = str(cm_empty.exception).lower()
+        self.assertIn("no gguf", msg)
+        self.assertIn("download", msg)
+        self.assertIn("path", msg)
+        self.assertNotIn("0 model files", msg)
+
     # Linux driver checks and tqllm doctor (1.9.0)
     def test_driver_missing_says_how_to_install(self):
         m = cli.driver_problem("", True)
