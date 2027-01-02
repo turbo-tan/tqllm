@@ -13,12 +13,14 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "python"))
 from tqllm import cli, settings  # noqa: E402
 
+REAL_TMP = os.path.realpath(tempfile.gettempdir())  # a Mac's /var is a link to /private/var; settings.pair() keeps the real path
+
 
 class Cli(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp = tempfile.TemporaryDirectory(dir=REAL_TMP)
         self.saved = os.environ.get("TQLLM_HOME")
-        os.environ["TQLLM_HOME"] = os.path.realpath(self.tmp.name)  # a Mac's /var is /private/var
+        os.environ["TQLLM_HOME"] = self.tmp.name
         self.asked = []
 
     def tearDown(self):
@@ -646,9 +648,9 @@ class CliSettings(unittest.TestCase):
     """settings.yaml: the model, drafter and context it names reach the serve command."""
 
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp = tempfile.TemporaryDirectory(dir=REAL_TMP)
         self.saved = os.environ.get("TQLLM_HOME")
-        os.environ["TQLLM_HOME"] = os.path.realpath(self.tmp.name)  # a Mac's /var is /private/var
+        os.environ["TQLLM_HOME"] = self.tmp.name
         self.asked = []
 
     def tearDown(self):
