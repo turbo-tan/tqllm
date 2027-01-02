@@ -4,6 +4,7 @@
 // (spawns the listener on a loopback port, fires one request, checks the reply);
 // skipped silently when the flag is absent so a CI host can run the pure tests.
 #include "serve/http.hpp"
+#include "serve/peer.hpp"
 #include "serve/server_lease.hpp"
 #include "src/models/muse/glimmer/muse_continuation.hpp"
 #include "tools/serve/api_adapters.hpp"
@@ -124,6 +125,28 @@ void test_split() {
         check(tqserve::resolve_request_id("", 7) == "req_7", "missing X-Request-Id generates req_seq");
         check(tqserve::resolve_request_id("bad id\r\nX-Inject: 1", 8) == "req_8", "unsafe X-Request-Id replaced");
         check(tqserve::resolve_request_id(std::string(129, 'a'), 9) == "req_9", "oversized X-Request-Id replaced");
+    }
+    { // forward_bytes must carry x-api-key auth and safe X-Request-Id to peer boxes
+        tqserve::Request orig;
+        orig.method = "POST";
+        orig.path = "/v1/messages";
+        orig.content_type = "application/json";
+        orig.api_key = "sk-anth-123";
+        orig.request_id = "trace_peer-99";
+        orig.body = raw("{}");
+        const std::string wire = tqserve::forward_bytes(orig, tqserve::Peer{"10.0.0.2", 8086});
+        const auto fwd = tqserve::split_request(reinterpret_cast<const uint8_t *>(wire.data()), wire.size(), 1u << 20);
+        check(fwd.ok(), "forwarded request parses cleanly");
+        check(tqserve::request_authorized(fwd, "sk-anth-123"), "forwarded x-api-key request stays authorized on peer");
+        check(fwd.request_id == "trace_peer-99", "forwarded request preserves valid X-Request-Id");
+
+        // Unsafe client X-Request-Id must never be forwarded into peer headers
+        orig.request_id = "bad\r\nX-Inject: 1";
+        const std::string wire_unsafe = tqserve::forward_bytes(orig, tqserve::Peer{"10.0.0.2", 8086});
+        check(wire_unsafe.find("X-Inject") == std::string::npos, "unsafe X-Request-Id not forwarded");
+        const auto fwd_unsafe = tqserve::split_request(
+            reinterpret_cast<const uint8_t *>(wire_unsafe.data()), wire_unsafe.size(), 1u << 20);
+        check(fwd_unsafe.ok() && fwd_unsafe.request_id.empty(), "unsafe X-Request-Id omitted cleanly");
     }
     { // End-to-end Anthropic Messages thinking.budget_tokens -> parse_request
         std::string aerr;

@@ -1605,9 +1605,7 @@ int main(int argc, char ** argv) {
                     // multi-box: query every box at once, pick the one expected to answer first (serve/router.hpp)
                     std::vector<tqserve::BoxStatus> boxes(peers.size() + 1);
                     std::vector<std::thread> asks;
-                    const std::string peer_auth = !request.authorization.empty()
-                        ? request.authorization
-                        : (!request.api_key.empty() ? "Bearer " + request.api_key : std::string());
+                    const std::string peer_auth = tqserve::peer_authorization(request);
                     for (size_t i = 0; i < peers.size(); ++i)
                         asks.emplace_back([&, i] { boxes[i + 1] = tqserve::peer_status(peers[i], parsed.prompt_text, peer_auth, 100); });
                     boxes[0] = scheduler->route_status(parsed.prompt_text);
@@ -1668,7 +1666,7 @@ int main(int argc, char ** argv) {
                     }
                     if (pick > 0) {
                         const auto & peer = peers[size_t(pick - 1)];
-                        const bool sent = tqserve::peer_proxy(peer, tqserve::forward_bytes(request, peer, owner_hint), client);
+                        const bool sent = tqserve::peer_proxy(peer, tqserve::forward_bytes(request, peer, owner_hint, req_id), client);
                         --inflight[size_t(pick)];
                         if (monitor) monitor->route_forwarded(route_id, sent);
                         if (sent) { tqnet::close(client); return; }

@@ -30,13 +30,6 @@ struct Request {
     bool ok() const { return error.empty(); }
 };
 
-// Splits one full HTTP/1.1 request (headers + body already captured in [in, in+len)) into a
-// Request. Minimal-server rules - refuse what we cannot serve exactly:
-//  - one request line "METHOD SP TARGET SP HTTP/1.x", then headers until the first empty line;
-//  - the header block is capped at max_header bytes (reject, never loop on a hostile client);
-//  - at most one Content-Length header, value v with 0 <= v <= body_limit; body is the first v
-//    bytes; a Content-Length above body_limit is an error;
-//  - any Transfer-Encoding is refused (no chunked); authorization, x-api-key, x-request-id, origin, host and content type are retained; other headers are ignored.
 inline bool secret_equals(const std::string & a, const std::string & b) {
     if (a.size() != b.size()) return false;
     unsigned char diff = 0;
@@ -53,6 +46,12 @@ inline bool request_authorized(const Request & req, const std::string & expected
     return !req.api_key.empty() && secret_equals(req.api_key, expected_key);
 }
 
+inline std::string peer_authorization(const Request & req) {
+    if (!req.authorization.empty()) return req.authorization;
+    if (!req.api_key.empty()) return "Bearer " + req.api_key;
+    return {};
+}
+
 inline bool valid_request_id(const std::string & id) {
     if (id.empty() || id.size() > 128) return false;
     for (unsigned char c : id)
@@ -63,6 +62,14 @@ inline bool valid_request_id(const std::string & id) {
 inline std::string resolve_request_id(const std::string & incoming, uint64_t seq) {
     return valid_request_id(incoming) ? incoming : ("req_" + std::to_string(seq));
 }
+
+// Splits one full HTTP/1.1 request (headers + body already captured in [in, in+len)) into a
+// Request. Minimal-server rules - refuse what we cannot serve exactly:
+//  - one request line "METHOD SP TARGET SP HTTP/1.x", then headers until the first empty line;
+//  - the header block is capped at max_header bytes (reject, never loop on a hostile client);
+//  - at most one Content-Length header, value v with 0 <= v <= body_limit; body is the first v
+//    bytes; a Content-Length above body_limit is an error;
+//  - any Transfer-Encoding is refused (no chunked); authorization, x-api-key, x-request-id, origin, host and content type are retained; other headers are ignored.
 inline Request split_request(const uint8_t * in, size_t len, uint64_t body_limit,
                              uint64_t max_header = 65536) {
     Request req;
