@@ -976,6 +976,7 @@ Dflash2Drafter::HeadFn MuseEngine::dfl_head() {
         for (int r = 0; r < n; r += mc) {
             const int nr = std::min(mc, n - r);
             prep_input(head_.fmt->basis(), x + size_t(r) * size_t(H), H, nr, s);
+            if (mul_a8(head_, cur().xh.as<__half>(), logits + size_t(r) * V, A8OutMode::F32, nr, s)) continue;
             head_.fmt->matvec_f32(head_, cur().xh.as<__half>(), logits + size_t(r) * V, nr, s);
         }
     };

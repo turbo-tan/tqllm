@@ -168,6 +168,11 @@ struct WeightFormat {
     // may reuse it for any narrower call; passing workspace != nullptr of at least this size performs zero allocations
     // (required inside CUDA graph capture). Calling project_a8(..., nullptr) uses stream scratch outside capture.
     virtual size_t a8_workspace_bytes(const Mat &, int /*tokens*/, bool /*has_shared_act*/ = false) const { return 0; }
+    // matvec for engines that keep their inputs as half floats: any number of tokens, `ws` as for project_a8().
+    virtual bool has_matvec_ws() const { return false; }
+    virtual void matvec_ws(const Mat &, const __half * /*x*/, void * /*y*/, A8OutMode, int /*tokens*/, cudaStream_t, void * /*ws*/) const {
+        throw std::logic_error(std::string(name()) + ": no matvec with a work buffer");
+    }
     virtual void project_a8(const Mat &, const float * /*x*/, void * /*y*/, A8OutMode, int /*tokens*/, cudaStream_t,
                             void * /*workspace*/ = nullptr, const A8Act * /*shared_act*/ = nullptr) const;
     // Optional fused pre-activation y = (clamp_scale > 0 ? clamp_scale * tanh(max(x, 0) / clamp_scale) : max(x, 0))^2

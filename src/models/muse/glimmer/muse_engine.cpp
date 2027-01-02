@@ -820,10 +820,14 @@ void MuseEngine::allocate() {
         }
 
         const bool allow_full_dequant = (rank_free[size_t(r)] > rank_kv_est[size_t(r)] + (3ULL << 30));
-        size_t need_gemm_elems = 0;
+        size_t need_gemm_elems = 0, a8_need = 0;
         bool has_nvf4_w4a16 = false;
         auto consider_mat = [&](const Mat & m) {
             if (!m.fmt || !m.p) return;
+            if (m.fmt->has_matvec_ws()) {
+                a8_need = std::max(a8_need, m.fmt->a8_workspace_bytes(m, int(R)));
+                return;
+            }
             if (m.type == 1018 && (exact_policy_.allow_nvf4_dyn_a4 || m.layout == 1u) && m.meta &&
                 tqllm_cuda::nvfp4_dense_mma_supported(m.rows, m.cols)) return;
             if (m.type == 1018) has_nvf4_w4a16 = true;
@@ -847,6 +851,10 @@ void MuseEngine::allocate() {
             else { consider_mat(L.ffn_gate); consider_mat(L.ffn_up); }
             consider_mat(L.ffn_down);
         }
+        if (r == W - 1 && head_.fmt && head_.fmt->has_matvec_ws()) {
+            a8_need = std::max(a8_need, head_.fmt->a8_workspace_bytes(head_, int(max_verify)));
+        }
+        if (a8_need) D.a8_ws = Buf(a8_need);
         if (need_gemm_elems > 0) {
             D.gemm_w_elems = need_gemm_elems;
             D.gemm_w = Buf(D.gemm_w_elems * sizeof(__half));
@@ -1212,6 +1220,20 @@ void MuseEngine::shrink_slot_kv(int s, uint32_t keep_pos) {
     }
 }
 
+// Formats with 8-bit inputs (FITQ 2.0): y = W x for n tokens, `step` at a time (0: all), on the prepared work buffer, so the
+// call may be part of a recorded graph. False: the format has no such call.
+bool MuseEngine::mul_a8(const Mat & m, const __half * xh, void * y, A8OutMode mode, int n, cudaStream_t s, int step) {
+    if (!m.fmt || !m.fmt->has_matvec_ws()) return false;
+    const Buf & ws = cur().a8_ws;
+    const size_t out_bytes = size_t(m.rows) * (mode == A8OutMode::F32 ? sizeof(float) : sizeof(bf16));
+    for (int c0 = 0, nc; c0 < n; c0 += nc) {
+        nc = step > 0 ? std::min(step, n - c0) : n;
+        m.fmt->matvec_ws(m, xh + size_t(c0) * size_t(m.cols), static_cast<char *>(y) + size_t(c0) * out_bytes, mode, nc, s,
+                         a8_dense_ws_fits(m, nc, ws.p, ws.bytes) ? ws.p : nullptr);
+    }
+    return true;
+}
+
 void MuseEngine::linear_prepared(const Mat & m, const bf16 * fallback_in, bf16 * output, int n,
                                  mk::PrepOut prepared_mode, bool exact_verify) {
     DevCtx & D = cur();
@@ -1219,6 +1241,7 @@ void MuseEngine::linear_prepared(const Mat & m, const bf16 * fallback_in, bf16 *
         prep_input(m.fmt->basis(), fallback_in, m.cols, n);
     }
     const __half * xh = D.xh.as<__half>();
+    if (mul_a8(m, xh, output, A8OutMode::BF16, n, D.stream, exact_verify ? std::max(1, m.fmt->max_exact_cols()) : 0)) return;
     if (m.type == 1018 && m.layout == 1u && m.meta && tqllm_cuda::nvfp4_dense_mma_supported(m.rows, m.cols)) {
         m.fmt->matvec(m, xh, output, n, D.stream);
         return;
@@ -1284,6 +1307,7 @@ void MuseEngine::linear_head_prepared(const bf16 * last_bf16, mk::PrepOut mode) 
     if (mode == mk::PrepOut::Bf16) {
         prep_input(head_.fmt->basis(), last_bf16, H, 1);
     }
+    if (mul_a8(head_, D.xh.as<__half>(), logits_.p, A8OutMode::F32, 1, D.stream)) return;
     head_.fmt->matvec_f32(head_, D.xh.as<__half>(), logits_.as<float>(), 1, D.stream);
 }
 
@@ -1301,6 +1325,7 @@ void MuseEngine::linear_head_verify_prepared(const bf16 * rows_bf16, mk::PrepOut
         prep_input(head_.fmt->basis(), rows_bf16, H, n);
     }
     const int mc = std::max(1, head_.fmt->max_exact_cols());
+    if (mul_a8(head_, D.xh.as<__half>(), vlog_.p, A8OutMode::F32, n, D.stream, mc)) return;
     for (int r = 0; r < n; r += mc) {
         const int nr_cols = std::min(mc, n - r);
         head_.fmt->matvec_f32(head_, D.xh.as<__half>() + size_t(r) * size_t(H),

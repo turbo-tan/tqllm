@@ -450,6 +450,10 @@ public:
     void dequant_h(const Mat & m, __half * out, cudaStream_t s) const override {
         v2_dequantize(m, out, s);
     }
+    bool has_matvec_ws() const override { return v2_s8_supported(); }
+    void matvec_ws(const Mat & m, const __half * x, void * y, A8OutMode mode, int n, cudaStream_t s, void * ws) const override {
+        multiply_v2_dense(m, x, V2DenseActKind::F16, y, mode, n, s, ws, nullptr);
+    }
     void matvec(const Mat & m, const __half * x, __nv_bfloat16 * y, int n, cudaStream_t s) const override {
         multiply_v2_dense(m, x, V2DenseActKind::F16, y, A8OutMode::BF16, n, s, nullptr, nullptr);
     }
