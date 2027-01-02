@@ -7,6 +7,7 @@
 #include "graph_capture.hpp"
 #include "moe_common.cuh"
 #include "quant_kernels.cuh"
+#include "token_sampling.hpp"
 #include "u4h_grouped_f32.hpp"
 #include "weight_format.hpp"
 
@@ -1357,6 +1358,231 @@ void test_swiglu_clamp_i32_scaled() {
     }
 }
 
+void test_dspark_coupled_gumbel() {
+    auto ref_pick = [](const std::vector<float> & lg, const std::vector<float> & add,
+                       const tqllm_cuda::DsparkDraftNoise & p, int pos_step, bool use_log_cut) -> int {
+        const int n = int(lg.size());
+        float bv = -std::numeric_limits<float>::infinity();
+        int bi = -1;
+        float mx = -std::numeric_limits<float>::infinity();
+        if (use_log_cut) {
+            for (int i = 0; i < n; ++i) {
+                const float v = lg[size_t(i)] + add[size_t(i)];
+                if (std::isfinite(v) && v > mx) mx = v;
+            }
+            if (!std::isfinite(mx)) return 0;
+        }
+        const uint64_t key = tqllm::gumbel_key(p.seed, p.pos_base + uint32_t(pos_step));
+        const bool scale_logit = (p.temp > 1.0f);
+        const bool subnormal_t = use_log_cut && !std::isfinite(p.inv_temp);
+        const float mx_scaled = (use_log_cut && scale_logit) ? (mx * p.inv_temp) : 0.0f;
+        for (int i = 0; i < n; ++i) {
+            const float v_raw = lg[size_t(i)] + add[size_t(i)];
+            if (!std::isfinite(v_raw)) continue;
+            const float u = (float(tqllm::gumbel_bits(key, uint32_t(i))) + 0.5f) * tqllm::kGumbelUnit;
+            const float g = -std::log(-std::log(u));
+            float v;
+            if (use_log_cut) {
+                float d;
+                if (subnormal_t) {
+                    const double dd = (v_raw == mx) ? 0.0 : ((double(v_raw) - double(mx)) / double(p.temp));
+                    if (!(dd >= double(p.log_cut))) continue;
+                    d = float(dd);
+                } else if (scale_logit) {
+                    d = std::fma(v_raw, p.inv_temp, -mx_scaled);
+                    if (!std::isfinite(d) || d < p.log_cut) continue;
+                } else {
+                    d = (v_raw - mx) * p.inv_temp;
+                    if (!std::isfinite(d) || d < p.log_cut) continue;
+                }
+                v = d + g;
+            } else {
+                v = scale_logit ? std::fma(v_raw, p.inv_temp, g) : std::fma(p.temp, g, v_raw);
+            }
+            if (std::isfinite(v) && (bi < 0 || v > bv || (v == bv && i < bi))) bv = v, bi = i;
+        }
+        return bi >= 0 ? bi : 0;
+    };
+
+    std::mt19937 rng(0xD5A41u);
+    std::uniform_real_distribution<float> dist(-3.0f, 3.0f);
+    const float inf = std::numeric_limits<float>::infinity();
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const float cut_val = std::log(tqllm_cuda::kDsparkCoupledDraftShare);
+
+    SwigluDevBuf dtv_b, dti_b, dtok_b, dnoise_b;
+    auto * dtv = dtv_b.alloc<float>(tqllm_cuda::kDsparkArgmaxBlocks + 1);
+    auto * dti = dti_b.alloc<int>(tqllm_cuda::kDsparkArgmaxBlocks);
+    auto * dtok = dtok_b.alloc<int>(1);
+    auto * dnoise = dnoise_b.alloc<tqllm_cuda::DsparkDraftNoise>(1);
+
+    auto run_dev = [&](const float * dl, const float * dad, int nv, const tqllm_cuda::DsparkDraftNoise & p,
+                       int pos_step, bool use_log_cut) -> int {
+        check(cudaMemcpy(dnoise, &p, sizeof(p), cudaMemcpyHostToDevice));
+        float * rmax = use_log_cut ? (dtv + tqllm_cuda::kDsparkArgmaxBlocks) : nullptr;
+        tqllm_cuda::ds41_dspark_add_argmax_coupled(dl, dad, nv, dnoise, pos_step, use_log_cut, rmax, dtv, dti, dtok,
+                                                   nullptr);
+        check(cudaDeviceSynchronize());
+        int tok = -1;
+        check(cudaMemcpy(&tok, dtok, sizeof(int), cudaMemcpyDeviceToHost));
+        return tok;
+    };
+
+    // 1) Cross-CTA (131077), multi-block (513), and single-element (1) parity across full-vocab & log-cut,
+    //    extreme temperatures (1e-42 subnormal, 0.7, 1.0, 2.5, 1e35, FLT_MAX), NaN/+-Inf skipping, and read-only logits.
+    for (int nv : {131077, 513, 1}) {
+        std::vector<float> lg(static_cast<size_t>(nv)), add(static_cast<size_t>(nv));
+        for (int i = 0; i < nv; ++i) {
+            lg[size_t(i)] = dist(rng);
+            add[size_t(i)] = dist(rng);
+        }
+        if (nv > 10) {
+            lg[0] = nan;
+            lg[1] = inf;
+            add[2] = -inf;
+            lg[size_t(nv - 1)] = 6.0f;
+            add[size_t(nv - 1)] = 2.0f;
+        }
+        SwigluDevBuf dl_b, dad_b;
+        const float * dl = dl_b.up(lg);
+        const float * dad = dad_b.up(add);
+        for (float temp : {0.7f, 1.0f, 2.5f, 1e35f, std::numeric_limits<float>::max(), 1e-42f}) {
+            const float inv_t = 1.0f / temp;
+            for (bool use_cut : {false, true}) {
+                const tqllm_cuda::DsparkDraftNoise p{0x123456789abcdef0ull + uint64_t(nv), 42u, temp, inv_t,
+                                                     use_cut ? cut_val : -inf};
+                for (int step : {0, 3}) {
+                    const int got = run_dev(dl, dad, nv, p, step, use_cut);
+                    const int want = ref_pick(lg, add, p, step, use_cut);
+                    if (got != want)
+                        throw std::runtime_error("ds41_dspark_add_argmax_coupled mismatch (nv=" + std::to_string(nv) +
+                                                 " temp=" + std::to_string(temp) + " cut=" + std::to_string(use_cut) + ")");
+                }
+            }
+        }
+        if (nv == 513) {
+            std::vector<float> got_lg(static_cast<size_t>(nv));
+            dl_b.dn(got_lg);
+            if (std::memcmp(got_lg.data(), lg.data(), size_t(nv) * sizeof(float)) != 0)
+                throw std::runtime_error("ds41_dspark_add_argmax_coupled modified logits");
+        }
+    }
+
+    // 2) Exact sample_reference parity (T=1.0 and T=2.5 with non-zero pos_step), log-cut exclusion,
+    //    subnormal-T tied logits + Inf masking, huge-spread overflow safety, all-filtered/all-nonfinite -> 0,
+    //    and invalid-argument refusals (null noise, null row_max_buf, aliasing row_max_buf).
+    {
+        constexpr int nv = 2048;
+        std::vector<float> lg(nv), add(nv), sum(nv);
+        for (int i = 0; i < nv; ++i) {
+            lg[size_t(i)] = dist(rng) * 1.5f;
+            add[size_t(i)] = dist(rng) * 0.5f;
+            sum[size_t(i)] = lg[size_t(i)] + add[size_t(i)];
+        }
+        SwigluDevBuf dl_b, dad_b;
+        const float * dl = dl_b.up(lg);
+        const float * dad = dad_b.up(add);
+        const uint64_t seed = 0xfeedfacecafebeefull;
+        for (float temp : {1.0f, 2.5f}) {
+            for (int step : {0, 3}) {
+                for (uint32_t pos = 10; pos < 14; ++pos) {
+                    const tqllm_cuda::DsparkDraftNoise p{seed, pos, temp, 1.0f / temp, -inf};
+                    const int got = run_dev(dl, dad, nv, p, step, false);
+                    tqllm::SamplingParams sp{};
+                    sp.temperature = temp;
+                    sp.top_p = 1.0f;
+                    sp.top_k = 0;
+                    sp.seed = seed;
+                    const int ref = int(tqllm::sample_reference(sum.data(), nv, sp, {},
+                                                                tqllm::gumbel_key(seed, pos + uint32_t(step))));
+                    if (got != ref) throw std::runtime_error("ds41_dspark_add_argmax_coupled sample_reference mismatch");
+                }
+            }
+        }
+        // Cut exclusion: only index 77 is near peak (0.0); others are -10.0 (< ln(0.02) = -3.91 at T=1.0).
+        std::vector<float> clg(nv, -10.0f), cadd(nv, 0.0f);
+        clg[77] = 0.0f;
+        SwigluDevBuf dclg_b, dcadd_b;
+        const float * dclg = dclg_b.up(clg);
+        const float * dcadd = dcadd_b.up(cadd);
+        for (uint32_t pos = 0; pos < 32; ++pos) {
+            const tqllm_cuda::DsparkDraftNoise p{seed, pos, 1.0f, 1.0f, cut_val};
+            if (run_dev(dclg, dcadd, nv, p, 0, true) != 77)
+                throw std::runtime_error("ds41_dspark_add_argmax_coupled log_cut failed to exclude below-cut tokens");
+        }
+        // log_cut > 0 filters every finite row -> returns 0 cleanly without OOB.
+        {
+            const tqllm_cuda::DsparkDraftNoise p{seed, 7u, 1.0f, 1.0f, 1.0f};
+            if (run_dev(dclg, dcadd, nv, p, 0, true) != 0)
+                throw std::runtime_error("ds41_dspark_add_argmax_coupled positive log_cut must return 0");
+        }
+        // Subnormal T=1e-42f with log-cut on tied {0, 0, +Inf}: masks +Inf and breaks tie via Gumbel key.
+        {
+            const std::vector<float> tlg = {0.0f, 0.0f, inf}, tadd = {0.0f, 0.0f, 0.0f};
+            SwigluDevBuf dtlg_b, dtadd_b;
+            const float * dtlg = dtlg_b.up(tlg);
+            const float * dtadd = dtadd_b.up(tadd);
+            int seen0 = 0, seen1 = 0;
+            for (uint32_t pos = 0; pos < 16; ++pos) {
+                const tqllm_cuda::DsparkDraftNoise p{seed, pos, 1e-42f, 1.0f / 1e-42f, cut_val};
+                const int got = run_dev(dtlg, dtadd, 3, p, 0, true);
+                const uint64_t key = tqllm::gumbel_key(seed, pos);
+                const int want = (tqllm::gumbel(key, 1u) > tqllm::gumbel(key, 0u)) ? 1 : 0;
+                if (got != want) throw std::runtime_error("ds41_dspark_add_argmax_coupled subnormal-T Inf/tie mismatch");
+                seen0 += (got == 0);
+                seen1 += (got == 1);
+            }
+            if (seen0 == 0 || seen1 == 0)
+                throw std::runtime_error("ds41_dspark_add_argmax_coupled subnormal-T did not vary across positions");
+        }
+        // Huge finite spread {-2e38f, +2e38f} at T=2e38f with log-cut: (v_raw - mx) / T == -2.0 >= -3.912 (no overflow).
+        {
+            const std::vector<float> hlg = {-2e38f, 2e38f}, hadd = {0.0f, 0.0f};
+            SwigluDevBuf dhlg_b, dhadd_b;
+            const float * dhlg = dhlg_b.up(hlg);
+            const float * dhadd = dhadd_b.up(hadd);
+            int saw_lo = 0;
+            for (uint32_t pos = 0; pos < 32; ++pos) {
+                const tqllm_cuda::DsparkDraftNoise qp{seed, pos, 2e38f, 1.0f / 2e38f, cut_val};
+                const int got = run_dev(dhlg, dhadd, 2, qp, 0, true);
+                if (got != ref_pick(hlg, hadd, qp, 0, true))
+                    throw std::runtime_error("ds41_dspark_add_argmax_coupled huge-spread cut mismatch");
+                saw_lo += (got == 0);
+            }
+            if (saw_lo == 0)
+                throw std::runtime_error("ds41_dspark_add_argmax_coupled huge-spread falsely overflowed cut");
+        }
+        // All non-finite logits -> returns 0 cleanly in both full-vocab and log-cut modes.
+        {
+            std::vector<float> bad_lg(nv, nan), bad_add(nv, 0.0f);
+            bad_lg[3] = inf; bad_lg[5] = -inf;
+            SwigluDevBuf dbl_b, dba_b;
+            const float * dbl = dbl_b.up(bad_lg);
+            const float * dba = dba_b.up(bad_add);
+            for (bool use_cut : {false, true}) {
+                const tqllm_cuda::DsparkDraftNoise p{seed, 5u, 1.0f, 1.0f, use_cut ? cut_val : -inf};
+                if (run_dev(dbl, dba, nv, p, 0, use_cut) != 0)
+                    throw std::runtime_error("ds41_dspark_add_argmax_coupled all-nonfinite must return 0");
+            }
+        }
+        // Null noise, null row_max_buf, and aliasing row_max_buf must throw std::invalid_argument before launch.
+        auto expect_invalid = [](auto fn, const char * msg) {
+            bool refused = false;
+            try { fn(); } catch (const std::invalid_argument &) { refused = true; }
+            if (!refused) throw std::runtime_error(msg);
+        };
+        expect_invalid([&] {
+            tqllm_cuda::ds41_dspark_add_argmax_coupled(dl, dad, 16, nullptr, 0, false, nullptr, dtv, dti, dtok, nullptr);
+        }, "ds41_dspark_add_argmax_coupled must refuse null noise");
+        expect_invalid([&] {
+            tqllm_cuda::ds41_dspark_add_argmax_coupled(dl, dad, 16, dnoise, 0, true, nullptr, dtv, dti, dtok, nullptr);
+        }, "ds41_dspark_add_argmax_coupled must refuse null row_max_buf with use_log_cut");
+        expect_invalid([&] {
+            tqllm_cuda::ds41_dspark_add_argmax_coupled(dl, dad, 16, dnoise, 0, true, dtv, dtv, dti, dtok, nullptr);
+        }, "ds41_dspark_add_argmax_coupled must refuse aliasing row_max_buf inside tmp_vals");
+    }
+}
+
 }  // namespace
 
 void test_mqa_tc_512();
@@ -1406,6 +1632,7 @@ int main() {
         test_fp16_swa_and_f32_math_parity();
         test_indexer_select();
         test_dspark_kernels();
+        test_dspark_coupled_gumbel();
         test_dspark_gpu_experts_supported();
         test_fp_expert_matvec();
         test_mqa_tc_h32_ckv_f16_and_fused_fp8();

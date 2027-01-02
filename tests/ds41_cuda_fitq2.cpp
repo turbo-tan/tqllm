@@ -240,6 +240,75 @@ void test_fitq2_target_end_to_end(const std::string &parent_dir) {
               std::string("FITQ2 + embedded BF16 DSpark (") + (cpu_exp ? "CPU Q8_0" : "GPU BF16") +
                   ") matches greedy baseline token-for-token");
     }
+    // 4b) Coupled Gumbel-max DSpark sampled drafting (full-vocab T=1.0, T=1e35 coupling proof, nucleus T=0.8/p=0.95,
+    //     top_k=1 greedy) matches plain drafts=-1 bit-for-bit, and CUDA-graphed draft() updates across mode/seed/pos.
+    {
+        auto eng_plain = make_ds41_engine(g, cfg, ctx, full, {}, 0, /*reference_quant=*/true, 0, nullptr, false);
+        auto eng_ds = make_ds41_engine(g, cfg, ctx, full, {}, 0, /*reference_quant=*/true, 0, nullptr, false,
+                                       0, fdir, /*dspark_cpu_experts=*/false);
+        eng_plain->set_ignore_eos(true);
+        eng_ds->set_ignore_eos(true);
+        auto &ds_eng = static_cast<Ds41Cuda &>(*eng_ds);
+        check(ds_eng.dspark != nullptr, "FITQ2 sampled DSpark test has active DSpark drafter");
+        if (ds_eng.dspark) {
+            ds_eng.dspark->set_conf_thresh(0.0f);  // force drafting every step regardless of synthetic weights
+        }
+        struct SampCase { const char *name; float temp; float top_p; int top_k; uint64_t seed; bool require_all_acc; };
+        const SampCase scases[] = {
+            {"full-vocab T=1.0", 1.0f, 1.0f, 0, 0x1122334455667788ull, false},
+            {"full-vocab T=1.0 seed2", 1.0f, 1.0f, 0, 0x8877665544332211ull, false},
+            {"full-vocab T=1e35 exact coupling", 1e35f, 1.0f, 0, 0x55aa33cc77ee1199ull, true},
+            {"nucleus T=0.8 p=0.95", 0.8f, 0.95f, 0, 0xabcdef0123456789ull, false},
+            {"top_k=1 T=1.0 greedy", 1.0f, 1.0f, 1, 0xdeadbeef00000001ull, false},
+        };
+        for (const auto &sc : scases) {
+            eng_plain->set_sampling(sc.temp, sc.top_p, sc.top_k, sc.seed, 0.0f);
+            eng_ds->set_sampling(sc.temp, sc.top_p, sc.top_k, sc.seed, 0.0f);
+            const auto ref_tok = eng_plain->generate_spec(short_p, 12, -1, nullptr);
+            uint64_t st[5] = {};
+            const auto got_tok = eng_ds->generate_spec(short_p, 12, 4, st);
+            check(got_tok == ref_tok && st[1] > 0u,
+                  std::string("FITQ2 + coupled-Gumbel DSpark (") + sc.name + ") matches drafts=-1 bit-for-bit");
+            if (sc.require_all_acc) {
+                check(st[2] == st[1],
+                      "FITQ2 + coupled-Gumbel DSpark at T=1e35 achieves 100% acceptance via shared Gumbel keys");
+            }
+            if (sc.top_k == 1) {
+                check(got_tok.size() >= tok_short.size() &&
+                          std::equal(tok_short.begin(), tok_short.end(), got_tok.begin()),
+                      "FITQ2 + DSpark top_k=1 matches greedy prefix");
+            }
+        }
+        // Direct CUDA-graphed DSpark::draft() replay across all 3 graph modes (Greedy, FullVocab, LogCut)
+        // and dynamic seed / anchor_pos updates (no stale captured scalars).
+        if (ds_eng.dspark) {
+            const int ap = int(ds_eng.position);
+            const uint32_t anc = short_p.back();
+            auto draft = [&](const SamplingParams *s, int pos) {
+                return ds_eng.dspark->draft(anc, pos, 4, ds_eng.head.mat, nullptr, s);
+            };
+            SamplingParams s_a{1.0f, 1.0f, 0.0f, 0, 1.0f, 0.0f, 0x101ull};
+            SamplingParams s_b{1.0f, 1.0f, 0.0f, 0, 1.0f, 0.0f, 0x202ull};
+            SamplingParams s_c{0.9f, 0.90f, 0.0f, 0, 1.0f, 0.0f, 0x101ull};
+            SamplingParams s_d{0.9f, 0.90f, 0.0f, 0, 1.0f, 0.0f, 0x202ull};
+            // All 3 graph modes are already warmed/captured by scases above; verify cached replay dynamics.
+            const auto d_g0 = draft(nullptr, ap);
+            const auto d_a1 = draft(&s_a, ap);
+            const auto d_a2 = draft(&s_a, ap);
+            const auto d_b1 = draft(&s_b, ap);
+            const auto d_a3 = draft(&s_a, ap);
+            const auto d_p1 = draft(&s_a, ap - 1);
+            const auto d_c1 = draft(&s_c, ap);
+            const auto d_c2 = draft(&s_c, ap);
+            const auto d_d1 = draft(&s_d, ap);
+            const auto d_g1 = draft(nullptr, ap);
+            check(d_a1.size() == 4u && d_c1.size() == 4u &&
+                      d_a1 == d_a2 && d_a1 == d_a3 && d_c1 == d_c2 && d_g0 == d_g1,
+                  "DSpark coupled-Gumbel CUDA graph replay is bit-deterministic across all 3 modes");
+            check(d_a1 != d_b1 && d_a1 != d_p1 && d_c1 != d_d1,
+                  "DSpark coupled-Gumbel graph replay updates dynamically with seed and anchor_pos (FullVocab + LogCut)");
+        }
+    }
     {
         const std::string q4dir = write_synth_fitq2_target_folder(parent_dir, /*graph_eligible=*/false,
                                                                   /*experts_override=*/4, "synth-ds41-fitq2-q4k",

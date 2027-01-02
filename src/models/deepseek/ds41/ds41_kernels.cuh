@@ -221,11 +221,30 @@ void ds41_hc_collapse_into(const float * h, const float * pre, float * dst,
                            int col_off, int stride, int hc, int H, int n, cudaStream_t s);
 void ds41_dspark_gather_row(const void * table, DsparkRowType dtype, const int * tok_id,
                             float * out_f32, __half * out_h, int rows, int width, cudaStream_t s);
+// Per-step coupled Gumbel-max parameters read by CUDA-graphed DSpark head selection.
+inline constexpr float kDsparkCoupledDraftShare = 0.02f;
+
+struct DsparkDraftNoise {
+    uint64_t seed;
+    uint32_t pos_base;  // Gumbel position of slot 0 (anchor_pos + 1); slot k uses pos_base + uint32_t(k)
+    float temp;         // positive finite temperature T
+    float inv_temp;     // 1.0f / T (may be +Inf for subnormal T or 0.0f under FTZ for huge T)
+    float log_cut;      // ln(share) when use_log_cut is true, -INFINITY for full-vocab draw
+};
+static_assert(sizeof(DsparkDraftNoise) == 24, "DsparkDraftNoise layout");
+
 // Fused read-only logits + bias -> 2-stage multi-CTA parallel argmax (128 CTAs; tie breaks to lowest index).
 // tmp_vals and tmp_idx must each hold at least kDsparkArgmaxBlocks (128) elements.
 inline constexpr int kDsparkArgmaxBlocks = 128;
 void ds41_dspark_add_argmax(const float * logits, const float * add, int n, float * tmp_vals, int * tmp_idx,
                             int * out_tok, cudaStream_t s);
+// Coupled Gumbel-max variant using `gumbel_key(noise->seed, noise->pos_base + uint32_t(pos_step))`.
+// When `use_log_cut` is true, `row_max_buf` must point to a 1-float device buffer disjoint from
+// `tmp_vals[0..kDsparkArgmaxBlocks-1]` (e.g. `tmp_vals + kDsparkArgmaxBlocks`).
+void ds41_dspark_add_argmax_coupled(const float * logits, const float * add, int n,
+                                    const DsparkDraftNoise * noise, int pos_step, bool use_log_cut,
+                                    float * row_max_buf, float * tmp_vals, int * tmp_idx,
+                                    int * out_tok, cudaStream_t s);
 void ds41_dspark_conf_dot(const float * conf_w, const float * h_norm, const float * m_vec,
                           int H, int R, float * out_prob, cudaStream_t s, float conf_bias = 0.0f);
 void ds41_dspark_f32_to_half_rowscale(const float * x, __half * out_h, float * row_scales,
