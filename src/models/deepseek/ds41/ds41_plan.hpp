@@ -44,6 +44,7 @@ inline constexpr int kDs41DefaultSuffixDraft = 6;    // default SuffixCopy draft
 inline constexpr int kDs41VerifyDedupCols = 8;       // matches tqllm_cuda::kDedupCols
 inline constexpr int kDs41VerifyDedupStride = 2 + 2 * kDs41VerifyDedupCols;  // matches tqllm_cuda::kDedupStride
 inline constexpr size_t kDs41HostTierChunk = size_t(512) << 20;  // elastic pinned host tier chunk (matches Flash-Next)
+inline constexpr uint64_t kDs41RebalanceVramPtSpare = uint64_t(64) << 20;  // receiver page-table VRAM headroom during rebalance
 inline constexpr size_t kDs41MinDecodeReserve = size_t(384) << 20;
 inline constexpr size_t kDs41MinIntegratedReserve = size_t(12) << 30;  // unified-memory (GB10) OS + page + scratch floor
 inline constexpr size_t kDs41PrefillMargin = size_t(384) << 20;
@@ -452,6 +453,20 @@ inline Ds41HostTierMode ds41_host_tier_mode(size_t attached_bytes, size_t rank_e
                    (!disjoint_full && ds41_host_tier_needs_scan_guard(attached_bytes, rank_experts_bytes));
     m.decode_exclusive = m.true_partial_ram && !m.copy_back;
     return m;
+}
+
+// Effective full-coverage chunk floor for DS4.1 rebalancing: uses `disjoint_holds_all` only when
+// disjoint copy-back is active now and stays active there; else returns `inclusive_holds_all`.
+inline int ds41_host_tier_effective_holds_all(int disjoint_holds_all, int inclusive_holds_all,
+                                              size_t chunk_bytes, size_t total_bytes,
+                                              size_t vram_bytes, bool copy_back_now) noexcept {
+    if (disjoint_holds_all > 0 && copy_back_now && chunk_bytes > 0) {
+        const size_t dj_b = (size_t(disjoint_holds_all) > std::numeric_limits<size_t>::max() / chunk_bytes)
+                                ? std::numeric_limits<size_t>::max()
+                                : (size_t(disjoint_holds_all) * chunk_bytes);
+        if (ds41_host_tier_mode(dj_b, total_bytes, vram_bytes).copy_back) return disjoint_holds_all;
+    }
+    return inclusive_holds_all;
 }
 
 // Compute multi-GPU HostTier split weights proportional to each rank's non-VRAM expert deficit

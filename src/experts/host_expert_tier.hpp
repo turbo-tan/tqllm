@@ -55,7 +55,7 @@ public:
     // small 1-2 expert miss waves saturate NVMe queue depth across the persistent reader pool.
     using LoadPart = std::function<void(int layer, int expert, int part, char * dst)>;
     struct Stats {
-        uint64_t loads = 0, demotes = 0, demote_hits = 0, stream_reads = 0;
+        uint64_t loads = 0, non_free_loads = 0, demotes = 0, demote_hits = 0, demote_drops = 0, stream_reads = 0;
         uint64_t load_bytes = 0, demote_bytes = 0, stream_read_bytes = 0;
         double load_ms = 0;
     };
@@ -446,6 +446,7 @@ public:
         std::lock_guard<std::mutex> hold(stat_lock_);
         stats_.loads += jobs.size();
         for (const auto & j : jobs) {
+            if (classes_[size_t(j.ci)]->index.block_non_free(j.b)) ++stats_.non_free_loads;
             const size_t lb = payload_bytes(layer, j.id);
             stats_.load_bytes += uint64_t(lb);
             if (track_unique_reads_) note_storage_read_locked(layer, j.id, lb);
@@ -754,7 +755,7 @@ public:
                                : std::chrono::steady_clock::now();
         const double ms = std::chrono::duration<double, std::milli>(t_end - out.t0).count();
         auto miss_failed = [&](size_t m) noexcept -> bool { return any_part_failed(failed, m, P); };
-        uint64_t n_admit = 0, n_stream = 0, admit_b = 0, stream_b = 0;
+        uint64_t n_admit = 0, n_non_free = 0, n_stream = 0, admit_b = 0, stream_b = 0;
         for (size_t m = 0; m < n_miss; ++m) {
             if (miss_failed(m)) {
                 if (out.miss_blocks[m] >= 0) drop_handle(out.layer, out.miss_blocks[m]);
@@ -764,8 +765,14 @@ public:
             const uint64_t pb = uint64_t(payload_bytes(out.layer, id));
             out.ptrs[out.miss_pos[m]] = out.miss_dsts[m];
             out.ptr_row_major[out.miss_pos[m]] = (out.miss_blocks[m] < 0 && P > 1 && raw_part_load_) ? 1u : 0u;
-            if (out.miss_blocks[m] >= 0) { ++n_admit; admit_b += pb; }
-            else { ++n_stream; stream_b += pb; }
+            if (out.miss_blocks[m] >= 0) {
+                ++n_admit;
+                if (handle_non_free(out.layer, out.miss_blocks[m])) ++n_non_free;
+                admit_b += pb;
+            } else {
+                ++n_stream;
+                stream_b += pb;
+            }
         }
         for (const auto & [idx, m] : out.dup_miss) {
             if (!miss_failed(m)) {
@@ -783,6 +790,7 @@ public:
         {
             std::lock_guard<std::mutex> hold(stat_lock_);
             stats_.loads += n_admit;
+            stats_.non_free_loads += n_non_free;
             stats_.load_bytes += admit_b;
             stats_.stream_reads += n_stream;
             stats_.stream_read_bytes += stream_b;
@@ -933,8 +941,12 @@ public:
             stats_.stream_reads += n_staged;
             for (const auto & j : jobs) {
                 const size_t pb = payload_bytes(layer, j.id);
-                if (j.block >= 0) stats_.load_bytes += uint64_t(pb);
-                else stats_.stream_read_bytes += uint64_t(pb);
+                if (j.block >= 0) {
+                    if (classes_[size_t(j.ci)]->index.block_non_free(j.block)) ++stats_.non_free_loads;
+                    stats_.load_bytes += uint64_t(pb);
+                } else {
+                    stats_.stream_read_bytes += uint64_t(pb);
+                }
                 if (track_unique_reads_) note_storage_read_locked(layer, j.id, pb);
             }
         } else {
@@ -1217,7 +1229,7 @@ public:
                                : std::chrono::steady_clock::now();
         const double ms = std::max(0.0, std::chrono::duration<double, std::milli>(t_end - out.t0).count());
         auto miss_failed = [&](size_t m) noexcept -> bool { return any_part_failed(failed, m, P); };
-        uint64_t n_admit = 0, n_stream = 0, admit_b = 0, stream_b = 0;
+        uint64_t n_admit = 0, n_non_free = 0, n_stream = 0, admit_b = 0, stream_b = 0;
         for (size_t m = 0; m < n_miss; ++m) {
             if (miss_failed(m)) {
                 if (out.miss_blocks[m] >= 0) cancel_reserved_handle(out.layer, out.miss_blocks[m]);
@@ -1234,6 +1246,7 @@ public:
                     out.ptrs[out.miss_pos[m]] = out.miss_dsts[m];
                     out.ext_blocks.push_back(h);
                     ++n_admit;
+                    if (c.index.block_non_free(b)) ++n_non_free;
                     admit_b += pb;
                 } else {
                     c.index.cancel_reserved_admit(b);
@@ -1275,6 +1288,7 @@ public:
         {
             std::lock_guard<std::mutex> hold(stat_lock_);
             stats_.loads += n_admit;
+            stats_.non_free_loads += n_non_free;
             stats_.load_bytes += admit_b;
             stats_.stream_reads += n_stream;
             stats_.stream_read_bytes += stream_b;
@@ -1379,7 +1393,11 @@ public:
             return nullptr;
         }
         const int b = c.index.try_take_demote(layer, expert, fence, hint_freq);
-        if (b < 0) return nullptr;
+        if (b < 0) {
+            std::lock_guard<std::mutex> hold(stat_lock_);
+            ++stats_.demote_drops;
+            return nullptr;
+        }
         {
             std::lock_guard<std::mutex> hold(stat_lock_);
             ++stats_.demotes;
@@ -1485,7 +1503,7 @@ public:
     HostTierIndex::Stats index_stats() const {
         HostTierIndex::Stats t;
         for (const auto & c : classes_) { const auto & x = c->index.stats(); t.hits += x.hits; t.misses += x.misses; t.taken_free += x.taken_free;
-            t.evictions += x.evictions; t.fences += x.fences; t.released += x.released; t.refused += x.refused; t.bypassed += x.bypassed; }
+            t.evictions += x.evictions; t.live_evictions += x.live_evictions; t.fences += x.fences; t.released += x.released; t.refused += x.refused; t.bypassed += x.bypassed; }
         return t;
     }
     const Stats & stats() const { return stats_; }
@@ -1550,6 +1568,7 @@ private:
     void unpin_one_handle_noexcept(int layer, int h) noexcept { classes_[size_t(unpack_ci(layer, h))]->index.unpin_one_noexcept(unpack_b(h)); }
     void unpin_ext_handle_noexcept(int layer, int h) noexcept { classes_[size_t(unpack_ci(layer, h))]->index.unpin_ext_noexcept(unpack_b(h)); }
     void cancel_reserved_handle(int layer, int h) noexcept { classes_[size_t(unpack_ci(layer, h))]->index.cancel_reserved_admit(unpack_b(h)); }
+    bool handle_non_free(int layer, int h) const noexcept { return classes_[size_t(unpack_ci(layer, h))]->index.block_non_free(unpack_b(h)); }
     int layer_class_share(int layer, int ci) const noexcept {
         const auto & c = *classes_[size_t(ci)];
         if (!has_expert_classes_) return c.layer_count > 0 ? (c.index.active() / c.layer_count) : 0;

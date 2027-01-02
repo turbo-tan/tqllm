@@ -10,6 +10,7 @@
 #include "graph_plan.hpp"
 #include "host_expert_tier_plan.hpp"
 #include "host_pinned_chunk.hpp"
+#include "host_tier_rebalance.hpp"
 #include "image_cache_key.hpp"
 #include "nemochonk_config.hpp"
 #include "nemochonk_dense_quant_rules.hpp"
@@ -1026,122 +1027,18 @@ inline size_t nemochonk_deferred_async_promote_bytes(bool multi_gpu, bool fitq2_
     return cap * max_slot_bytes;
 }
 
-// Per-rank snapshot for closed-loop cross-rank HostExpertTier RAM rebalancing on multi-GPU `--split layer`.
-struct NemoChonkRebalanceRank {
-    int32_t attached = 0;
-    int32_t max_chunks = 0;
-    int32_t min_viable = 0;
-    uint64_t decode_misses = 0;
-    uint64_t chunk_bytes = 0;
-    uint64_t vram_free = 0;
-    uint64_t vram_keep = 0;
-};
+// Shared closed-loop cross-rank HostExpertTier RAM rebalancing (delegating to src/experts/host_tier_rebalance.hpp).
+using NemoChonkRebalanceRank = HostTierRebalanceRank;
+inline constexpr uint64_t kNemoChonkRebalanceVramPtSpare = uint64_t(64) << 20;
 
-// Decaying per-step chunk shift cap (12 -> 6 -> 3 -> 2) so successive multi-rank HostExpertTier
-// rebalance steps converge smoothly instead of oscillating +/-12 chunks (~6 GiB) between ranks.
 inline constexpr int nemochonk_rebalance_max_shift(int step) noexcept {
-    const int s = (step <= 0) ? 0 : (step >= 3 ? 3 : step);
-    return std::max(2, 12 >> s);
+    return host_tier_rebalance_max_shift(step);
 }
 
-// Plan a single damped cross-rank HostExpertTier chunk transfer (zero net RAM growth) from the most
-// over-provisioned rank (ram_share > miss_share) to the most miss-heavy rank (miss_share > ram_share).
-// Under Zipf/power-law miss curves M_i ~ C_i * R_i^(-alpha), minimizing sum_i M_i has equilibrium
-// M_i / R_i = const (miss_share == ram_share); step gain 0.35 keeps Jacobian |1 - 0.35*(1 + alpha)| < 1
-// even across steep cache knees (alpha up to 4.5).
-// Returns per-rank chunk deltas (negative = donor detaches, positive = receiver attaches; all zeros = no-op).
 inline std::vector<int> nemochonk_plan_host_tier_rebalance(const std::vector<NemoChonkRebalanceRank> & ranks,
                                                            int max_shift_chunks = 12,
                                                            uint64_t min_total_misses = 400) {
-    std::vector<int> out(ranks.size(), 0);
-    if (ranks.size() < 2u || max_shift_chunks < 2) return out;
-
-    uint64_t total_misses = 0;
-    uint64_t total_ram = 0;
-    for (const auto & r : ranks) {
-        if (r.attached < 0 || r.max_chunks < r.attached) return out;
-        if (r.attached > 0 && r.chunk_bytes == 0) return out;
-        if (r.decode_misses > std::numeric_limits<uint64_t>::max() - total_misses) return out;
-        total_misses += r.decode_misses;
-        if (r.chunk_bytes > 0 && uint64_t(r.attached) > std::numeric_limits<uint64_t>::max() / r.chunk_bytes) return out;
-        const uint64_t rb = uint64_t(r.attached) * r.chunk_bytes;
-        if (rb > std::numeric_limits<uint64_t>::max() - total_ram) return out;
-        total_ram += rb;
-    }
-    if (total_misses < min_total_misses || total_ram == 0) return out;
-
-    constexpr uint64_t kVramPtSpare = uint64_t(64) << 20;
-    auto vram_pt_cap = [&](const NemoChonkRebalanceRank & r) -> int {
-        if (r.chunk_bytes == 0) return 0;
-        if (r.vram_keep > std::numeric_limits<uint64_t>::max() - kVramPtSpare) return 0;
-        const uint64_t floor_b = r.vram_keep + kVramPtSpare;
-        if (r.vram_free <= floor_b) return 0;
-        // ~4 MiB CUDA host-mapping page-table VRAM per GiB of pinned host tier (min 1 MiB/chunk).
-        const uint64_t pt_per_chunk = std::max<uint64_t>(uint64_t(1) << 20, r.chunk_bytes / 256u + ((r.chunk_bytes % 256u) != 0u ? 1u : 0u));
-        const uint64_t cap = (r.vram_free - floor_b) / pt_per_chunk;
-        return int(std::min<uint64_t>(cap, uint64_t(std::numeric_limits<int>::max())));
-    };
-    auto donor_floor = [](const NemoChonkRebalanceRank & r) -> int {
-        return std::max(std::max(1, int(r.min_viable)), int(r.attached / 3));
-    };
-
-    auto plan_with_min = [&](int min_ch) -> std::vector<int> {
-        std::vector<int> res(ranks.size(), 0);
-        std::vector<std::pair<double, int>> hot_order;
-        for (size_t i = 0; i < ranks.size(); ++i) {
-            const auto & r = ranks[i];
-            const double gap = double(r.decode_misses) / double(total_misses) -
-                               double(uint64_t(r.attached) * r.chunk_bytes) / double(total_ram);
-            if (r.chunk_bytes > 0 && (r.max_chunks - r.attached) >= min_ch && vram_pt_cap(r) >= min_ch && gap >= 0.08 - 1e-9) {
-                hot_order.push_back({gap, int(i)});
-            }
-        }
-        std::stable_sort(hot_order.begin(), hot_order.end(),
-                         [](const auto & a, const auto & b) { return a.first > b.first; });
-        for (const auto & [hot_gap, hot] : hot_order) {
-            const auto & rh = ranks[size_t(hot)];
-            const int recv_cap = std::min({max_shift_chunks, int(rh.max_chunks - rh.attached), vram_pt_cap(rh)});
-            int cold = -1;
-            double cold_surplus = 0.0;
-            uint64_t cold_max_recv = 0;
-            for (size_t i = 0; i < ranks.size(); ++i) {
-                if (int(i) == hot) continue;
-                const auto & r = ranks[i];
-                const double surplus = double(uint64_t(r.attached) * r.chunk_bytes) / double(total_ram) -
-                                       double(r.decode_misses) / double(total_misses);
-                const int slack = std::min(max_shift_chunks, int(r.attached) - donor_floor(r));
-                if (r.chunk_bytes == 0 || slack < 1) continue;
-                const uint64_t max_recv_by_d = (uint64_t(slack) * r.chunk_bytes) / rh.chunk_bytes;
-                if (max_recv_by_d < uint64_t(min_ch)) continue;
-                // In the 1-chunk fallback pass, only accept boundary-eligible pairs (receiver room == 1 or
-                // donor supplies == 1) so normal >= 2 multi-chunk damping is preserved away from boundaries.
-                if (min_ch == 1 && recv_cap != 1 && max_recv_by_d != 1u) continue;
-                if (surplus > cold_surplus) {
-                    cold_surplus = surplus;
-                    cold = int(i);
-                    cold_max_recv = max_recv_by_d;
-                }
-            }
-            if (cold < 0 || cold_surplus < 0.06 - 1e-9) continue;
-
-            const auto & rc = ranks[size_t(cold)];
-            const double raw_recv = std::floor(
-                (0.35 * std::min(hot_gap, cold_surplus) * double(total_ram)) / double(rh.chunk_bytes) + 1e-9);
-            if (raw_recv < double(min_ch)) continue;
-            int d_recv = (raw_recv >= double(recv_cap)) ? recv_cap : int(raw_recv);
-            if (uint64_t(d_recv) > cold_max_recv) d_recv = int(cold_max_recv);
-            if (d_recv < min_ch) continue;
-
-            const uint64_t recv_bytes = uint64_t(d_recv) * rh.chunk_bytes;
-            res[size_t(cold)] = -int(recv_bytes / rc.chunk_bytes + ((recv_bytes % rc.chunk_bytes) != 0u ? 1u : 0u));
-            res[size_t(hot)] = d_recv;
-            return res;
-        }
-        return res;
-    };
-    out = plan_with_min(2);
-    if (std::all_of(out.begin(), out.end(), [](int d) { return d == 0; })) out = plan_with_min(1);
-    return out;
+    return host_tier_plan_rebalance(ranks, max_shift_chunks, min_total_misses, kNemoChonkRebalanceVramPtSpare);
 }
 
 // Maximum concurrent CPU-lane assignments staged per prefill chunk, derived from chunk * K
@@ -1242,16 +1139,7 @@ inline size_t nemochonk_cold_host_tier_target_bytes(size_t total_experts_bytes, 
 // expert of each layer in the tier, `per_chunk`: the blocks of the layer's size in one chunk. INT_MAX: a size has no block.
 inline int nemochonk_tier_need_chunks(const std::vector<size_t> & block_bytes, const std::vector<int> & per_chunk,
                                       const std::vector<int> & vram_slots, int n_expert) {
-    size_t need = 0;
-    for (size_t l = 0; l < block_bytes.size(); ++l) {
-        size_t missing = 0;  // over all layers of this size
-        for (size_t k = 0; k < block_bytes.size(); ++k)
-            if (block_bytes[k] && block_bytes[k] == block_bytes[l]) missing += size_t(std::max(0, n_expert - vram_slots[k]));
-        if (!missing) continue;
-        if (per_chunk[l] <= 0) return std::numeric_limits<int>::max();
-        need = std::max(need, (missing + size_t(per_chunk[l]) - 1) / size_t(per_chunk[l]));
-    }
-    return int(std::min(need, size_t(std::numeric_limits<int>::max())));
+    return host_tier_need_chunks(block_bytes, per_chunk, vram_slots, n_expert, /*inclusive=*/false);
 }
 
 // Per-expert size-class overload: estimates missing experts in each class `k` from `layer_class_counts[l][k]`

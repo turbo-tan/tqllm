@@ -518,35 +518,35 @@ void Ds41Cuda::spec_prefill_begin(const std::vector<uint32_t> &ids, uint32_t lim
         if (uint64_t(im.at) + uint64_t(im.count) > ids.size())
             throw std::invalid_argument("deepseek41: prompt image span exceeds prompt length");
     }
-    if (bank_owner) (void)bank_owner->take_lent();
-    lent_retry_pending = false;
-    verify_pending = VerifyPending{};
-    spec_count = {};
-    spec_reject_streak = 0;
-    const int default_limit = std::max(default_suffix_draft, dspark_max_slots);
-    spec_draft_limit = drafts < 0 ? 0
-                     : drafts == 0 ? default_limit
-                     : std::min(drafts, kDs41VerifyMax - 1);
-    spec_suffix_limit = drafts < 0 ? 0
-                      : drafts > 0 ? spec_draft_limit
-                      : default_suffix_draft;
-    if (ngram_draft) ngram_spec.begin(ids, spec_suffix_limit > 0);
-    else copy_idx.reset();
-    if (pf_session.active) {
-        release_prefill_borrow(pf_session.borrow, /*allow_refill=*/false);
-        pf_session = Ds41PrefillSession{};
-    }
-    if (active_images.empty()) release_mm_img_host();
-    route_trace.seed_pending = route_trace.on;
-    generated.clear();
-    first_logits_ready = false;
-    generation_limit = uint32_t(std::min<size_t>(limit, capacity - ids.size() + 1));
-    prof.begin_request();
-    tier_log.begin_request(ids.size(), cache_stats(), bank ? bank->host_tier() : nullptr);
-
-    // From here a failure (including rank-local host/image/device allocation) can hit one rank only:
-    // fail_prefill_setup() tears down the split link, marks split ranks unusable, and resets session state.
+    // From here a failure (including rank-local host/image/n-gram/device allocation) can hit one rank only:
+    // fail_split_idle() + fail_prefill_setup() tear down the split link and reset session state.
     try {
+        if (bank_owner) (void)bank_owner->take_lent();
+        lent_retry_pending = false;
+        verify_pending = VerifyPending{};
+        spec_count = {};
+        spec_reject_streak = 0;
+        const int default_limit = std::max(default_suffix_draft, dspark_max_slots);
+        spec_draft_limit = drafts < 0 ? 0
+                         : drafts == 0 ? default_limit
+                         : std::min(drafts, kDs41VerifyMax - 1);
+        spec_suffix_limit = drafts < 0 ? 0
+                          : drafts > 0 ? spec_draft_limit
+                          : default_suffix_draft;
+        if (ngram_draft) ngram_spec.begin(ids, spec_suffix_limit > 0);
+        else copy_idx.reset();
+        if (pf_session.active) {
+            release_prefill_borrow(pf_session.borrow, /*allow_refill=*/false);
+            pf_session = Ds41PrefillSession{};
+        }
+        if (active_images.empty()) release_mm_img_host();
+        route_trace.seed_pending = route_trace.on;
+        generated.clear();
+        first_logits_ready = false;
+        generation_limit = uint32_t(std::min<size_t>(limit, capacity - ids.size() + 1));
+        rebalance_host_tier_across_ranks();
+        prof.begin_request();
+        tier_log.begin_request(ids.size(), cache_stats(), bank ? bank->host_tier() : nullptr);
         std::vector<ImageSpanKey> active_keys;
         active_keys.reserve(active_images.size());
         for (const auto &im : active_images)
@@ -602,9 +602,9 @@ void Ds41Cuda::spec_prefill_begin(const std::vector<uint32_t> &ids, uint32_t lim
         }
         early_release.armed = false;
     } catch (...) {
-        Ds41PrefillBorrow borrow = std::move(pf_session.borrow);
-        pf_session = Ds41PrefillSession{};
-        fail_prefill_setup(borrow);
+        fail_split_idle();
+        pf_session.clear_fields();
+        fail_prefill_setup(pf_session.borrow);
         throw;
     }
 }
@@ -1548,6 +1548,7 @@ void Ds41Cuda::flush_deferred_async_promotes() {
     const bool multi_gpu = tp && tp->world() > 1;
     const size_t max_bytes = ds41_peer_async_promote_budget(
         multi_gpu, last_relay_wait_us, pcie_h2d_gbps, drip_bw_bpus, max_layer_slot_bytes);
+    const DecodeDiskMissGuard miss_guard(this, true);
     (void) bank->promote_async_batch(batch, max_bytes);
 }
 
@@ -1772,12 +1773,7 @@ void Ds41Cuda::forward_verify(const uint32_t *ids, int pos, int n, uint32_t *nex
         }
         const std::vector<int64_t> hashes = advance_engram_hashes(ids, n);
         const bool async_engram = pinned_engram && engram_prefetch && engram.is_open() && !hashes.empty();
-        struct EngramDrainGuard {
-            Ds41EngramPrefetcher *pf = nullptr;
-            ~EngramDrainGuard() {
-                if (pf) pf->drain();
-            }
-        } engram_drain{async_engram ? engram_prefetch.get() : nullptr};
+        Ds41EngramPrefetcher::DrainGuard engram_drain{async_engram ? engram_prefetch.get() : nullptr};
         if (async_engram) {
             const int cols = cfg.engram_cols, count = n * cols;
             const size_t engram_w = size_t(cols) * size_t(cfg.engram_head_dim);
@@ -1804,6 +1800,7 @@ void Ds41Cuda::forward_verify(const uint32_t *ids, int pos, int n, uint32_t *nex
         }
         {
         const HostTierCpuExec::ScopedCallerPin caller_pin(cpu_exec.get());
+        const DecodeDiskMissGuard miss_guard(this, true);
         for (int l = lo; l < hi; ++l) {
             const auto &w = local[l - lo];
             // DSpark taps the uniform stream mean ENTERING each target layer (before layer l runs).

@@ -368,58 +368,21 @@ inline std::vector<int> nemochonk_cap_unbuilt_slots_with_floor(
 }
 
 // Clamp a rank's rebalance snapshot when its HostTier has a proven full-coverage floor
-// (`holds_all_chunks > 0`):
-// - Once attached >= holds_all_chunks: freeze growth (`max_chunks = attached`) and protect `holds_all_chunks`.
-// - While attached < holds_all_chunks: cap `max_chunks` at `holds_all_chunks` (never overshooting full
-//   coverage; `nemochonk_plan_host_tier_rebalance()` handles bounded 1-chunk final boundary recovery),
-//   and preserve the donor floor (`min_viable >= attached`) when `near_full_98 && !multi_class_estimated`.
-// - When `holds_all_chunks == 0`: protect only non-multi-class-estimated ranks already >= 98% covered
-//   (`near_full_98`), never freezing compact multi-class pools whose class coverage is only estimated.
+// (delegating to src/experts/host_tier_rebalance.hpp).
 inline void nemochonk_apply_rebalance_full_guard(NemoChonkRebalanceRank & mine,
                                                  int holds_all_chunks,
                                                  bool near_full_98,
                                                  bool multi_class_estimated = false) noexcept {
-    if (mine.attached <= 0) return;
-    if (holds_all_chunks > 0) {
-        if (mine.attached >= holds_all_chunks) {
-            mine.max_chunks = mine.attached;
-            mine.min_viable = std::max(mine.min_viable, int32_t(holds_all_chunks));
-        } else {
-            mine.max_chunks = std::max(mine.attached, std::min(mine.max_chunks, int32_t(holds_all_chunks)));
-            if (near_full_98 && !multi_class_estimated) {
-                mine.min_viable = std::max(mine.min_viable, mine.attached);
-            }
-        }
-    } else if (near_full_98 && !multi_class_estimated) {
-        mine.max_chunks = mine.attached;
-        mine.min_viable = std::max(mine.min_viable, mine.attached);
-    }
+    host_tier_apply_rebalance_full_guard(mine, holds_all_chunks, near_full_98 && !multi_class_estimated);
 }
 
-// Proven worst-case whole chunks for a per-expert multi-class HostExpertTier: sums every expert of
-// each class on every partial layer (`floor_slots[l] < n_expert`), so coverage holds regardless of
-// `SizedSlots::place()` ordering or eviction skew. Returns INT_MAX if any active class gets 0 blocks.
+// Proven worst-case whole chunks for a per-expert multi-class HostExpertTier (delegating to
+// src/experts/host_tier_rebalance.hpp).
 inline int nemochonk_proven_multi_class_need_chunks(
     const std::vector<int> & per_class,
     const std::vector<std::vector<int>> & layer_class_counts,
     const std::vector<int> & floor_slots, int n_expert) noexcept {
-    if (n_expert <= 0) return 0;
-    const size_t nc = per_class.size();
-    std::vector<size_t> need_cls(nc, 0u);
-    for (size_t l = 0; l < layer_class_counts.size(); ++l) {
-        if (l < floor_slots.size() && floor_slots[l] >= n_expert) continue;
-        const auto & row = layer_class_counts[l];
-        for (size_t k = 0; k < nc && k < row.size(); ++k) {
-            if (row[k] > 0) need_cls[k] = detail::split_ht_sat_add(need_cls[k], size_t(row[k]));
-        }
-    }
-    size_t need = 0;
-    for (size_t k = 0; k < nc; ++k) {
-        if (!need_cls[k]) continue;
-        if (per_class[k] <= 0) return std::numeric_limits<int>::max();
-        need = std::max(need, detail::split_ht_ceil_div(need_cls[k], size_t(per_class[k])));
-    }
-    return int(std::min<size_t>(need, size_t(std::numeric_limits<int>::max())));
+    return host_tier_proven_multi_class_need_chunks(per_class, layer_class_counts, floor_slots, n_expert);
 }
 
 struct NemoChonkFinalizeTierOpts {

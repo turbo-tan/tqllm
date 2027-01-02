@@ -880,7 +880,8 @@ inline std::vector<int> host_tier_deficit_class_caps(const std::vector<size_t> &
 // closed-loop cross-rank rebalancing can shift chunks between ranks without growing pinned RAM.
 inline int host_tier_elastic_meta_chunks(int elastic_chunks, int local_ranks, int world_ranks,
                                          size_t chunk_bytes, int blocks_per_chunk,
-                                         const std::vector<size_t> & layer_bytes, int experts_per_layer) noexcept {
+                                         const std::vector<size_t> & layer_bytes, int experts_per_layer,
+                                         int min_full_chunks = 0) noexcept {
     if (elastic_chunks <= 0 || local_ranks <= 1 || local_ranks != world_ranks || !chunk_bytes || experts_per_layer <= 0)
         return elastic_chunks;
     const size_t bpc = size_t(std::max(1, blocks_per_chunk));
@@ -890,7 +891,8 @@ inline int host_tier_elastic_meta_chunks(int elastic_chunks, int local_ranks, in
     }
     if (!total_blocks) return elastic_chunks;
     const size_t full_chunks = (total_blocks + bpc - 1u) / bpc;
-    const int full_i = int(std::min<size_t>(full_chunks, size_t(std::numeric_limits<int>::max())));
+    int full_i = int(std::min<size_t>(full_chunks, size_t(std::numeric_limits<int>::max())));
+    if (min_full_chunks > full_i) full_i = min_full_chunks;
     const int grown = std::min(full_i, (elastic_chunks * 3) / 2);
     return std::max(elastic_chunks, grown);
 }

@@ -15,7 +15,8 @@ namespace tqllm {
 class HostTierIndex {
 public:
     struct Stats {
-        uint64_t hits = 0, misses = 0, taken_free = 0, evictions = 0, fences = 0, released = 0, refused = 0, retired = 0;
+        uint64_t hits = 0, misses = 0, taken_free = 0, evictions = 0, live_evictions = 0,
+                 fences = 0, released = 0, refused = 0, retired = 0;
         uint64_t bypassed = 0;
     };
     static constexpr uint16_t kMaxFreq = 15;
@@ -445,6 +446,7 @@ public:
         }
     }
     bool retired(int b) const { return blocks_.at(size_t(b)).off; }
+    bool block_non_free(int b) const noexcept { return b >= 0 && size_t(b) < blocks_.size() && blocks_[size_t(b)].non_free; }
     // epochs: mark() closes the current epoch (the caller records an event on its copy stream right after); complete(e):
     // every copy issued in epochs before e has finished
     uint64_t mark() { return epoch_++; }
@@ -476,7 +478,7 @@ private:
         int64_t key = -1;
         uint64_t used = 0;
         int pins = 0, ext_pins = 0, prev = -1, next = -1;
-        bool linked = false, off = false, released = false, in_win = false;
+        bool linked = false, off = false, released = false, in_win = false, non_free = false;
         bool is_pinned() const { return pins > 0 || ext_pins > 0; }
     };
     struct Freed { int block; uint64_t at; };
@@ -513,13 +515,16 @@ private:
     }
     void evict_block(int b) {
         auto & x = blocks_[size_t(b)];
+        const bool was_released = x.released;
         clear_released(x);
         --layer_resident_[size_t(x.key / experts_)];
         unlink(b);
         where_[size_t(x.key)] = -1;
         x.key = -1;
+        x.non_free = true;
         --resident_;
         ++stats_.evictions;
+        if (!was_released) ++stats_.live_evictions;
     }
     Freed & free_at(size_t i) noexcept { return free_buf_[(free_head_ + i) % free_buf_.size()]; }
     const Freed & free_at(size_t i) const noexcept { return free_buf_[(free_head_ + i) % free_buf_.size()]; }
@@ -586,6 +591,7 @@ private:
             if (f.at >= safe_) break;  // freed in release order: the safe ones lead
             if (!blocks_[size_t(f.block)].is_pinned()) {
                 free_erase_at(i);
+                blocks_[size_t(f.block)].non_free = false;
                 ++stats_.taken_free;
                 return f.block;
             }

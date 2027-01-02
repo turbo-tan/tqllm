@@ -750,8 +750,29 @@ struct NemoChonkCuda final : Engine, MemoryLoans, ChunkedPrefill {
     int host_tier_holds_all_chunks = 0;  // files above 60 % of RAM: from this many chunks on RAM and VRAM hold every expert; 0: never
     int host_tier_rebalance_steps = 0;
     int host_tier_rebalance_cooldown = 0;
-    uint64_t decode_disk_misses = 0;
+    HostTierDecodeMissWindow decode_miss_window{};
     uint64_t decode_disk_misses_total = 0;
+    struct DecodeMissGuard : HostTierDecodeMissWindow::Guard<HostExpertTier> {
+        uint64_t * total_out = nullptr;
+        uint64_t raw_before = 0;
+        DecodeMissGuard(NemoChonkCuda * s, bool on, bool count_total) noexcept
+            : Guard(s ? &s->decode_miss_window : nullptr, s ? s->host_tier.get() : nullptr,
+                    on && s && s->host_tier_enabled_in_bank) {
+            if (count_total && tier && s) {
+                total_out = &s->decode_disk_misses_total;
+                const auto & st = tier->stats();
+                raw_before = HostTierDecodeMissWindow::sat_add(st.loads, st.stream_reads);
+            }
+        }
+        ~DecodeMissGuard() noexcept {
+            if (total_out && tier) {
+                const auto & st = tier->stats();
+                const uint64_t raw_after = HostTierDecodeMissWindow::sat_add(st.loads, st.stream_reads);
+                if (raw_after > raw_before)
+                    *total_out = HostTierDecodeMissWindow::sat_add(*total_out, raw_after - raw_before);
+            }
+        }
+    };
     struct DecodeProf {
         double vram_submit_ms = 0.0;
         double cpu_ram_ms = 0.0;
