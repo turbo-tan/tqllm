@@ -90,15 +90,15 @@ pip install tqllm
 tqllm serve                                      # downloads Muse-Glimmer-1.5-30B on the first run (3.9: Qwen3.8-27B)
 ```
 
-Not in the wheel or the Docker image: GTX 16 / RTX 20 / T4, A100 and Tesla V100. V100 runs with a
-[source build](docs/guides/quickstart.md#native-build); the others are not tested.
+RTX 20 runs Qwen4 from the Docker image or a [source build](docs/guides/quickstart.md#native-build), not from the wheel: tested
+on two RTX 2080 Ti; FITQ files need an RTX 30 or newer. Tesla V100 needs a source build. GTX 16, T4 and A100 are not tested.
 
 </details>
 
 <details name="quick-start-platform">
 <summary><strong>Docker</strong> (Linux or WSL 2, NVIDIA Container Toolkit)</summary>
 
-One multi-platform tag covers x86-64 (RTX 30 / 40 / 50) and arm64 (GB10 / DGX Spark).
+One multi-platform tag covers x86-64 (RTX 20 / 30 / 40 / 50) and arm64 (GB10 / DGX Spark).
 
 ```sh
 docker pull ghcr.io/turbo-tan/tqllm:latest       # or: docker pull ytan2000/tqllm:latest
@@ -252,7 +252,7 @@ covered are in [Supported models](docs/SUPPORTED.md).
 <details>
 <summary><strong>Hardware notes</strong></summary>
 
-- **Linux NVIDIA:** RTX 30 / 40 / 50 from the Docker image and the pip wheel; Tesla V100 from a source build.
+- **Linux NVIDIA:** RTX 30 / 40 / 50 from the Docker image and the pip wheel; RTX 20 (Qwen4) from the Docker image; Tesla V100 from a source build.
   DeepSeek-V4.1-Flash and NemoChonk were checked on two RTX 3090s with system RAM for the experts; Qwen3.8-Flash-Next
   needs a 24 GB GPU and 64 GB RAM.
 - **Qwen3.5 / 3.6 27B:** same formats as Qwen3.8-27B, on NVIDIA (Linux and native Windows).

@@ -1,7 +1,7 @@
 # tqLLM
 
 **Run big open models fast on your own NVIDIA GPU.** An OpenAI-compatible server with a chat page and a live monitor,
-for RTX 30 / 40 / 50 (x86-64) and DGX Spark / GB10 (arm64). One tag covers both; `docker pull` picks the platform.
+for RTX 20 (Qwen4) / 30 / 40 / 50 (x86-64) and DGX Spark / GB10 (arm64). One tag covers both; `docker pull` picks the platform.
 
 Source and docs: [github.com/turbo-tan/tqllm](https://github.com/turbo-tan/tqllm) (Apache-2.0) | [tqllm.com](https://tqllm.com)
 
