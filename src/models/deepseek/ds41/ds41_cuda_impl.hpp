@@ -640,6 +640,7 @@ struct Ds41Cuda final : Engine, MemoryLoans, ChunkedPrefill {
     Ds41HostTierBlock host_tier_reattach_block = Ds41HostTierBlock::None;
     bool host_tier_enabled_in_bank = false;
     bool host_tier_copy_back = false;
+    bool host_tier_reserve_explicit = false;
     bool lent_retry_pending = false;
     std::atomic<bool> cluster_idle_pending{false};
     std::shared_ptr<std::atomic<bool>> host_tier_discard_pages = std::make_shared<std::atomic<bool>>(false);

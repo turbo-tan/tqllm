@@ -195,14 +195,16 @@ std::unique_ptr<LockstepEngine> split_ds41_rank(const GgufFile & ds, uint32_t c,
         // Pass 2: coordinate fair per-rank startup chunk caps from actual post-load host RAM on single-node
         // multi-GPU so the first rank to attach never starves later local ranks, then attach serially.
         int my_startup_cap = -1;
+        int agreed_explicit_reserve = -1;
         if (comm->local_ranks() == comm->world() && comm->local_ranks() > 1) {
             const Ds41HostTierBudget mine = ds41_host_tier_budget(e);
             std::vector<Ds41HostTierBudget> all_tier(static_cast<size_t>(comm->world()));
             comm->ctl_all_gather(&mine, all_tier.data(), sizeof mine);
             my_startup_cap = ds41_host_tier_startup_caps(all_tier)[size_t(comm->rank())];
+            agreed_explicit_reserve = ds41_host_tier_explicit_reserve(all_tier) ? 1 : 0;
         }
         for (int turn = comm->world() - 1; turn >= 0; --turn) {
-            if (comm->rank() == turn) ds41_fit_host_tier(e, my_startup_cap);
+            if (comm->rank() == turn) ds41_fit_host_tier(e, my_startup_cap, agreed_explicit_reserve);
             int32_t bar = turn;
             std::vector<int32_t> bars(static_cast<size_t>(comm->world()), 0);
             comm->ctl_all_gather(&bar, bars.data(), sizeof bar);
@@ -262,7 +264,7 @@ void register_ds41() {
                          if (o.split_layers) {
                              return launch_layer_split(
                                  o,
-                                 [&]() -> std::unique_ptr<Engine> { return split_ds41_rank(g, c, slots, o, split_comm(o, "ds41-v8")); },
+                                 [&]() -> std::unique_ptr<Engine> { return split_ds41_rank(g, c, slots, o, split_comm(o, "ds41-v9")); },
                                  [&](const std::vector<int> & devices) {
                                      return split_ds41_inproc(g, c, slots, o, devices);
                                  });

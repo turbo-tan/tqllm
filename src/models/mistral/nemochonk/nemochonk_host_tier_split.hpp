@@ -7,7 +7,6 @@
 #include "nemochonk_plan.hpp"
 
 #include <algorithm>
-#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -45,62 +44,6 @@ inline size_t split_ht_sat_mul(size_t a, size_t b) noexcept {
 
 inline size_t split_ht_ceil_div(size_t num, size_t den) noexcept {
     return den ? (num / den + ((num % den) != 0u ? 1u : 0u)) : 0u;
-}
-
-// Water-fill `pool` bytes across active ranks in `room_b` using finite weights `w` (normalized to avoid
-// +inf sum overflow). Returns per-rank byte allocations <= room_b[r] with sum <= pool.
-inline std::vector<size_t> split_ht_waterfill_bytes(size_t pool, const std::vector<size_t> & room_b,
-                                                    const std::vector<double> & w,
-                                                    const std::vector<uint8_t> & eligible) {
-    const size_t n = room_b.size();
-    std::vector<size_t> out(n, 0u);
-    if (!n || !pool) return out;
-
-    std::vector<uint8_t> active(n, 0u);
-    double max_w = 0.0;
-    for (size_t r = 0; r < n; ++r) {
-        if (eligible[r] && room_b[r] > 0 && std::isfinite(w[r]) && w[r] > 0.0) {
-            active[r] = 1u;
-            max_w = std::max(max_w, w[r]);
-        }
-    }
-    if (!(max_w > 0.0)) return out;
-
-    std::vector<double> nw(n, 0.0);
-    for (size_t r = 0; r < n; ++r)
-        if (active[r]) nw[r] = w[r] / max_w;
-
-    while (pool > 0) {
-        double wsum = 0.0;
-        for (size_t r = 0; r < n; ++r)
-            if (active[r]) wsum += nw[r];
-        if (!(wsum > 0.0) || !std::isfinite(wsum)) break;
-        bool capped_any = false;
-        const size_t pass_pool = pool;
-        for (size_t r = 0; r < n; ++r) {
-            if (!active[r]) continue;
-            const double ideal = double(pass_pool) * (nw[r] / wsum);
-            if (ideal >= double(room_b[r])) {
-                const size_t take = std::min(room_b[r], pool);
-                out[r] = take;
-                pool -= take;
-                active[r] = 0u;
-                capped_any = true;
-            }
-        }
-        if (!capped_any) {
-            size_t rem = pool;
-            for (size_t r = 0; r < n; ++r) {
-                if (!active[r]) continue;
-                const double ideal = double(pass_pool) * (nw[r] / wsum);
-                const size_t take = std::min({room_b[r], rem, size_t(std::max(0.0, ideal))});
-                out[r] = take;
-                rem -= take;
-            }
-            break;
-        }
-    }
-    return out;
 }
 
 }  // namespace detail
@@ -584,23 +527,13 @@ inline void nemochonk_finalize_host_tier_packing(NemoChonkFinalizeTierState & st
                 st.use_deficit_class_weights = true;
                 st.tier_cap_chunks = cap_chunks;
 
-                const size_t trim_align = (wp.packed_bytes >= (size_t(2) << 20)) ? (size_t(2) << 20) : size_t(4096);
-                const auto tr = host_tier_trim_chunk_plan(
-                    st.chunk_bytes, st.elastic_chunks, st.want_bytes,
-                    wp.packed_bytes, o.max_slot_b, trim_align, wp.all_capped, wp.max_needed_chunks);
-                if (o.fitq2_or_x3 && tr.trimmed) {
-                    const auto tp_chk = pack_fn(tr.chunk_bytes, st.tier_vram_slots, cap_chunks);
-                    bool trim_ok = (tp_chk.total_blocks >= wp.total_blocks &&
-                                    tp_chk.per_class.size() == wp.per_class.size());
-                    for (size_t k = 0; k < wp.per_class.size() && trim_ok; ++k) {
-                        if (tp_chk.per_class[k] < wp.per_class[k]) trim_ok = false;
-                    }
-                    if (trim_ok) {
-                        const int trim_min = host_tier_min_chunks_for_classes(
-                            o.min_total_blocks, size_t(tp_chk.total_blocks),
-                            tp_chk.per_class, tp_chk.class_expert_counts, o.min_class_blocks);
-                        trim_ok = (trim_min <= tr.elastic_chunks);
-                        if (trim_ok && allow_cut) {
+                if (o.fitq2_or_x3) {
+                    host_tier_try_trim_chunks(
+                        st.chunk_bytes, st.elastic_chunks, st.want_bytes, wp, nullptr, &st.min_viable_chunks,
+                        o.max_slot_b, o.min_total_blocks, o.min_class_blocks,
+                        [&](size_t cb) { return pack_fn(cb, st.tier_vram_slots, cap_chunks); },
+                        [&](const HostTierTrimResult & tr) {
+                            if (!allow_cut) return true;
                             const auto pre_ev = eval_cut(st.chunk_bytes, st.elastic_chunks, true, st.tier_vram_slots, cap_chunks);
                             const auto post_ev = eval_cut(tr.chunk_bytes, tr.elastic_chunks, true, st.tier_vram_slots, cap_chunks);
                             const bool shrank_for_cap =
@@ -609,18 +542,10 @@ inline void nemochonk_finalize_host_tier_packing(NemoChonkFinalizeTierState & st
                             if (pre_ev.cut.holds_all) {
                                 const size_t pre_b = detail::split_ht_sat_mul(size_t(pre_ev.cut.chunks), st.chunk_bytes);
                                 const size_t post_b = detail::split_ht_sat_mul(size_t(post_ev.cut.chunks), tr.chunk_bytes);
-                                if (!post_ev.cut.holds_all || post_b > pre_b) trim_ok = false;
-                            } else if (shrank_for_cap && !post_ev.cut.holds_all) {
-                                trim_ok = false;
+                                return post_ev.cut.holds_all && post_b <= pre_b;
                             }
-                        }
-                        if (trim_ok) {
-                            st.chunk_bytes = tr.chunk_bytes;
-                            st.elastic_chunks = tr.elastic_chunks;
-                            st.want_bytes = tr.want_bytes;
-                            st.min_viable_chunks = trim_min;
-                        }
-                    }
+                            return !shrank_for_cap || post_ev.cut.holds_all;
+                        });
                 }
             }
         }
@@ -673,171 +598,11 @@ inline std::vector<uint64_t> nemochonk_adjust_split_vram_budgets_for_retry(
     return out;
 }
 
-// Allocate whole rank-aligned chunks across ranks within `usable_bytes`:
-// - Guarantees `alloc[r] == ch[r] * chunk_b[r]`, `ch[r] == 0 || ch[r] >= min_ch[r]`, `ch[r] <= cap_ch[r]`,
-//   and `sum(alloc) <= usable_bytes`.
-// - Excludes individually unaffordable ranks (`min_ch[r] * chunk_b[r] > usable_bytes`) before allocation
-//   so impossible ranks never starve affordable peers or leave stale sub-minimum grants.
 inline std::vector<size_t> nemochonk_waterfill_ranked_chunks(
     size_t usable_bytes, const std::vector<size_t> & chunk_b,
     const std::vector<size_t> & min_ch, const std::vector<size_t> & need_ch,
     const std::vector<size_t> & cap_ch, const std::vector<double> & weights = {}) {
-    const size_t n = chunk_b.size();
-    std::vector<size_t> alloc(n, 0u);
-    if (!n || !usable_bytes || min_ch.size() != n || need_ch.size() != n || cap_ch.size() != n) return alloc;
-
-    std::vector<size_t> eff_min(n, 0u), eff_need(n, 0u), eff_cap(n, 0u);
-    size_t sum_need_b = 0;
-    bool need_fits = true;
-    for (size_t r = 0; r < n; ++r) {
-        if (!chunk_b[r] || cap_ch[r] == 0) continue;
-        const size_t max_aff = usable_bytes / chunk_b[r];
-        const size_t mc = std::max<size_t>(1u, min_ch[r]);
-        if (mc > cap_ch[r] || mc > max_aff) continue;
-        eff_min[r] = mc;
-        eff_cap[r] = std::min(cap_ch[r], max_aff);
-        if (need_ch[r] > 0) {
-            if (need_ch[r] > max_aff) {
-                eff_need[r] = eff_cap[r];
-                need_fits = false;
-            } else {
-                eff_need[r] = std::clamp(need_ch[r], mc, eff_cap[r]);
-                const size_t nb = eff_need[r] * chunk_b[r];
-                if (sum_need_b > usable_bytes - nb) need_fits = false;
-                else sum_need_b += nb;
-            }
-        }
-    }
-
-    auto apply_grants_and_topup = [&](std::vector<size_t> & ch, size_t & rem,
-                                      const std::vector<size_t> & lim_ch,
-                                      const std::vector<size_t> & grants,
-                                      const std::vector<uint8_t> & active) {
-        std::vector<size_t> target_b(n, 0u);
-        for (size_t r = 0; r < n; ++r) {
-            if (!active[r]) continue;
-            const size_t base_b = ch[r] * chunk_b[r];
-            const size_t add = std::min(lim_ch[r] - ch[r], grants[r] / chunk_b[r]);
-            ch[r] += add;
-            rem -= add * chunk_b[r];
-            target_b[r] = detail::split_ht_sat_add(base_b, grants[r]);
-        }
-        for (;;) {
-            size_t best = n;
-            double best_gap = -1.0;
-            for (size_t r = 0; r < n; ++r) {
-                if (!active[r] || !chunk_b[r] || ch[r] >= lim_ch[r]) continue;
-                const size_t step = (ch[r] == 0) ? eff_min[r] : 1u;
-                if (step > lim_ch[r] - ch[r] || step > rem / chunk_b[r]) continue;
-                const size_t cost = step * chunk_b[r];
-                const size_t cur_b = ch[r] * chunk_b[r];
-                const double gap = (target_b[r] > cur_b)
-                                       ? (1.0 + double(target_b[r] - cur_b) / double(cost))
-                                       : (1.0 / double(ch[r] + step));
-                if (best == n || gap > best_gap) {
-                    best = r;
-                    best_gap = gap;
-                }
-            }
-            if (best == n) break;
-            const size_t step = (ch[best] == 0) ? eff_min[best] : 1u;
-            ch[best] += step;
-            rem -= step * chunk_b[best];
-        }
-    };
-
-    std::vector<size_t> ch(n, 0u);
-    if (need_fits) {
-        ch = eff_need;
-        size_t rem = usable_bytes - sum_need_b;
-        std::vector<uint8_t> active(n, 0u);
-        for (size_t r = 0; r < n; ++r)
-            if (eff_cap[r] > ch[r]) active[r] = 1u;
-
-        for (;;) {
-            std::vector<size_t> slack_b(n, 0u);
-            std::vector<double> sw(n, 0.0);
-            bool any = false;
-            for (size_t r = 0; r < n; ++r) {
-                if (!active[r] || eff_cap[r] <= ch[r]) continue;
-                slack_b[r] = detail::split_ht_sat_mul(eff_cap[r] - ch[r], chunk_b[r]);
-                sw[r] = double(slack_b[r]);
-                any = true;
-            }
-            if (!any || rem == 0) break;
-            const auto grants = detail::split_ht_waterfill_bytes(rem, slack_b, sw, active);
-            bool dropped = false;
-            for (size_t r = 0; r < n; ++r) {
-                if (!active[r] || ch[r] > 0) continue;
-                if (grants[r] / chunk_b[r] < eff_min[r]) {
-                    active[r] = 0u;
-                    dropped = true;
-                }
-            }
-            if (dropped) continue;
-            apply_grants_and_topup(ch, rem, eff_cap, grants, active);
-            break;
-        }
-    } else {
-        std::vector<uint8_t> active(n, 0u);
-        std::vector<size_t> need_b(n, 0u);
-        std::vector<double> w(n, 0.0);
-        for (size_t r = 0; r < n; ++r) {
-            if (eff_need[r] == 0) continue;
-            active[r] = 1u;
-            need_b[r] = detail::split_ht_sat_mul(eff_need[r], chunk_b[r]);
-            const bool has_w = (r < weights.size() && std::isfinite(weights[r]) && weights[r] > 0.0);
-            w[r] = has_w ? weights[r] : double(need_b[r]);
-        }
-        for (;;) {
-            ch.assign(n, 0u);
-            size_t n_act = 0;
-            for (size_t r = 0; r < n; ++r) n_act += active[r];
-            if (!n_act) break;
-
-            const auto grants = detail::split_ht_waterfill_bytes(usable_bytes, need_b, w, active);
-            size_t rem = usable_bytes;
-            apply_grants_and_topup(ch, rem, eff_need, grants, active);
-
-            bool any_sub_min = false;
-            size_t sum_min_b = 0;
-            bool min_fits = true;
-            for (size_t r = 0; r < n; ++r) {
-                if (!active[r]) continue;
-                if (ch[r] < eff_min[r]) any_sub_min = true;
-                const size_t mb = detail::split_ht_sat_mul(eff_min[r], chunk_b[r]);
-                if (mb > usable_bytes || sum_min_b > usable_bytes - mb) min_fits = false;
-                else sum_min_b += mb;
-            }
-            if (!any_sub_min) break;
-            if (min_fits) {
-                ch.assign(n, 0u);
-                std::vector<size_t> extra_b(n, 0u);
-                for (size_t r = 0; r < n; ++r) {
-                    if (!active[r]) continue;
-                    ch[r] = eff_min[r];
-                    extra_b[r] = detail::split_ht_sat_mul(eff_need[r] - eff_min[r], chunk_b[r]);
-                }
-                size_t extra_rem = usable_bytes - sum_min_b;
-                const auto extra_g = detail::split_ht_waterfill_bytes(extra_rem, extra_b, w, active);
-                apply_grants_and_topup(ch, extra_rem, eff_need, extra_g, active);
-                break;
-            }
-            size_t victim = n;
-            for (size_t r = 0; r < n; ++r) {
-                if (!active[r]) continue;
-                if (victim == n || w[r] <= w[victim]) victim = r;
-            }
-            if (victim == n) {
-                ch.assign(n, 0u);
-                break;
-            }
-            active[victim] = 0u;
-        }
-    }
-
-    for (size_t r = 0; r < n; ++r) alloc[r] = ch[r] * chunk_b[r];
-    return alloc;
+    return host_tier_waterfill_ranked_chunks(usable_bytes, chunk_b, min_ch, need_ch, cap_ch, weights);
 }
 
 struct NemoChonkSplitHostTierOpts {

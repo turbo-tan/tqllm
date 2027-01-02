@@ -28,9 +28,6 @@
 #include <string>
 #include <thread>
 #include <vector>
-#if defined(__linux__) && defined(__GLIBC__)
-#include <malloc.h>
-#endif
 
 namespace tqllm {
 
@@ -85,20 +82,16 @@ void NemoChonkCuda::calibrate_cpu_lane_once() {
         }
     } cal_timer{load_timings, t_cal0};
     cpu_lane_calibrated = true;
-#if defined(__linux__) && defined(__GLIBC__)
     // Release load-time glibc heap arenas before any rank measures MemAvailable or faults 2 MiB THP
     // (covers multi-process --split layer where Pass 1 runs on every rank before Pass 2 begins).
-    (void) malloc_trim(0);
-#endif
+    host_tier_trim_heap();
     const NemoChonkScopedDevice dev_guard(owner_dev);
 
     cudaStream_t ps = bank_miss_stream ? bank_miss_stream : (miss_stream ? miss_stream.get() : s());
     SpeedStore store(auto_drafter_cache() / "speeds", gpu_identity(), cpu_exec ? cpu_exec->threads() : 0);
     const HostTierSpeeds sp = host_tier_speeds(store, cpu_exec.get(), moe_cpu_desc, moe_cpu_eligible, moe_slot_bytes,
                                                experts_file, [&] { return measure_pcie_h2d_gbps(ps); });
-#if defined(__linux__) && defined(__GLIBC__)
-    (void) malloc_trim(0);
-#endif
+    host_tier_trim_heap();
     pcie_h2d_gbps = sp.pcie_gbps;
     host_ddr_gbps = sp.ddr_gbps;
     disk_gbps = sp.disk_gbps;
@@ -217,9 +210,7 @@ void NemoChonkCuda::fit_host_tier() {
     const auto t_ht0 = std::chrono::steady_clock::now();
     // On first fit, release trimmed glibc load staging heap back to the OS BEFORE measuring MemAvailable
     // (on single-GPU or in-process split where calibrate_cpu_lane_once() has not yet trimmed).
-#if defined(__linux__) && defined(__GLIBC__)
-    if (first_fit) (void) malloc_trim(0);
-#endif
+    if (first_fit) host_tier_trim_heap();
     const size_t cur_avail = host_available_ram_bytes();
     const bool want_detach = before > 0 && cur_avail < host_tier_reserve_b;
     const size_t rem_downstream = (local_ranks > 1u && tp) ? size_t(std::max(0, tp->local_downstream())) : 0u;

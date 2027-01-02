@@ -859,23 +859,38 @@ inline int ds41_host_tier_min_chunks(size_t min_total_blocks, size_t total_per_c
     return host_tier_min_chunks(min_total_blocks, total_per_chunk, layer_slot_bytes, layer_per_chunk, min_class_blocks);
 }
 
+inline constexpr uint64_t ds41_sat_add_u64(uint64_t a, uint64_t b) noexcept {
+    constexpr uint64_t kMax = std::numeric_limits<uint64_t>::max();
+    return (b > kMax - a) ? kMax : (a + b);
+}
+
 // Extra host-RAM margin kept above `reserve_bytes` when attaching elastic HostTier chunks:
-// - On `first_fit`, accounts for per-rank lazy allocations (double-buffered pinned staging, host_rows,
-//   CUDA graphs/contexts, and lazy Engram cache pages) so normal post-startup growth stays above `reserve_bytes`.
-// - After `first_fit`, enforces wider multi-rank re-attach hysteresis to avoid attach/detach bounce.
+// - Auto mode (`!explicit_reserve`): on `first_fit`, reserves `(1 + ranks) * chunk_bytes + lazy_host_bytes`
+//   to cover lazy staging/graph/Engram allocations; on later re-attaches, keeps `2 * ranks * chunk_bytes`.
+// - Explicit `TQLLM_HOST_TIER_RESERVE` (`explicit_reserve`): honors the user's floor, reserving only
+//   `lazy_host_bytes` on `first_fit` and 1 chunk of hysteresis after `first_fit`.
 inline uint64_t ds41_host_tier_fit_margin(uint64_t chunk_bytes, uint64_t local_ranks,
-                                          uint64_t lazy_host_bytes, bool first_fit) {
+                                          uint64_t lazy_host_bytes, bool first_fit,
+                                          bool explicit_reserve = false) {
+    constexpr uint64_t kMax = std::numeric_limits<uint64_t>::max();
+    if (explicit_reserve) return first_fit ? lazy_host_bytes : chunk_bytes;
     const uint64_t ranks = std::max<uint64_t>(1u, local_ranks);
-    if (first_fit) return (1u + ranks) * chunk_bytes + lazy_host_bytes;
-    return 2u * ranks * chunk_bytes;
+    const uint64_t mult = first_fit ? (ranks < kMax ? ranks + 1u : kMax)
+                                    : (ranks <= kMax / 2u ? 2u * ranks : kMax);
+    const uint64_t base = (chunk_bytes && mult > kMax / chunk_bytes) ? kMax : (mult * chunk_bytes);
+    return first_fit ? ds41_sat_add_u64(base, lazy_host_bytes) : base;
 }
 
 // Host RAM kept unpinned during startup attachment (reserve + first-fit margin + one-chunk loop guard).
 inline uint64_t ds41_host_tier_startup_keep(uint64_t reserve_bytes, uint64_t chunk_bytes,
-                                            uint64_t local_ranks, uint64_t lazy_host_bytes = 0) {
-    return reserve_bytes + ds41_host_tier_fit_margin(chunk_bytes, local_ranks, lazy_host_bytes, /*first_fit=*/true) +
-           chunk_bytes;
+                                            uint64_t local_ranks, uint64_t lazy_host_bytes = 0,
+                                            bool explicit_reserve = false) {
+    const uint64_t margin =
+        ds41_host_tier_fit_margin(chunk_bytes, local_ranks, lazy_host_bytes, /*first_fit=*/true, explicit_reserve);
+    return ds41_sat_add_u64(ds41_sat_add_u64(reserve_bytes, margin), chunk_bytes);
 }
+
+inline constexpr uint64_t kDs41HostTierBudgetExplicitReserve = 1ull << 0;
 
 // Fixed-width wire record gathered across local multi-GPU ranks right before Pass-2 HostTier attachment.
 struct Ds41HostTierBudget {
@@ -886,8 +901,9 @@ struct Ds41HostTierBudget {
     uint64_t lazy_host_bytes = 0;
     uint64_t chunk_bytes = 0;
     uint64_t host_cap_bytes = 0;
+    uint64_t flags = 0;
 };
-static_assert(sizeof(Ds41HostTierBudget) == 48, "Ds41HostTierBudget must remain fixed-width POD for ctl_all_gather");
+static_assert(sizeof(Ds41HostTierBudget) == 56, "Ds41HostTierBudget must remain fixed-width POD for ctl_all_gather");
 
 // Coordinate fair per-rank startup chunk caps on single-node multi-GPU via exact integer water-filling:
 // - Excludes structurally non-viable plans (planned < min_viable or min_viable > total_attachable) up front.
@@ -964,30 +980,72 @@ inline std::vector<int> ds41_host_tier_fair_startup_caps(const std::vector<int> 
     return caps;
 }
 
+// Whether all active local ranks agreed on explicit TQLLM_HOST_TIER_RESERVE (fail-closed to auto if mixed).
+inline bool ds41_host_tier_explicit_reserve(const std::vector<Ds41HostTierBudget> &ranks) noexcept {
+    bool any_active = false;
+    for (const auto &r : ranks) {
+        if (r.chunk_bytes == 0) continue;
+        any_active = true;
+        if ((r.flags & kDs41HostTierBudgetExplicitReserve) == 0) return false;
+    }
+    return any_active;
+}
+
 // Compute coordinated per-rank Pass-2 startup caps from gathered local-rank budgets and post-load host RAM.
 inline std::vector<int> ds41_host_tier_startup_caps(const std::vector<Ds41HostTierBudget> &ranks) {
     const size_t n = ranks.size();
     std::vector<int> planned(n, 0), min_viable(n, 0);
     uint64_t avail_host = n ? ranks[0].avail_bytes : 0u;
     uint64_t max_reserve = 0, sum_lazy = 0, chunk_b = 0, min_host_cap = 0;
+    bool heterogeneous = false;
     for (size_t i = 0; i < n; ++i) {
         planned[i] = int(ranks[i].planned_chunks);
         min_viable[i] = int(ranks[i].min_viable_chunks);
         avail_host = std::min(avail_host, ranks[i].avail_bytes);
         max_reserve = std::max(max_reserve, ranks[i].reserve_bytes);
-        sum_lazy += ranks[i].lazy_host_bytes;
-        chunk_b = std::max(chunk_b, ranks[i].chunk_bytes);
+        sum_lazy = ds41_sat_add_u64(sum_lazy, ranks[i].lazy_host_bytes);
+        if (ranks[i].chunk_bytes > 0) {
+            if (chunk_b && ranks[i].chunk_bytes != chunk_b) heterogeneous = true;
+            chunk_b = std::max(chunk_b, ranks[i].chunk_bytes);
+        }
         if (ranks[i].host_cap_bytes > 0)
             min_host_cap = min_host_cap ? std::min(min_host_cap, ranks[i].host_cap_bytes) : ranks[i].host_cap_bytes;
     }
     if (!chunk_b) return std::vector<int>(n, -1);
-    const uint64_t keep = ds41_host_tier_startup_keep(max_reserve, chunk_b, uint64_t(n), sum_lazy);
-    // Reserve ~1% post-load slack for kernel pinned-memory page tables during cudaMallocHost,
-    // and never exceed the configured host-wide pinned RAM policy cap (e.g. TQLLM_HOST_TIER=<GiB>).
-    uint64_t attachable_b = avail_host > keep ? ds41_pct_of(avail_host - keep, 99u) : 0u;
+    const bool all_explicit = ds41_host_tier_explicit_reserve(ranks);
+    const uint64_t keep = ds41_host_tier_startup_keep(max_reserve, chunk_b, uint64_t(n), sum_lazy, all_explicit);
+    // Auto mode reserves ~1% post-load slack for kernel pinned-memory page tables during cudaMallocHost;
+    // explicit TQLLM_HOST_TIER_RESERVE already budgets `chunk_b` in `keep` and relies on per-chunk live RAM guards.
+    uint64_t attachable_b = 0u;
+    if (avail_host > keep) {
+        const uint64_t raw = avail_host - keep;
+        attachable_b = all_explicit ? raw : ds41_pct_of(raw, 99u);
+    }
     if (min_host_cap > 0) attachable_b = std::min(attachable_b, min_host_cap);
-    const int total_attachable = int(std::min<uint64_t>(attachable_b / chunk_b, uint64_t(std::numeric_limits<int>::max())));
-    return ds41_host_tier_fair_startup_caps(planned, min_viable, total_attachable);
+    if (!heterogeneous) {
+        const int total_attachable =
+            int(std::min<uint64_t>(attachable_b / chunk_b, uint64_t(std::numeric_limits<int>::max())));
+        return ds41_host_tier_fair_startup_caps(planned, min_viable, total_attachable);
+    }
+    std::vector<size_t> ch_b(n, 0u), min_ch(n, 0u), need_ch(n, 0u);
+    std::vector<double> weights(n, 0.0);
+    for (size_t i = 0; i < n; ++i) {
+        if (ranks[i].chunk_bytes > 0 && ranks[i].chunk_bytes <= uint64_t(std::numeric_limits<size_t>::max()) &&
+            planned[i] > 0 && planned[i] >= std::max(0, min_viable[i])) {
+            ch_b[i] = size_t(ranks[i].chunk_bytes);
+            min_ch[i] = size_t(std::max(0, min_viable[i]));
+            need_ch[i] = size_t(planned[i]);
+            weights[i] = double(need_ch[i]) * double(ch_b[i]);
+        }
+    }
+    const size_t usable_sz = size_t(std::min<uint64_t>(attachable_b, uint64_t(std::numeric_limits<size_t>::max())));
+    const auto alloc = host_tier_waterfill_ranked_chunks(usable_sz, ch_b, min_ch, need_ch, need_ch, weights);
+    std::vector<int> caps(n, 0);
+    for (size_t i = 0; i < n; ++i) {
+        if (ch_b[i] > 0 && alloc[i] > 0)
+            caps[i] = int(std::min<size_t>(alloc[i] / ch_b[i], size_t(std::numeric_limits<int>::max())));
+    }
+    return caps;
 }
 
 inline int ds41_host_tier_attach_chunks(int attached_now, int max_chunks, int min_viable_chunks,
@@ -1029,10 +1087,11 @@ inline Ds41HostTierPlan ds41_plan_host_tier(size_t host_avail, size_t host_total
                                             double rank_tier_weight = 0.0, double total_tier_weight = 0.0,
                                             size_t extra_host_reserved = 0,
                                             bool direct_io_supported = true,
-                                            bool model_exceeds_ram = false) {
+                                            bool model_exceeds_ram = false,
+                                            size_t pt_bytes_per_gib = size_t(4) << 20) {
     return plan_host_tier(host_avail, host_total, rank_experts_bytes, model_experts_bytes,
                           local_ranks, world_ranks, min_bytes, kDs41HostTierChunk,
-                          size_t(4) << 30, size_t(5) << 30, size_t(4) << 20,
+                          size_t(4) << 30, size_t(5) << 30, pt_bytes_per_gib,
                           env, wsl, rank_tier_weight, total_tier_weight,
                           extra_host_reserved, direct_io_supported, model_exceeds_ram);
 }
