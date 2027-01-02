@@ -18,7 +18,7 @@ class Cli(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.saved = os.environ.get("TQLLM_HOME")
-        os.environ["TQLLM_HOME"] = self.tmp.name
+        os.environ["TQLLM_HOME"] = os.path.realpath(self.tmp.name)  # a Mac's /var is /private/var
         self.asked = []
 
     def tearDown(self):
@@ -648,7 +648,7 @@ class CliSettings(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.saved = os.environ.get("TQLLM_HOME")
-        os.environ["TQLLM_HOME"] = self.tmp.name
+        os.environ["TQLLM_HOME"] = os.path.realpath(self.tmp.name)  # a Mac's /var is /private/var
         self.asked = []
 
     def tearDown(self):
