@@ -755,7 +755,7 @@ struct Ds41Cuda::StepOps {
             if (e.dspark) {
                 attempted_dspark = true;
                 const auto t_d0 = e.dspark_probe_log ? Clock::now() : Clock::time_point{};
-                draft = e.dspark->draft(b.tok[0], int(e.position), cap, e.head.mat, e.dspark_probe_log ? &dspark_confs : nullptr);
+                draft = e.dspark->draft(b.tok[0], int(e.position), cap, e.head.mat, e.dspark_probe_log ? &dspark_confs : nullptr, &e.samp);
                 if (e.dspark_probe_log) dspark_draft_ms = double(elapsed_us(t_d0, Clock::now())) * 1e-3;
             }
             if (ranks()) {

@@ -4,12 +4,14 @@
 //   - ds41_dspark_f32_to_half_rowscale / scale_rows: power-of-two FP16 overflow guard for fc(taps_)
 #include "ds41_kernels.cuh"
 #include "common_kernels.cuh"
+#include "gumbel.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <stdexcept>
 
 namespace tqllm_cuda {
 namespace {
@@ -115,6 +117,98 @@ __global__ void k_dspark_add_argmax_stage1(const float * __restrict__ logits, co
     }
 }
 
+template <int WARPS>
+__device__ __forceinline__ float block_max_reduce(float bv) {
+    __shared__ float sv[WARPS];
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+#pragma unroll
+    for (int o = 16; o; o >>= 1) bv = fmaxf(bv, __shfl_xor_sync(0xffffffffu, bv, o));
+    if (lane == 0) sv[warp] = bv;
+    __syncthreads();
+    if (warp == 0) {
+        bv = (lane < WARPS) ? sv[lane] : -INFINITY;
+#pragma unroll
+        for (int o = WARPS >> 1; o; o >>= 1) bv = fmaxf(bv, __shfl_xor_sync(0xffffffffu, bv, o));
+    }
+    return bv;
+}
+
+__global__ void k_dspark_max_stage1(const float * __restrict__ logits, const float * __restrict__ add, int n,
+                                    float * __restrict__ blk_val) {
+    float bv = -INFINITY;
+    const int stride = int(gridDim.x) * int(blockDim.x);
+    for (int i = int(blockIdx.x) * int(blockDim.x) + int(threadIdx.x); i < n; i += stride) {
+        const float v = logits[i] + add[i];
+        if (isfinite(v) && v > bv) bv = v;
+    }
+    bv = block_max_reduce<8>(bv);
+    if (threadIdx.x == 0) blk_val[blockIdx.x] = bv;
+}
+
+__global__ void k_dspark_max_stage2(const float * __restrict__ blk_val, int n_blocks,
+                                    float * __restrict__ row_max_buf) {
+    const int tid = int(threadIdx.x);
+    float bv = (tid < n_blocks) ? blk_val[tid] : -INFINITY;
+    bv = block_max_reduce<4>(bv);
+    if (tid == 0) row_max_buf[0] = bv;
+}
+
+__device__ __forceinline__ float dspark_gumbel(uint64_t key, uint32_t id) {
+    const float u = (float(tqllm::gumbel_bits(key, id)) + 0.5f) * tqllm::kGumbelUnit;
+    return -logf(-logf(u));
+}
+
+template <bool WithCut>
+__global__ void k_dspark_add_argmax_coupled_stage1(const float * __restrict__ logits, const float * __restrict__ add,
+                                                   int n, const DsparkDraftNoise * __restrict__ noise, int pos_step,
+                                                   const float * __restrict__ row_max_buf,
+                                                   float * __restrict__ blk_val, int * __restrict__ blk_idx) {
+    const DsparkDraftNoise p = *noise;
+    float bv = -INFINITY;
+    int bi = -1;
+    const float mx = WithCut ? row_max_buf[0] : 0.0f;
+    if (!WithCut || isfinite(mx)) {
+        const uint64_t key = tqllm::gumbel_key(p.seed, p.pos_base + uint32_t(pos_step));
+        const bool scale_logit = (p.temp > 1.0f);
+        const bool subnormal_t = WithCut && !isfinite(p.inv_temp);
+        const float mx_scaled = (WithCut && scale_logit) ? (mx * p.inv_temp) : 0.0f;
+        const int stride = int(gridDim.x) * int(blockDim.x);
+        for (int i = int(blockIdx.x) * int(blockDim.x) + int(threadIdx.x); i < n; i += stride) {
+            const float v_raw = logits[i] + add[i];
+            if (!isfinite(v_raw)) continue;
+            float v;
+            if constexpr (WithCut) {
+                float d;
+                if (subnormal_t) {
+                    const double dd = (v_raw == mx) ? 0.0 : ((double(v_raw) - double(mx)) / double(p.temp));
+                    if (!(dd >= double(p.log_cut))) continue;
+                    d = float(dd);
+                } else if (scale_logit) {
+                    d = __fmaf_rn(v_raw, p.inv_temp, -mx_scaled);
+                    if (!isfinite(d) || d < p.log_cut) continue;
+                } else {
+                    d = (v_raw - mx) * p.inv_temp;
+                    if (!isfinite(d) || d < p.log_cut) continue;
+                }
+                v = d + dspark_gumbel(key, uint32_t(i));
+            } else {
+                const float g = dspark_gumbel(key, uint32_t(i));
+                v = scale_logit ? __fmaf_rn(v_raw, p.inv_temp, g) : __fmaf_rn(p.temp, g, v_raw);
+            }
+            if (isfinite(v) && dspark_better_max(v, i, bv, bi)) {
+                bv = v;
+                bi = i;
+            }
+        }
+    }
+    block_argmax_reduce<8>(bv, bi);
+    if (threadIdx.x == 0) {
+        blk_val[blockIdx.x] = bv;
+        blk_idx[blockIdx.x] = bi;
+    }
+}
+
 __global__ void k_dspark_argmax_stage2(const float * __restrict__ blk_val, const int * __restrict__ blk_idx,
                                        int n_blocks, int * __restrict__ out_tok) {
     const int tid = int(threadIdx.x);
@@ -203,6 +297,32 @@ void ds41_dspark_add_argmax(const float * logits, const float * add, int n, floa
     if (n <= 0) return;
     const int nb = std::min(kDsparkArgmaxBlocks, (n + 255) / 256);
     k_dspark_add_argmax_stage1<<<unsigned(nb), 256, 0, s>>>(logits, add, n, tmp_vals, tmp_idx);
+    k_dspark_argmax_stage2<<<1, 128, 0, s>>>(tmp_vals, tmp_idx, nb, out_tok);
+}
+
+void ds41_dspark_add_argmax_coupled(const float * logits, const float * add, int n,
+                                    const DsparkDraftNoise * noise, int pos_step, bool use_log_cut,
+                                    float * row_max_buf, float * tmp_vals, int * tmp_idx,
+                                    int * out_tok, cudaStream_t s) {
+    if (n <= 0) return;
+    if (!noise)
+        throw std::invalid_argument("ds41_dspark_add_argmax_coupled: noise must not be null");
+    const int nb = std::min(kDsparkArgmaxBlocks, (n + 255) / 256);
+    if (use_log_cut) {
+        if (!row_max_buf)
+            throw std::invalid_argument("ds41_dspark_add_argmax_coupled: row_max_buf required when use_log_cut is true");
+        const auto raddr = reinterpret_cast<uintptr_t>(row_max_buf);
+        const auto taddr = reinterpret_cast<uintptr_t>(tmp_vals);
+        if (raddr >= taddr && (raddr - taddr) < size_t(nb) * sizeof(float))
+            throw std::invalid_argument("ds41_dspark_add_argmax_coupled: row_max_buf must not alias tmp_vals[0..nb-1]");
+        k_dspark_max_stage1<<<unsigned(nb), 256, 0, s>>>(logits, add, n, tmp_vals);
+        k_dspark_max_stage2<<<1, 128, 0, s>>>(tmp_vals, nb, row_max_buf);
+        k_dspark_add_argmax_coupled_stage1<true><<<unsigned(nb), 256, 0, s>>>(
+            logits, add, n, noise, pos_step, row_max_buf, tmp_vals, tmp_idx);
+    } else {
+        k_dspark_add_argmax_coupled_stage1<false><<<unsigned(nb), 256, 0, s>>>(
+            logits, add, n, noise, pos_step, nullptr, tmp_vals, tmp_idx);
+    }
     k_dspark_argmax_stage2<<<1, 128, 0, s>>>(tmp_vals, tmp_idx, nb, out_tok);
 }
 

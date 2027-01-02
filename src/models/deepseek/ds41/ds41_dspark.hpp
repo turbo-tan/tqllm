@@ -21,6 +21,7 @@
 
 namespace tqllm_cuda {
 enum class DsparkRowType : uint8_t;
+struct DsparkDraftNoise;
 }  // namespace tqllm_cuda
 
 namespace tqllm {
@@ -89,8 +90,11 @@ public:
     // Context rings must contain all positions < anchor_pos within the sliding window.
     // When `policy_.slot0_threshold() > 0`, slot 0's confidence is evaluated BEFORE the target LM head and Markov
     // projections to skip ~834 MiB of reads on rejected steps.
+    // When `samp != nullptr` with `samp->temperature > 0` (and `top_k != 1`), selects draft tokens with coupled
+    // Gumbel-max noise matching the target's `gumbel_key(samp->seed, anchor_pos + 1 + k)`.
     std::vector<uint32_t> draft(uint32_t anchor, int anchor_pos, int max_draft, const Mat & lm_head,
-                                std::vector<float> * confs_out = nullptr);
+                                std::vector<float> * confs_out = nullptr,
+                                const SamplingParams * samp = nullptr);
 
 private:
     static constexpr int kIngestTile = 64;
@@ -103,10 +107,15 @@ private:
     void project_pair(const Mat & a, const Mat & b, const float * x_f32, const __half * x_h,
                       float * ya, float * yb, int n);
     void mhc_prepare(const Ds41Mhc & w);
-    void run_trunk_ops(const int * pos_dev, bool need_conf);
-    void run_head_ops(const Mat & lm_head, int mk, bool need_conf);
+    enum class DraftSampleMode : uint8_t { Greedy = 0, FullVocab = 1, LogCut = 2 };
 
-    using HeadGraphKey = std::tuple<const void *, const void *, const WeightFormat *, int, int, int, bool>;
+    static DraftSampleMode build_draft_noise(const SamplingParams * samp, int anchor_pos, int vocab,
+                                             tqllm_cuda::DsparkDraftNoise & out);
+    void run_trunk_ops(const int * pos_dev, bool need_conf);
+    void run_head_ops(const Mat & lm_head, int mk, bool need_conf, DraftSampleMode sample_mode);
+
+    using HeadGraphKey =
+        std::tuple<const void *, const void *, const WeightFormat *, int, int, int, bool, DraftSampleMode>;
 
     Ds41DsparkConfig cfg_;
     Ds41RowReader & embed_reader_;
@@ -186,11 +195,12 @@ private:
     float * markov_lat_ = nullptr;    // [markov_rank]
     __half * markov_lat_h_ = nullptr; // [markov_rank]
     float * markov_bias_ = nullptr;   // [vocab]
-    float * argmax_vals_ = nullptr;   // [kDsparkArgmaxBlocks]
+    float * argmax_vals_ = nullptr;   // [kDsparkArgmaxBlocks + 1] (last float is row_max_buf for log_cut)
     int * argmax_idx_ = nullptr;      // [kDsparkArgmaxBlocks]
     int * dev_toks_ = nullptr;        // [B + 1]
     float * dev_confs_ = nullptr;     // [B]
     int * d_pos_ = nullptr;           // [1] device anchor_pos scalar for CUDA Graph capture
+    tqllm_cuda::DsparkDraftNoise * d_noise_ = nullptr;
 
     // Pinned host staging for zero-stall H2D/D2H transfers in draft().
     float * pinned_emb_ = nullptr;    // [H]
@@ -198,6 +208,7 @@ private:
     int * pinned_anchor_ = nullptr;   // [1]
     int * pinned_toks_ = nullptr;     // [B + 1]
     float * pinned_confs_ = nullptr;  // [B]
+    tqllm_cuda::DsparkDraftNoise * pinned_noise_ = nullptr;
 
     // Optional CPU-offloaded routed experts (pageable host RAM: MoeCpuPool for K-quant/MXFP4, HostTierCpuExec for GGML_X3).
     std::unique_ptr<MoeCpuPool> cpu_pool_;

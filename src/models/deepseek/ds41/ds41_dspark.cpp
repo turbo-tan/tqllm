@@ -522,7 +522,8 @@ Ds41Dspark::Ds41Dspark(const GgufFile & g, Ds41DsparkConfig dcfg, const Ds41Conf
     const size_t anc_off = align64(pos_off + sizeof(int));
     const size_t tok_off = align64(anc_off + sizeof(int));
     const size_t cnf_off = align64(tok_off + size_t(B + 1) * sizeof(int));
-    const size_t pinned_total = align64(cnf_off + size_t(B) * sizeof(float));
+    const size_t noise_off = align64(cnf_off + size_t(B) * sizeof(float));
+    const size_t pinned_total = align64(noise_off + sizeof(DsparkDraftNoise));
     void * pinned_slab = nullptr;
     ds41_check(cudaMallocHost(&pinned_slab, pinned_total), "allocating pinned DSpark host slab");
     host_memory_.emplace_back(pinned_slab);
@@ -532,6 +533,7 @@ Ds41Dspark::Ds41Dspark(const GgufFile & g, Ds41DsparkConfig dcfg, const Ds41Conf
     pinned_anchor_ = reinterpret_cast<int *>(slab_bytes + anc_off);
     pinned_toks_ = reinterpret_cast<int *>(slab_bytes + tok_off);
     pinned_confs_ = reinterpret_cast<float *>(slab_bytes + cnf_off);
+    pinned_noise_ = reinterpret_cast<DsparkDraftNoise *>(slab_bytes + noise_off);
 
     blk_emb_ = fbuf(size_t(B) * size_t(H));
     // Rows 1..B-1 of blk_emb_ are immutable noise/mask embeddings: populate once at construction.
@@ -638,11 +640,12 @@ Ds41Dspark::Ds41Dspark(const GgufFile & g, Ds41DsparkConfig dcfg, const Ds41Conf
     markov_lat_ = fbuf(size_t(cfg_.markov_rank));
     markov_lat_h_ = static_cast<__half *>(alloc(size_t(cfg_.markov_rank) * sizeof(__half)));
     markov_bias_ = fbuf(size_t(cfg_.vocab));
-    argmax_vals_ = fbuf(size_t(kDsparkArgmaxBlocks));
+    argmax_vals_ = fbuf(size_t(kDsparkArgmaxBlocks + 1));
     argmax_idx_ = ibuf(size_t(kDsparkArgmaxBlocks));
     dev_toks_ = ibuf(size_t(B + 1));
     dev_confs_ = fbuf(size_t(B));
     d_pos_ = ibuf(1);
+    d_noise_ = static_cast<DsparkDraftNoise *>(alloc(sizeof(DsparkDraftNoise)));
 
     ds41_check(cudaStreamSynchronize(stream_), "finishing DSpark initialization");
     if (use_cpu_x3) {
@@ -1058,9 +1061,23 @@ void Ds41Dspark::run_trunk_ops(const int * pos_dev, bool need_conf) {
     }
 }
 
-void Ds41Dspark::run_head_ops(const Mat & lm_head, int mk, bool need_conf) {
+Ds41Dspark::DraftSampleMode Ds41Dspark::build_draft_noise(const SamplingParams * samp, int anchor_pos, int vocab,
+                                                          tqllm_cuda::DsparkDraftNoise & out) {
+    if (!samp || !(samp->temperature > 0.0f) || !std::isfinite(samp->temperature) || samp->top_k == 1)
+        return DraftSampleMode::Greedy;
+    const float temp = samp->temperature;
+    const float inv_temp = 1.0f / temp;
+    const bool full = full_vocab_draw(*samp, vocab);
+    out = {samp->seed, uint32_t(anchor_pos) + 1u, temp, inv_temp,
+           full ? -std::numeric_limits<float>::infinity() : std::log(tqllm_cuda::kDsparkCoupledDraftShare)};
+    return full ? DraftSampleMode::FullVocab : DraftSampleMode::LogCut;
+}
+
+void Ds41Dspark::run_head_ops(const Mat & lm_head, int mk, bool need_conf, DraftSampleMode sample_mode) {
     const int H = cfg_.hidden, V = cfg_.vocab, R = cfg_.markov_rank;
     const int slot0 = cfg_.sample_from_anchor ? 0 : 1;
+    const bool use_log_cut = (sample_mode == DraftSampleMode::LogCut);
+    float * row_max_buf = use_log_cut ? (argmax_vals_ + kDsparkArgmaxBlocks) : nullptr;
     project(lm_head, x_ + size_t(slot0) * size_t(H), x_in_half_ + size_t(slot0) * size_t(H),
             logits_, mk);
     for (int k = 0; k < mk; ++k) {
@@ -1072,21 +1089,29 @@ void Ds41Dspark::run_head_ops(const Mat & lm_head, int mk, bool need_conf) {
             }
         }
         project(markov_w2_.mat, markov_lat_, markov_lat_h_, markov_bias_, 1);
-        ds41_dspark_add_argmax(logits_ + size_t(k) * size_t(V), markov_bias_, V,
-                               argmax_vals_, argmax_idx_, dev_toks_ + k + 1, stream_);
+        const float * row_logits = logits_ + size_t(k) * size_t(V);
+        if (sample_mode == DraftSampleMode::Greedy) {
+            ds41_dspark_add_argmax(row_logits, markov_bias_, V, argmax_vals_, argmax_idx_, dev_toks_ + k + 1, stream_);
+        } else {
+            ds41_dspark_add_argmax_coupled(row_logits, markov_bias_, V, d_noise_, k, use_log_cut, row_max_buf,
+                                           argmax_vals_, argmax_idx_, dev_toks_ + k + 1, stream_);
+        }
     }
 }
 
 std::vector<uint32_t> Ds41Dspark::draft(uint32_t anchor, int anchor_pos, int max_draft, const Mat & lm_head,
-                                        std::vector<float> * confs_out) {
+                                        std::vector<float> * confs_out, const SamplingParams * samp) {
     const int max_slots = max_draft_slots();
     const int mk = std::min(max_draft, max_slots);
     const int need_from = std::max(0, anchor_pos - cfg_.sliding_window);
-    if (mk <= 0 || ctx_pos_ < anchor_pos || need_from < ctx_valid_from_) return {};
+    if (mk <= 0 || anchor_pos < 0 || ctx_pos_ < anchor_pos || need_from < ctx_valid_from_) return {};
 
     const int H = cfg_.hidden;
     const bool need_conf = conf_proj_ && (policy_.needs_confidence() || confs_out != nullptr);
     const bool check_early_exit = conf_proj_ && policy_.slot0_threshold() > 0.0f;
+
+    DsparkDraftNoise noise_val{};
+    const DraftSampleMode sample_mode = build_draft_noise(samp, anchor_pos, cfg_.vocab, noise_val);
 
     // 1. Pinned H2D upload of anchor embedding, dynamic anchor_pos scalar, and anchor token ID.
     const int64_t anchor_row = int64_t(anchor);
@@ -1121,7 +1146,7 @@ std::vector<uint32_t> Ds41Dspark::draft(uint32_t anchor, int anchor_pos, int max
         }
     }
 
-    // 4. Stage B (CUDA-graphed): target LM head + sequential Markov chain with 128-CTA fused add+argmax.
+    // 4. Stage B (CUDA-graphed): target LM head + sequential Markov chain with 128-CTA fused add+argmax/Gumbel.
     if (lm_head.fmt && lm_head.fmt->has_a8()) {
         const size_t need_ws = lm_head.fmt->a8_workspace_bytes(lm_head, max_slots, false);
         if (need_ws > a8_ws_bytes_) {
@@ -1129,8 +1154,13 @@ std::vector<uint32_t> Ds41Dspark::draft(uint32_t anchor, int anchor_pos, int max
             ensure_a8_ws(need_ws);
         }
     }
-    const HeadGraphKey hkey{lm_head.p, lm_head.aux, lm_head.fmt, lm_head.rows, lm_head.cols, mk, need_conf};
-    auto head_body = [&] { run_head_ops(lm_head, mk, need_conf); };
+    if (sample_mode != DraftSampleMode::Greedy) {
+        *pinned_noise_ = noise_val;
+        ds41_check(cudaMemcpyAsync(d_noise_, pinned_noise_, sizeof(*pinned_noise_),
+                                   cudaMemcpyHostToDevice, stream_), "uploading DSpark draft noise");
+    }
+    const HeadGraphKey hkey{lm_head.p, lm_head.aux, lm_head.fmt, lm_head.rows, lm_head.cols, mk, need_conf, sample_mode};
+    auto head_body = [&] { run_head_ops(lm_head, mk, need_conf, sample_mode); };
     graph_heads_.run(stream_, hkey, uint64_t(0), head_body, head_body, !disable_graphs_);
 
     ds41_check(cudaMemcpyAsync(pinned_toks_, dev_toks_, size_t(mk + 1) * sizeof(int),
