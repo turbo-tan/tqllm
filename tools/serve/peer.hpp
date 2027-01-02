@@ -71,12 +71,17 @@ inline bool peer_send(int fd, const std::string & d) {
 
 // The request as this server received it, for the peer; X-Tqllm-Routed stops the peer from routing it again.
 // state_owner (set by this front door only; a client's own header is never passed on): where the peer fetches the state.
-inline std::string forward_bytes(const Request & r, const Peer & p, const std::string & state_owner = "") {
+inline std::string forward_bytes(const Request & r, const Peer & p, const std::string & state_owner = "",
+                                 const std::string & request_id = "") {
     std::string h = r.method + " " + r.path + (r.query.empty() ? "" : "?" + r.query) + " HTTP/1.1\r\nHost: " + p.host + ":" +
                     std::to_string(p.port) + "\r\nX-Tqllm-Routed: 1\r\nConnection: close\r\n";
     if (!state_owner.empty()) h += "X-Tqllm-State-Owner: " + state_owner + "\r\n";
     if (!r.content_type.empty()) h += "Content-Type: " + r.content_type + "\r\n";
-    if (!r.authorization.empty()) h += "Authorization: " + r.authorization + "\r\n";
+    const std::string auth = peer_authorization(r);
+    if (!auth.empty()) h += "Authorization: " + auth + "\r\n";
+    const std::string rid = valid_request_id(r.request_id) ? r.request_id
+                          : (valid_request_id(request_id) ? request_id : std::string());
+    if (!rid.empty()) h += "X-Request-Id: " + rid + "\r\n";
     h += "Content-Length: " + std::to_string(r.body.size()) + "\r\n\r\n";
     h.append(r.body.begin(), r.body.end());
     return h;

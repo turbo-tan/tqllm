@@ -295,6 +295,57 @@ static void test_stream_heartbeat() {
     CHECK(tries.load() == 1);
 }
 
+static void test_messages_is_error_and_thinking_budget() {
+    // tool_result with is_error=true must stay visible to the chat template, while is_error=false/absent stays plain
+    const std::string err_body = R"({"model":"tqllm","max_tokens":128,
+      "messages":[{"role":"assistant","content":[{"type":"tool_use","id":"toolu_1","name":"sh","input":{"cmd":"false"}},
+                                                 {"type":"tool_use","id":"toolu_2","name":"sh","input":{"cmd":"true"}},
+                                                 {"type":"tool_use","id":"toolu_3","name":"sh","input":{"cmd":"fail"}}]},
+                  {"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","is_error":true,"content":"exit 1"},
+                                            {"type":"tool_result","tool_use_id":"toolu_2","is_error":false,"content":"ok"},
+                                            {"type":"tool_result","tool_use_id":"toolu_3","is_error":true,"content":""}]}]})";
+    std::string err;
+    const Json c = tqllm::parse_json(tqserve::messages_to_chat(err_body, err));
+    CHECK(err.empty());
+    const auto * m = at(c, "messages");
+    CHECK(m && m->arr.size() == 4);
+    if (m && m->arr.size() == 4) {
+        CHECK(s(at(m->arr[1], "content")) == "[tool error] exit 1");
+        CHECK(s(at(m->arr[2], "content")) == "ok");
+        CHECK(s(at(m->arr[3], "content")) == "[tool error]");
+    }
+
+    // Anthropic thinking.budget_tokens on standard (non-MongrelKV) requests must enable thinking and forward the budget
+    const std::string bud_body = R"({"model":"tqllm","max_tokens":256,
+      "thinking":{"type":"enabled","budget_tokens":2048},
+      "messages":[{"role":"user","content":"solve this"}]})";
+    err.clear();
+    const Json b = tqllm::parse_json(tqserve::messages_to_chat(bud_body, err));
+    CHECK(err.empty());
+    const auto * kw = at(b, "chat_template_kwargs");
+    CHECK(kw && at(*kw, "enable_thinking") && at(*kw, "enable_thinking")->kind == Json::Bool && at(*kw, "enable_thinking")->num != 0);
+    CHECK(at(b, "thinking_budget_tokens") && at(b, "thinking_budget_tokens")->num == 2048);
+
+    // Adaptive thinking enables thinking without requiring a numeric budget
+    err.clear();
+    const Json adap = tqllm::parse_json(tqserve::messages_to_chat(
+        R"({"model":"tqllm","max_tokens":64,"thinking":{"type":"adaptive"},"messages":[{"role":"user","content":"hi"}]})", err));
+    CHECK(err.empty());
+    const auto * akw = at(adap, "chat_template_kwargs");
+    CHECK(akw && at(*akw, "enable_thinking") && at(*akw, "enable_thinking")->num != 0);
+    CHECK(!at(adap, "thinking_budget_tokens"));
+
+    // Invalid budget_tokens fails closed with a clear error
+    for (const char * bad : {
+             R"({"model":"tqllm","max_tokens":64,"thinking":{"type":"enabled","budget_tokens":-1},"messages":[{"role":"user","content":"hi"}]})",
+             R"({"model":"tqllm","max_tokens":64,"thinking":{"type":"enabled","budget_tokens":1.5},"messages":[{"role":"user","content":"hi"}]})",
+             R"({"model":"tqllm","max_tokens":64,"thinking":{"type":"enabled","budget_tokens":"1024"},"messages":[{"role":"user","content":"hi"}]})"}) {
+        err.clear();
+        const std::string out = tqserve::messages_to_chat(bad, err);
+        CHECK(out.empty() && !err.empty());
+    }
+}
+
 int main() {
     test_paths();
     test_responses_request();
@@ -303,6 +354,7 @@ int main() {
     test_responses_stream(true);
     test_messages();
     test_messages_tool_input();
+    test_messages_is_error_and_thinking_budget();
     test_heartbeat_events();
     test_stream_heartbeat();
     if (failures) { std::printf("%d failure(s)\n", failures); return 1; }
