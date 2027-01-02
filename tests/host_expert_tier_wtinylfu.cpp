@@ -410,6 +410,302 @@ void wtinylfu_dead_corpse_reclamation() {
             "WT6: try_take_demote still bypasses cand_f=1 against live vic_f=1");
 }
 
+void capacity_miss_accounting_stats() {
+    constexpr size_t kBlk = 64;
+    // 1) HostTierIndex::Stats::live_evictions separates free fills & released reclaims from live evictions,
+    //    and retire() never counts as a live eviction.
+    {
+        HostTierIndex idx(1, 32, 4);
+        for (int e = 0; e < 4; ++e) require(idx.take(0, e, {}) >= 0, "WT7: fill 4 free blocks");
+        idx.unpin_all();
+        idx.complete(idx.mark() + 1);
+        require(idx.stats().taken_free == 4 && idx.stats().evictions == 0 && idx.stats().live_evictions == 0,
+                "WT7: free fills have 0 evictions and 0 live_evictions");
+        // Reclaiming a released VRAM-duplicate block increments evictions but NOT live_evictions.
+        idx.release(0, 0);
+        idx.complete(idx.mark() + 1);
+        require(idx.take(0, 4, {}) >= 0, "WT7: reclaim released block");
+        idx.unpin_all();
+        idx.complete(idx.mark() + 1);
+        require(idx.stats().evictions == 1 && idx.stats().live_evictions == 0,
+                "WT7: released reclaim does not increment live_evictions");
+        // Evicting a live non-released block increments both evictions and live_evictions.
+        require(idx.take(0, 5, {}) >= 0, "WT7: evict live block");
+        idx.unpin_all();
+        idx.complete(idx.mark() + 1);
+        require(idx.stats().evictions == 2 && idx.stats().live_evictions == 1,
+                "WT7: live eviction increments live_evictions");
+        // Retiring blocks never increments live_evictions.
+        idx.retire({0, 1});
+        require(idx.stats().live_evictions == 1 && idx.stats().retired == 2,
+                "WT7: retire does not increment live_evictions");
+    }
+
+    // 2) HostExpertTier::Stats::non_free_loads, demote_drops, and index_stats().live_evictions across
+    //    ensure(), begin/finish_cpu_lane_fetch(), demote() bypass, prepare_scan_lot(), and read_into().
+    {
+        std::vector<char> mem(4 * kBlk, 0);
+        HostExpertTier tier(1, 32, {kBlk}, mem.data(), mem.size(),
+                            [](int, int e, char * d) { std::memset(d, e + 1, kBlk); }, 2);
+        // Cold start into 4 free blocks via ensure(): loads=4, non_free_loads=0, live_evictions=0.
+        tier.ensure(0, {0, 1, 2, 3}, {});
+        tier.unpin_all();
+        tier.complete(tier.mark() + 1);
+        require(tier.stats().loads == 4 && tier.stats().non_free_loads == 0 && tier.index_stats().live_evictions == 0,
+                "WT7: cold-start free ensure() loads have non_free_loads == 0");
+
+        // Reclaim released block via ensure(): loads=5, non_free_loads=1, live_evictions=0.
+        tier.release(0, 0);
+        tier.complete(tier.mark() + 1);
+        tier.ensure(0, {4}, {});
+        tier.unpin_all();
+        tier.complete(tier.mark() + 1);
+        require(tier.stats().loads == 5 && tier.stats().non_free_loads == 1 && tier.index_stats().live_evictions == 0,
+                "WT7: released-reclaim ensure() increments non_free_loads without live_evictions");
+
+        // Live eviction via ensure(): loads=6, non_free_loads=2, live_evictions=1.
+        tier.ensure(0, {5}, {});
+        tier.unpin_all();
+        tier.complete(tier.mark() + 1);
+        require(tier.stats().loads == 6 && tier.stats().non_free_loads == 2 && tier.index_stats().live_evictions == 1,
+                "WT7: live-eviction ensure() increments non_free_loads and live_evictions");
+
+        // Enable frequency admission: warm residents (freq >= 4) so 1-shot CPU-lane miss streams and
+        // 1-shot demote drops without evicting a live block.
+        tier.set_frequency_admission(true);
+        for (int e : {2, 3, 4, 5}) {
+            HostExpertTier::CpuLaneFetch f{};
+            tier.begin_cpu_lane_fetch(0, {e}, {}, f, /*is_decode=*/true);
+            tier.finish_cpu_lane_fetch(f);
+            tier.unpin_all();
+        }
+        // Cold 1-shot CPU-lane miss streams (loads/non_free_loads unchanged, stream_reads += 1).
+        {
+            HostExpertTier::CpuLaneFetch f{};
+            tier.begin_cpu_lane_fetch(0, {10}, {}, f, /*is_decode=*/true);
+            tier.finish_cpu_lane_fetch(f);
+            tier.unpin_all();
+        }
+        require(tier.stats().loads == 6 && tier.stats().non_free_loads == 2 && tier.stats().stream_reads == 1,
+                "WT7: bypassed CPU-lane miss increments stream_reads only");
+        // Frequency-gated demote bypasses against hot residents -> demote_drops += 1, live_evictions unchanged.
+        require(tier.demote(0, 11, {}, /*hint_freq=*/1) == nullptr &&
+                    tier.stats().demote_drops == 1 && tier.index_stats().live_evictions == 1,
+                "WT7: bypassed demote increments demote_drops");
+        // Hot demote (hint_freq=8) evicts a live resident -> demote_drops unchanged, live_evictions += 1.
+        require(tier.demote(0, 12, {}, /*hint_freq=*/8) != nullptr &&
+                    tier.stats().demote_drops == 1 && tier.index_stats().live_evictions == 2,
+                "WT7: admitted demote increments live_evictions, not demote_drops");
+        tier.unpin_all();
+        tier.complete(tier.mark() + 1);
+
+        // Release expert 12 and load via CPU-lane fetch into the released block -> non_free_loads += 1.
+        tier.release(0, 12);
+        tier.complete(tier.mark() + 1);
+        {
+            HostExpertTier::CpuLaneFetch f{};
+            tier.begin_cpu_lane_fetch(0, {13}, {}, f, /*is_decode=*/true);
+            tier.finish_cpu_lane_fetch(f);
+            tier.unpin_all();
+        }
+        require(tier.stats().loads == 7 && tier.stats().non_free_loads == 3 && tier.index_stats().live_evictions == 2,
+                "WT7: CPU-lane fetch into released block increments non_free_loads");
+
+        // prepare_scan_lot() and read_into() also classify released reclaims as non_free_loads.
+        tier.release(0, 13);
+        tier.complete(tier.mark() + 1);
+        std::vector<uint8_t> mask(32, HostExpertTier::kAdmitInactive);
+        mask[14] = HostExpertTier::kAdmitFree;
+        std::vector<const char *> ptrs;
+        int ev_b = 0;
+        std::vector<char> stg(4 * kBlk, 0);
+        (void) tier.prepare_scan_lot(0, {14}, &mask, false, ev_b, [&](size_t) { return stg.data(); }, ptrs);
+        tier.unpin_all();
+        tier.complete(tier.mark() + 1);
+        require(tier.stats().loads == 8 && tier.stats().non_free_loads == 4,
+                "WT7: prepare_scan_lot() released reclaim increments non_free_loads");
+
+        tier.release(0, 14);
+        tier.complete(tier.mark() + 1);
+        HostExpertTier::ReadIntoJob rj{};
+        tier.begin_read_into(0, {15}, stg.data(), kBlk, /*admit_free=*/true, rj);
+        tier.finish_read_into(rj);
+        tier.unpin_ext_blocks(0, rj.ext_blocks);
+        require(tier.stats().loads == 9 && tier.stats().non_free_loads == 5,
+                "WT7: read_into() released reclaim increments non_free_loads");
+
+        // demote() on held and released residents returns nullptr (zero D2H copy), increments demote_hits,
+        // and leaves demote_drops and live_evictions unchanged.
+        const uint64_t dh0 = tier.stats().demote_hits;
+        const uint64_t dd0 = tier.stats().demote_drops;
+        const uint64_t le0 = tier.index_stats().live_evictions;
+        require(tier.demote(0, 15, {}, /*hint_freq=*/1) == nullptr &&
+                    tier.stats().demote_hits == dh0 + 1 && tier.stats().demote_drops == dd0 &&
+                    tier.index_stats().live_evictions == le0,
+                "WT7: demote() on held resident returns nullptr and increments demote_hits only");
+        tier.release(0, 15);
+        tier.complete(tier.mark() + 1);
+        require(tier.demote(0, 15, {}, /*hint_freq=*/1) == nullptr &&
+                    tier.stats().demote_hits == dh0 + 2 && tier.stats().demote_drops == dd0 &&
+                    tier.index_stats().live_evictions == le0,
+                "WT7: demote() on released resident returns nullptr and increments demote_hits only");
+    }
+
+    // 3) Duplicate miss IDs, throwing loader rollback, and abort + handle reuse across cpu_lane_fetch & read_into.
+    {
+        bool fail_load = false;
+        std::vector<char> mem(4 * kBlk, 0), stg(4 * kBlk, 0);
+        HostExpertTier tier(1, 32, {kBlk}, mem.data(), mem.size(),
+                            [&](int, int e, char * d) {
+                                if (fail_load) throw std::runtime_error("injected read failure");
+                                std::memset(d, e + 1, kBlk);
+                            }, 2);
+        tier.ensure(0, {0, 1, 2, 3}, {});
+        tier.unpin_all();
+        tier.complete(tier.mark() + 1);
+
+        // Duplicate miss IDs {4, 4} into a released block count as a single non_free_load.
+        tier.release(0, 0);
+        tier.complete(tier.mark() + 1);
+        HostExpertTier::CpuLaneFetch cf{};
+        tier.begin_cpu_lane_fetch(0, {4, 4}, {}, cf, /*is_decode=*/true);
+        tier.finish_cpu_lane_fetch(cf);
+        tier.unpin_all();
+        tier.complete(tier.mark() + 1);
+        require(tier.stats().loads == 5 && tier.stats().non_free_loads == 1,
+                "WT7: duplicate CPU-lane miss IDs increment non_free_loads once");
+
+        // Throwing loader rollback leaves loads and non_free_loads unchanged.
+        tier.release(0, 1);
+        tier.complete(tier.mark() + 1);
+        fail_load = true;
+        bool threw_cf = false;
+        try {
+            tier.begin_cpu_lane_fetch(0, {5}, {}, cf, /*is_decode=*/true);
+            tier.finish_cpu_lane_fetch(cf);
+        } catch (const std::runtime_error &) {
+            threw_cf = true;
+        }
+        tier.unpin_all();
+        tier.complete(tier.mark() + 1);
+        require(threw_cf && tier.stats().loads == 5 && tier.stats().non_free_loads == 1,
+                "WT7: failed CPU-lane load rolls back without incrementing non_free_loads");
+
+        // Abort followed by handle reuse succeeds cleanly; dropped block becomes a free fill.
+        fail_load = false;
+        tier.begin_cpu_lane_fetch(0, {6}, {}, cf, /*is_decode=*/true);
+        tier.abort_cpu_lane_fetch(cf);
+        tier.unpin_all();
+        tier.complete(tier.mark() + 1);
+        require(tier.stats().loads == 5 && tier.stats().non_free_loads == 1,
+                "WT7: aborted CPU-lane fetch does not increment loads or non_free_loads");
+        tier.begin_cpu_lane_fetch(0, {6}, {}, cf, /*is_decode=*/true);
+        tier.finish_cpu_lane_fetch(cf);
+        tier.unpin_all();
+        tier.complete(tier.mark() + 1);
+        require(tier.stats().loads == 6 && tier.stats().non_free_loads == 1,
+                "WT7: reused CPU-lane handle loads cleanly into freed block with non_free_loads unchanged");
+
+        // Same duplicate, throw-rollback, and abort+reuse checks for begin_read_into / finish_read_into.
+        tier.release(0, 2);
+        tier.complete(tier.mark() + 1);
+        HostExpertTier::ReadIntoJob rj{};
+        tier.begin_read_into(0, {7, 7}, stg.data(), kBlk, /*admit_free=*/true, rj);
+        tier.finish_read_into(rj);
+        tier.unpin_ext_blocks(0, rj.ext_blocks);
+        tier.complete(tier.mark() + 1);
+        require(tier.stats().loads == 7 && tier.stats().non_free_loads == 2,
+                "WT7: duplicate read_into miss IDs increment non_free_loads once");
+
+        tier.release(0, 3);
+        tier.complete(tier.mark() + 1);
+        fail_load = true;
+        bool threw_rj = false;
+        try {
+            tier.begin_read_into(0, {8}, stg.data(), kBlk, /*admit_free=*/true, rj);
+            tier.finish_read_into(rj);
+        } catch (const std::runtime_error &) {
+            threw_rj = true;
+        }
+        tier.complete(tier.mark() + 1);
+        require(threw_rj && tier.stats().loads == 7 && tier.stats().non_free_loads == 2,
+                "WT7: failed read_into rolls back without incrementing non_free_loads");
+
+        fail_load = false;
+        tier.begin_read_into(0, {9}, stg.data(), kBlk, /*admit_free=*/true, rj);
+        tier.abort_read_into(rj);
+        tier.complete(tier.mark() + 1);
+        require(tier.stats().loads == 7 && tier.stats().non_free_loads == 2,
+                "WT7: aborted read_into does not increment loads or non_free_loads");
+        tier.begin_read_into(0, {9}, stg.data(), kBlk, /*admit_free=*/true, rj);
+        tier.finish_read_into(rj);
+        tier.unpin_ext_blocks(0, rj.ext_blocks);
+        tier.complete(tier.mark() + 1);
+        require(tier.stats().loads == 8 && tier.stats().non_free_loads == 2,
+                "WT7: reused read_into handle loads cleanly into canceled free block");
+    }
+
+    // 4) Multi-class HostExpertTier aggregates live_evictions across size classes and tracks per-class non_free_loads.
+    {
+        constexpr size_t kChunk = 6 * kBlk;  // 2 blocks of 64B (layer 0) + 2 blocks of 128B (layer 1)
+        std::vector<char> chunk_mem(kChunk, 0);
+        HostExpertTier tier(2, 16, {kBlk, 2 * kBlk}, nullptr, 0,
+                            [](int l, int e, char * d) { std::memset(d, e + 1, l == 0 ? kBlk : 2 * kBlk); },
+                            2, kChunk, 1);
+        tier.attach(0, chunk_mem.data());
+        tier.ensure(0, {0, 1}, {});
+        tier.ensure(1, {0, 1}, {});
+        tier.unpin_all();
+        tier.complete(tier.mark() + 1);
+        require(tier.stats().loads == 4 && tier.stats().non_free_loads == 0 && tier.index_stats().live_evictions == 0,
+                "WT7: multi-class free warmup has 0 non_free_loads and 0 live_evictions");
+        tier.ensure(0, {2}, {});
+        tier.ensure(1, {2}, {});
+        tier.unpin_all();
+        tier.complete(tier.mark() + 1);
+        require(tier.stats().loads == 6 && tier.stats().non_free_loads == 2 && tier.index_stats().live_evictions == 2,
+                "WT7: multi-class live evictions aggregate across both size classes");
+        (void) tier.detach(0);
+    }
+
+    // 5) W-TinyLFU window (active >= 20): window eviction increments live_evictions + non_free_loads,
+    //    while released-into-window reclaim increments non_free_loads without live_evictions.
+    {
+        std::vector<char> mem(24 * kBlk, 0);
+        HostExpertTier tier(1, 64, {kBlk}, mem.data(), mem.size(),
+                            [](int, int e, char * d) { std::memset(d, e + 1, kBlk); }, 2);
+        tier.set_frequency_admission(true);
+        std::vector<int> warm(24);
+        for (int e = 0; e < 24; ++e) warm[size_t(e)] = e;
+        tier.ensure(0, warm, {});
+        tier.unpin_all();
+        tier.complete(tier.mark() + 1);
+        require(tier.stats().loads == 24 && tier.stats().non_free_loads == 0 && tier.index_stats().live_evictions == 0,
+                "WT7: 24-block W-TinyLFU free warmup has 0 non_free_loads and 0 live_evictions");
+        {
+            HostExpertTier::CpuLaneFetch f{};
+            tier.begin_cpu_lane_fetch(0, {24}, {}, f, /*is_decode=*/true);
+            tier.finish_cpu_lane_fetch(f);
+            tier.unpin_all();
+            tier.complete(tier.mark() + 1);
+        }
+        require(tier.stats().loads == 25 && tier.stats().non_free_loads == 1 && tier.index_stats().live_evictions == 1,
+                "WT7: W-TinyLFU window carve increments both non_free_loads and live_evictions");
+        // Release a warm resident: reclaiming it into the 2-slot window increments non_free_loads only.
+        tier.release(0, 23);
+        tier.complete(tier.mark() + 1);
+        {
+            HostExpertTier::CpuLaneFetch f{};
+            tier.begin_cpu_lane_fetch(0, {25}, {}, f, /*is_decode=*/true);
+            tier.finish_cpu_lane_fetch(f);
+            tier.unpin_all();
+            tier.complete(tier.mark() + 1);
+        }
+        require(tier.stats().loads == 26 && tier.stats().non_free_loads == 2 && tier.index_stats().live_evictions == 1,
+                "WT7: released-into-window reclaim increments non_free_loads without live_evictions");
+    }
+}
+
 }  // namespace
 
 void run_host_expert_tier_wtinylfu_tests() {
@@ -419,4 +715,5 @@ void run_host_expert_tier_wtinylfu_tests() {
     wtinylfu_widened_sample_and_f0_early_exit();
     wtinylfu_host_expert_tier_cpu_lane_decode();
     wtinylfu_dead_corpse_reclamation();
+    capacity_miss_accounting_stats();
 }

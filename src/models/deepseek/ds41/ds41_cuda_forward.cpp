@@ -1525,12 +1525,7 @@ uint32_t Ds41Cuda::forward(const uint32_t *ids, int pos, int n, bool sample, flo
         const bool async_engram = ((decode && sample) || (is_prefill && size_t(n) <= eng_pin_cap)) &&
                                   !capture && pinned_engram && engram_prefetch && !has_img &&
                                   engram.is_open() && !hashes.empty();
-        struct EngramDrainGuard {
-            Ds41EngramPrefetcher *pf = nullptr;
-            ~EngramDrainGuard() {
-                if (pf) pf->drain();
-            }
-        } engram_drain{async_engram ? engram_prefetch.get() : nullptr};
+        Ds41EngramPrefetcher::DrainGuard engram_drain{async_engram ? engram_prefetch.get() : nullptr};
         if (async_engram) {
             const int cols = cfg.engram_cols;
             const size_t count = size_t(n) * size_t(cols);
@@ -1566,6 +1561,7 @@ uint32_t Ds41Cuda::forward(const uint32_t *ids, int pos, int n, bool sample, flo
         const int dspark_off = n - dspark_keep;
         {
         const HostTierCpuExec::ScopedCallerPin caller_pin(cpu_exec.get());
+        const DecodeDiskMissGuard miss_guard(this, decode);
         for (int l = lo; l < hi; ++l) {
             gate.check();
             const auto &w = local[l - lo];

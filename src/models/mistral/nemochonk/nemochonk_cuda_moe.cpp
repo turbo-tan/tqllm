@@ -997,6 +997,7 @@ void NemoChonkCuda::flush_deferred_async_promotes(bool committed_only, int max_p
     const bool fitq2_scan_bypass_only = fitq2_experts && host_tier_scan_bypass && !host_tier_copy_back;
     const size_t max_bytes = nemochonk_deferred_async_promote_bytes(
         multi_gpu, fitq2_scan_bypass_only, host_tier_partial_ram, max_moe_slot_bytes, max_promotes);
+    const DecodeMissGuard miss_guard(this, true, /*count_total=*/false);
     (void)bank->promote_async_batch(batch, max_bytes);
 }
 
@@ -1066,10 +1067,7 @@ void NemoChonkCuda::run_moe_routed_experts(const NemoChonkLayer & w, const float
                          n * K <= HostTierCpuExec::kMaxAssign && bank != nullptr &&
                          cpu_lane_active(mi) && bank->bank_ready(mi);
     const bool lu_h = mat_wants_half(w.latent_up, n);
-    const bool track_decode_disk = !is_prefill && host_tier_enabled_in_bank && host_tier;
-    const uint64_t disk_before = track_decode_disk
-                                     ? (host_tier->stats().loads + host_tier->stats().stream_reads)
-                                     : 0u;
+    const DecodeMissGuard miss_guard(this, !is_prefill, /*count_total=*/true);
 
     A8Act exp_shared{};
     const A8Act * pre_shared =
@@ -1498,15 +1496,6 @@ void NemoChonkCuda::run_moe_routed_experts(const NemoChonkLayer & w, const float
         if (!defer_combine_post) {
             nemochonk_cuda::moe_combine_rmsnorm_bf16(expert_down_b, route_weights, w.routed_norm, routed_norm_buf,
                                                      lu_h ? input_half : nullptr, K, L, cfg.rms_eps, n, s());
-        }
-    }
-    if (track_decode_disk) {
-        const auto & st = host_tier->stats();
-        const uint64_t disk_after = st.loads + st.stream_reads;
-        if (disk_after > disk_before) {
-            const uint64_t d = disk_after - disk_before;
-            decode_disk_misses += d;
-            decode_disk_misses_total += d;
         }
     }
     if (!defer_combine_post) {

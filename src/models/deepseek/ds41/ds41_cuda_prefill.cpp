@@ -5,6 +5,8 @@
 #include "common_kernels.cuh"
 #include "device_free_cuda.hpp"
 #include "ds41_kernels.cuh"
+#include "host_tier_attach.hpp"
+#include "host_tier_rebalance.hpp"
 #include "moe_common.cuh"
 #include "prefill_observer_cuda.hpp"
 #include "quant_kernels.cuh"
@@ -956,6 +958,230 @@ void Ds41Cuda::sync_idle_pending(bool include_refill) noexcept {
     for (int r = 0; r < tp->world(); ++r)
         if (all[size_t(r)] != 0) any = true;
     cluster_idle_pending.store(any, std::memory_order_release);
+}
+
+size_t Ds41Cuda::host_tier_vram_keep_bytes() const noexcept {
+    // Protects kDs41MinDecodeReserve (384 MiB, matching fit_host_tier / NemoChonk; the pre-load fit margin
+    // is already partly consumed by post-load graphs/vision/workspaces) plus unbuilt lazy bank footprints.
+    uint64_t keep = uint64_t(kDs41MinDecodeReserve);
+    if (bank) {
+        for (size_t ll = 0; ll < local.size(); ++ll) {
+            if (!layer_slot_bytes[ll] || bank->bank_ready(int(ll))) continue;
+            const uint64_t b = ds41_sat_add_u64(uint64_t(planned_bank_bytes_for(ll, layer_planned_slots[ll])),
+                                                uint64_t(kExpertBankMaxPadding));
+            keep = ds41_sat_add_u64(keep, b);
+        }
+    }
+    return size_t(std::min<uint64_t>(keep, uint64_t(std::numeric_limits<size_t>::max())));
+}
+
+void Ds41Cuda::detach_host_tier_from_bank(const char *what) {
+    if (!drain_streams()) {
+        unusable = true;
+        if (tp) tp->shutdown();
+        throw std::runtime_error(std::string("deepseek41: CUDA stream drain failed ") + what);
+    }
+    if (host_tier_enabled_in_bank) {
+        host_tier_enabled_in_bank = false;
+        host_tier_copy_back = false;
+        host_tier_discard_pages->store(false, std::memory_order_relaxed);
+        bank->set_host_tier(nullptr);
+    }
+    ds41_check(cudaDeviceSynchronize(), what);
+    host_tier->complete(host_tier->mark() + 1);
+}
+
+bool Ds41Cuda::apply_host_tier_bank_policy(int attached, Ds41HostTierMode *mode_out) {
+    // Called with the bank detached and its policy flags cleared by detach_host_tier_from_bank().
+    const int min_class_blocks = std::max(32, 4 * cfg.n_experts_used);
+    if (attached < host_tier_min_viable_chunks || size_t(std::max(0, host_tier->blocks())) < host_tier_min_blocks ||
+        !host_tier->layers_viable(min_class_blocks)) {
+        host_tier_detach_all(*host_tier, host_tier_chunks);
+        decode_miss_window.reset();
+        return false;
+    }
+    const size_t attached_bytes = size_t(attached) * host_tier->chunk_bytes();
+    const auto cov = host_tier->effective_coverage(host_tier_total_experts_b, host_tier_vram_bank_b);
+    const Ds41HostTierMode mode = ds41_host_tier_mode(attached_bytes, cov.total_bytes, cov.vram_bytes);
+    const bool discard_pages = ds41_host_tier_should_discard_pages(
+        mode.partial_ram, attached_bytes, cov.total_bytes,
+        host_tier_model_experts_b, host_ram_bytes(), model_exceeds_host_ram());
+    host_tier->set_frequency_admission(mode.scan_guard);
+    bank->set_host_tier(host_tier.get(), /*prefetch=*/false, /*copy_back=*/mode.copy_back,
+                        /*scan_bypass=*/mode.scan_guard, /*decode_exclusive=*/mode.decode_exclusive);
+    host_tier_copy_back = mode.copy_back;
+    host_tier_discard_pages->store(discard_pages, std::memory_order_relaxed);
+    host_tier_enabled_in_bank = true;
+    if (mode_out) *mode_out = mode;
+    return true;
+}
+
+void Ds41Cuda::rebalance_host_tier_across_ranks() {
+    if (!tp || tp->world() <= 1 || tp->local_ranks() != tp->world()) return;
+    const int max_steps = std::max(4, tp->world() * 2);
+    if (host_tier_rebalance_steps >= max_steps) return;
+    if (host_tier_rebalance_cooldown > 0) {
+        --host_tier_rebalance_cooldown;
+        decode_miss_window.reset();
+        return;
+    }
+    const bool has_tier = (host_tier && bank && host_tier_enabled_in_bank && host_tier->attached_chunks() > 0);
+    const size_t rebal_vram_keep = host_tier_vram_keep_bytes();
+    const size_t rebal_vram_floor =
+        size_t(std::min<uint64_t>(ds41_sat_add_u64(uint64_t(rebal_vram_keep), kDs41RebalanceVramPtSpare),
+                                  uint64_t(std::numeric_limits<size_t>::max())));
+    // Sample available host RAM before the barrier so donor munmap cannot inflate the receiver's floor.
+    const size_t pre_avail = host_available_ram_bytes();
+    HostTierRebalanceRank mine{};
+    mine.attached = has_tier ? int32_t(host_tier->attached_chunks()) : 0;
+    mine.max_chunks = has_tier ? int32_t(host_tier->chunks()) : 0;
+    mine.min_viable = has_tier ? int32_t(host_tier_min_viable_chunks) : 0;
+    if (has_tier) {
+        const auto cov = host_tier->effective_coverage(host_tier_total_experts_b, host_tier_vram_bank_b);
+        const int holds_all = ds41_host_tier_effective_holds_all(
+            host_tier_disjoint_holds_all, host_tier_inclusive_holds_all,
+            host_tier->chunk_bytes(), cov.total_bytes, cov.vram_bytes, host_tier_copy_back);
+        const bool near_full = ds41_host_tier_disjoint_covers_rank(
+            size_t(mine.attached) * host_tier->chunk_bytes(), cov.total_bytes,
+            host_tier_copy_back ? cov.vram_bytes : 0u);
+        const bool multi_class_est = host_tier->has_expert_classes() && host_tier->classes() > 1;
+        // When `holds_all > attached` (e.g. compact multi-class SizedSlots), `protect_near` guards
+        // `min_viable` at >=98% (`scan_guard=OFF`) without freezing `max_chunks` growth if a class is starved.
+        // If `holds_all == 0`, never freeze an unproven multi-class pool's `max_chunks`.
+        const bool protect_near = near_full && (holds_all > 0 || !multi_class_est);
+        host_tier_apply_rebalance_full_guard(mine, holds_all, protect_near);
+    }
+    mine.decode_misses = has_tier ? decode_miss_window.capacity_misses() : 0u;
+    if (!has_tier) decode_miss_window.reset();
+    mine.chunk_bytes = has_tier ? uint64_t(host_tier->chunk_bytes()) : 0u;
+    {
+        const bool prev_clean = (cudaPeekAtLastError() == cudaSuccess);
+        (void) trim_device_pool();
+        if (prev_clean) (void) cudaGetLastError();
+    }
+    mine.vram_free = uint64_t(device_free_bytes());
+    mine.vram_keep = uint64_t(rebal_vram_keep);
+
+    std::array<HostTierRebalanceRank, TpComm::kMaxRanks> all_buf{};
+    tp->ctl_all_gather(&mine, all_buf.data(), sizeof(mine));
+    if (!tp->alive()) throw std::runtime_error("deepseek41: layer split lost a rank");
+    const std::vector<HostTierRebalanceRank> all(all_buf.begin(), all_buf.begin() + tp->world());
+
+    const std::vector<int> deltas = host_tier_plan_rebalance(
+        all, host_tier_rebalance_max_shift(host_tier_rebalance_steps), 400u, kDs41RebalanceVramPtSpare);
+    const bool any_shift = std::any_of(deltas.begin(), deltas.end(), [](int d) { return d != 0; });
+    if (!any_shift) {
+        uint64_t tot_m = 0;
+        for (const auto & r : all) tot_m = ds41_sat_add_u64(tot_m, r.decode_misses);
+        if (tot_m >= 2000u) decode_miss_window.decay_half();
+        decode_miss_window.clear_pending();
+        return;
+    }
+
+    const int my_delta = deltas[size_t(tp->rank())];
+    const size_t rebal_ram_floor = std::min(host_tier_plan.reserve_bytes, pre_avail);
+    auto gather_sum_u64 = [&](uint64_t local_b) -> uint64_t {
+        std::array<uint64_t, TpComm::kMaxRanks> all_b{};
+        tp->ctl_all_gather(&local_b, all_b.data(), sizeof(local_b));
+        if (!tp->alive()) throw std::runtime_error("deepseek41: layer split lost a rank");
+        uint64_t sum = 0;
+        for (int r = 0; r < tp->world(); ++r) sum = ds41_sat_add_u64(sum, all_b[size_t(r)]);
+        return sum;
+    };
+
+    // Phase 1: donor detaches chunks and frees pinned RAM BEFORE receiver pins them.
+    uint64_t freed_bytes = 0;
+    int donor_before = 0;
+    const int donor_target_before = host_tier_target_chunks;
+    if (my_delta < 0) {
+        donor_before = host_tier->attached_chunks();
+        const size_t chunk_b = host_tier->chunk_bytes();
+        detach_host_tier_from_bank("during host-tier rebalance (donor)");
+        int detached = 0;
+        for (int k = host_tier->chunks() - 1; k >= 0 && detached < -my_delta; --k) {
+            if (!host_tier->attached(k)) continue;
+            host_tier_chunks.free(k, host_tier->detach(k));
+            ++detached;
+        }
+        (void) apply_host_tier_bank_policy(host_tier->attached_chunks());
+        const int after_p1 = host_tier->attached_chunks();
+        freed_bytes = uint64_t(std::max(0, donor_before - after_p1)) * uint64_t(chunk_b);
+    }
+
+    // Barrier 1: confirm exact bytes freed by donor before receiver pins them.
+    const uint64_t total_freed = gather_sum_u64(freed_bytes);
+
+    // Phase 2: receiver pins up to the freed byte budget (skip THP mid-serving to avoid compaction stalls).
+    uint64_t pinned_bytes = 0;
+    if (my_delta > 0 && host_tier && total_freed >= host_tier->chunk_bytes()) {
+        const int before = host_tier->attached_chunks();
+        const size_t chunk_b = host_tier->chunk_bytes();
+        const int can_add = int(std::min<uint64_t>(uint64_t(my_delta), total_freed / chunk_b));
+        if (can_add > 0 && tier_ram_covers(host_available_ram_bytes(), rebal_ram_floor, chunk_b, 0) &&
+            device_free_bytes() > rebal_vram_floor) {
+            detach_host_tier_from_bank("during host-tier rebalance (receiver)");
+            const HostTierAttachOutcome att = host_tier_attach_chunks_loop(
+                *host_tier, host_tier_chunks, host_tier->chunks(), can_add,
+                rebal_ram_floor, rebal_vram_floor, rebal_ram_floor, /*allow_thp=*/false);
+            const int attached = host_tier->attached_chunks();
+            const bool policy_ok = apply_host_tier_bank_policy(attached);
+            pinned_bytes = policy_ok ? (uint64_t(att.added) * uint64_t(chunk_b)) : 0u;
+            if (policy_ok) {
+                if (att.added > 0) {
+                    std::fprintf(stderr,
+                                 "deepseek41: layers %d..%d, host-tier rebalance receiver %d -> %d chunks (+%.2f GiB; misses=%llu)\n",
+                                 lo, hi - 1, before, attached, double(pinned_bytes) / double(size_t(1) << 30),
+                                 static_cast<unsigned long long>(mine.decode_misses));
+                }
+                host_tier_target_chunks = std::max(host_tier_target_chunks, attached);
+                if (attached >= host_tier_target_chunks) host_tier_reattach_block = Ds41HostTierBlock::None;
+            } else {
+                host_tier_reattach_block = (att.vram_stopped || att.alloc_failed) ? Ds41HostTierBlock::Resource
+                                                                                  : Ds41HostTierBlock::Ram;
+            }
+        }
+    }
+
+    // Barrier 2: let the donor reclaim whole chunks from the unpinned remainder.
+    const uint64_t total_pinned = gather_sum_u64(pinned_bytes);
+
+    if (my_delta < 0 && freed_bytes > 0) {
+        const size_t chunk_b = host_tier->chunk_bytes();
+        const uint64_t unpinned = freed_bytes > total_pinned ? (freed_bytes - total_pinned) : 0u;
+        const int reclaim = int(std::min<uint64_t>(unpinned / chunk_b, uint64_t(std::numeric_limits<int>::max())));
+        HostTierAttachOutcome rec_att{};
+        bool rec_ram_ok = true;
+        bool rec_vram_ok = true;
+        if (reclaim > 0) {
+            rec_ram_ok = tier_ram_covers(host_available_ram_bytes(), rebal_ram_floor, chunk_b, 0);
+            rec_vram_ok = (device_free_bytes() > rebal_vram_keep);
+            if (rec_ram_ok && rec_vram_ok) {
+                detach_host_tier_from_bank("during host-tier rebalance (donor reclaim)");
+                rec_att = host_tier_attach_chunks_loop(
+                    *host_tier, host_tier_chunks, host_tier->chunks(), reclaim,
+                    rebal_ram_floor, rebal_vram_keep, rebal_ram_floor, /*allow_thp=*/false);
+                (void) apply_host_tier_bank_policy(host_tier->attached_chunks());
+            }
+        }
+        const int final_attached = host_tier->attached_chunks();
+        host_tier_target_chunks =
+            host_tier_rebalance_donor_target(donor_target_before, final_attached, total_pinned, chunk_b);
+        host_tier_reattach_block = ds41_host_tier_reattach_block(
+            final_attached, host_tier_target_chunks, rec_att.added, reclaim, /*first_fit=*/false,
+            rec_att.ram_stopped || !rec_ram_ok, rec_att.vram_stopped || rec_att.alloc_failed || !rec_vram_ok);
+        if (final_attached < donor_before) {
+            std::fprintf(stderr,
+                         "deepseek41: layers %d..%d, host-tier rebalance donor %d -> %d chunks (-%.2f GiB; misses=%llu)\n",
+                         lo, hi - 1, donor_before, final_attached,
+                         double(size_t(donor_before - final_attached) * chunk_b) / double(size_t(1) << 30),
+                         static_cast<unsigned long long>(mine.decode_misses));
+        }
+    }
+
+    // Lockstep across all ranks so the step counter, cooldown, and miss window stay identical cluster-wide.
+    decode_miss_window.reset();
+    if (total_pinned > 0) ++host_tier_rebalance_steps;
+    host_tier_rebalance_cooldown = 2;
 }
 
 void Ds41Cuda::finish_request_idle() noexcept {

@@ -12,6 +12,7 @@
 #include "expert_bank_plan.hpp"
 #include "host_pinned_chunk_cuda.hpp"
 #include "host_tier_attach.hpp"
+#include "host_tier_rebalance.hpp"
 #include "host_tier_speeds.hpp"
 #include "os_file.hpp"
 #include "quant_kernels.cuh"
@@ -1130,16 +1131,30 @@ void Ds41Cuda::setup_experts(const GgufFile &g, size_t budget, size_t keep_free)
             for (int pt = 0; pt < n_parts; ++pt) load_part_fn(l, expert, pt, dst);
         };
         layer_tier_per_chunk = std::move(tier_pack.per_layer);
+        const bool multi_class_est = tier_pack.per_expert && tier_pack.per_class.size() > 1u;
+        host_tier_disjoint_holds_all =
+            (use_deficit_class_weights && !multi_class_est) ? tier_pack.max_needed_chunks : 0;
+        const int inc_need = tier_pack.per_expert
+            ? host_tier_proven_multi_class_need_chunks(tier_pack.per_class, tier_pack.layer_class_counts,
+                                                       plan.slots, cfg.n_experts)
+            : host_tier_need_chunks(host_tier_coalesce_size_classes(layer_slot_bytes, tier_class_ratio),
+                                    layer_tier_per_chunk, plan.slots, cfg.n_experts, /*inclusive=*/true);
+        host_tier_inclusive_holds_all = (inc_need > 0 && inc_need < std::numeric_limits<int>::max()) ? inc_need : 0;
+        const int tier_meta_chunks = host_tier_elastic_meta_chunks(
+            host_tier_plan.elastic_chunks, local_ranks, world_ranks,
+            host_tier_plan.chunk_bytes, tier_pack.total_blocks,
+            layer_slot_bytes, cfg.n_experts, host_tier_inclusive_holds_all);
         host_tier = std::make_unique<HostExpertTier>(
             int(local.size()), cfg.n_experts, layer_slot_bytes,
             nullptr, 0, std::move(load_fn), part_plan.readers,
-            host_tier_plan.chunk_bytes, host_tier_plan.elastic_chunks,
+            host_tier_plan.chunk_bytes, tier_meta_chunks,
             use_deficit_class_weights ? cfg.n_experts : 0,
             use_deficit_class_weights ? plan.slots : std::vector<int>{},
             tier_class_ratio, tier_cap_chunks, layer_sized);
+        host_tier_chunks.assign(size_t(tier_meta_chunks));
         host_tier->set_part_loader(part_plan.n_parts, std::move(load_part_fn));
-        host_tier_target_chunks = host_tier->chunks();
-        if (host_ram_bytes() > 0 && std::max(model_all_experts_b, host_tier_model_total_b) > host_ram_bytes()) {
+        host_tier_target_chunks = host_tier_plan.elastic_chunks;
+        if (model_exceeds_host_ram()) {
             // Reclaim clean GGUF page cache populated during load_weights() across all shards before any rank
             // faults and pins tens of GiB of HostTier chunks, preventing Linux kswapd from pushing anonymous RAM to swap.
             for (const auto & m : maps) {
@@ -1158,6 +1173,8 @@ void Ds41Cuda::setup_experts(const GgufFile &g, size_t budget, size_t keep_free)
     } else {
         host_tier_plan = Ds41HostTierPlan{};
         host_tier_target_chunks = 0;
+        host_tier_disjoint_holds_all = 0;
+        host_tier_inclusive_holds_all = 0;
     }
     layer_cpu_desc.assign(local.size(), HostTierCpuLayerDesc{});
     layer_cpu_cost.assign(local.size(), HostTierCpuTiming{});
@@ -1319,19 +1336,7 @@ void Ds41Cuda::fit_host_tier(size_t extra_host_need, bool allow_reattach, int ma
     // Calibrate CPU/DDR/PCIe once BEFORE cudaMallocHost pins tens of GiB of host RAM so kernel page
     // compaction / reclaim never skews the measurement or gets pushed into swap by temporary probe buffers.
     if (want_attach && !cpu_lane_calibrated) calibrate_cpu_lane_once();
-    if (!drain_streams()) {
-        unusable = true;
-        if (tp) tp->shutdown();
-        throw std::runtime_error("deepseek41: CUDA stream drain failed before fitting host expert tier");
-    }
-    if (host_tier_enabled_in_bank) {
-        host_tier_enabled_in_bank = false;
-        bank->set_host_tier(nullptr);
-    }
-    ds41_check(cudaDeviceSynchronize(), "draining CUDA before fitting host expert tier");
-    host_tier->complete(host_tier->mark() + 1);
-    const bool model_exceeds_ram =
-        host_ram_bytes() > 0 && std::max(host_tier_model_experts_b, host_tier_model_total_b) > host_ram_bytes();
+    detach_host_tier_from_bank("before fitting host expert tier");
     HostTierAttachOutcome att{};
     size_t vram_floor_b = 0;
     if (want_detach) {
@@ -1345,33 +1350,21 @@ void Ds41Cuda::fit_host_tier(size_t extra_host_need, bool allow_reattach, int ma
                 if (host_tier->attached(k)) host_tier_chunks.free(k, host_tier->detach(k));
         }
     } else {
-        if (first_fit && model_exceeds_ram) {
+        if (first_fit && model_exceeds_host_ram()) {
             for (const auto & m : maps) {
                 if (m) (void) m->discard_pages();
             }
         }
-        size_t unbuilt_bank_b = 0;
-        for (size_t ll = 0; ll < local.size(); ++ll) {
-            if (!layer_slot_bytes[ll] || bank->bank_ready(int(ll))) continue;
-            unbuilt_bank_b += planned_bank_bytes_for(ll, layer_planned_slots[ll]) + kExpertBankMaxPadding;
-        }
-        vram_floor_b = (unbuilt_bank_b <= std::numeric_limits<size_t>::max() - kDs41MinDecodeReserve)
-                           ? (unbuilt_bank_b + kDs41MinDecodeReserve)
-                           : std::numeric_limits<size_t>::max();
+        vram_floor_b = host_tier_vram_keep_bytes();
         att = host_tier_attach_chunks_loop(
             *host_tier, host_tier_chunks, cap_chunks, target_add,
             size_t(fit_need), vram_floor_b, size_t(fit_need), /*allow_thp=*/first_fit);
     }
     const int now = host_tier->attached_chunks();
-    const int min_class_blocks = std::max(32, 4 * cfg.n_experts_used);
-    if (now < host_tier_min_viable_chunks || size_t(std::max(0, host_tier->blocks())) < host_tier_min_blocks ||
-        !host_tier->layers_viable(min_class_blocks)) {
-        host_tier_detach_all(*host_tier, host_tier_chunks);
-        host_tier_enabled_in_bank = false;
-        host_tier_copy_back = false;
+    Ds41HostTierMode mode{};
+    if (!apply_host_tier_bank_policy(now, &mode)) {
         host_tier_reattach_block = (att.vram_stopped || att.alloc_failed) ? Ds41HostTierBlock::Resource
                                                                           : Ds41HostTierBlock::Ram;
-        host_tier_discard_pages->store(false, std::memory_order_relaxed);
         if (before > 0) {
             std::fprintf(stderr, "deepseek41: layers %d..%d, pinned host expert tier detached under RAM pressure (%.1f GiB reserve)\n",
                          lo, hi - 1, double(need) / double(size_t(1) << 30));
@@ -1402,21 +1395,10 @@ void Ds41Cuda::fit_host_tier(size_t extra_host_need, bool allow_reattach, int ma
     host_tier_reattach_block = ds41_host_tier_reattach_block(
         now, host_tier_target_chunks, now - before, target_add,
         first_fit, att.ram_stopped, att.vram_stopped || att.alloc_failed);
-    const size_t attached_bytes = size_t(now) * host_tier->chunk_bytes();
-    const auto cov = host_tier->effective_coverage(host_tier_total_experts_b, host_tier_vram_bank_b);
-    const Ds41HostTierMode mode = ds41_host_tier_mode(attached_bytes, cov.total_bytes, cov.vram_bytes);
-    host_tier_copy_back = mode.copy_back;
-    host_tier->set_frequency_admission(mode.scan_guard);
-    host_tier_discard_pages->store(
-        ds41_host_tier_should_discard_pages(mode.partial_ram, attached_bytes, cov.total_bytes,
-                                            host_tier_model_experts_b, host_ram_bytes(), model_exceeds_ram),
-        std::memory_order_relaxed);
-    bank->set_host_tier(host_tier.get(), /*prefetch=*/false, /*copy_back=*/mode.copy_back,
-                        /*scan_bypass=*/mode.scan_guard, /*decode_exclusive=*/mode.decode_exclusive);
-    host_tier_enabled_in_bank = true;
     calibrate_cpu_lane_once();
     if (!tp || tp->world() <= 1) apply_dspark_conf(any_partial_experts, first_fit, has_fast_host_tier());
     if (now != before) {
+        const size_t attached_bytes = size_t(now) * host_tier->chunk_bytes();
         const char *mode_str = mode.copy_back ? ", copy-back"
                              : (mode.partial_ram ? ", partial-RAM" : (mode.scan_guard ? ", scan-guard" : ""));
         char stop_buf[96] = "";
@@ -1427,8 +1409,8 @@ void Ds41Cuda::fit_host_tier(size_t extra_host_need, bool allow_reattach, int ma
         }
         std::fprintf(stderr,
                      "deepseek41: layers %d..%d, pinned host expert tier %d/%d chunks (%d blocks, %.2f GiB%s, %.1f GiB reserve%s)\n",
-                     lo, hi - 1, now, host_tier->chunks(), host_tier->blocks(),
-                     double(attached_bytes) / double(size_t(1) << 30), mode_str,
+                     lo, hi - 1, now, std::max(host_tier_plan.elastic_chunks, host_tier_target_chunks),
+                     host_tier->blocks(), double(attached_bytes) / double(size_t(1) << 30), mode_str,
                      double(need) / double(size_t(1) << 30), stop_buf);
     }
 }
@@ -1921,9 +1903,10 @@ Ds41HostTierBudget ds41_host_tier_budget(const Engine &engine) {
     out.avail_bytes = uint64_t(host_available_ram_bytes());
     out.lazy_host_bytes = uint64_t(ds->engram.cache_bytes()) + ds->pf_nvme_ring_plan_bytes();
     if (ds->host_tier_reserve_explicit) out.flags |= kDs41HostTierBudgetExplicitReserve;
-    if (!ds->host_tier || !ds->host_tier->chunks() || ds->host_tier_min_viable_chunks > ds->host_tier->chunks())
+    if (!ds->host_tier || ds->host_tier_plan.elastic_chunks <= 0 ||
+        ds->host_tier_min_viable_chunks > ds->host_tier_plan.elastic_chunks)
         return out;
-    out.planned_chunks = int32_t(ds->host_tier->chunks());
+    out.planned_chunks = int32_t(ds->host_tier_plan.elastic_chunks);
     out.min_viable_chunks = int32_t(ds->host_tier_min_viable_chunks);
     out.reserve_bytes = uint64_t(ds->host_tier_plan.reserve_bytes);
     out.chunk_bytes = uint64_t(ds->host_tier->chunk_bytes());

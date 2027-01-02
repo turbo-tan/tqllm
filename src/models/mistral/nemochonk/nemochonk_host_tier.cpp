@@ -133,6 +133,7 @@ bool NemoChonkCuda::apply_host_tier_bank_policy(int attached, int before) {
     const int min_blocks = std::max(cfg.n_expert_used * 2, 32);
     if (attached < host_tier_min_viable_chunks || !host_tier->layers_viable(min_blocks)) {
         host_tier_detach_all(*host_tier, host_tier_chunks);
+        decode_miss_window.reset();
         host_tier_partial_ram = false;
         host_tier_scan_bypass = false;
         host_tier_near_full = false;
@@ -588,7 +589,7 @@ void NemoChonkCuda::rebalance_host_tier_across_ranks() {
     // preventing donor cold-start eviction spikes from triggering false reverse shifts.
     if (host_tier_rebalance_cooldown > 0) {
         --host_tier_rebalance_cooldown;
-        decode_disk_misses = 0;
+        decode_miss_window.reset();
         return;
     }
     const NemoChonkScopedDevice dev_guard(owner_dev);
@@ -597,7 +598,7 @@ void NemoChonkCuda::rebalance_host_tier_across_ranks() {
     // lazy pads + 64 MiB headroom (nemochonk_plan_host_tier_rebalance adds kVramPtSpare = 64 MiB to vram_keep).
     const size_t rebal_vram_keep =
         kNemoChonkMinDecodeReserve + remaining_lazy_vram_pad() + unbuilt_floor_bytes();
-    const size_t rebal_vram_floor = rebal_vram_keep + (size_t(64) << 20);
+    const size_t rebal_vram_floor = rebal_vram_keep + size_t(kNemoChonkRebalanceVramPtSpare);
     // Sample available host RAM before the barrier so donor munmap cannot inflate the receiver's floor.
     const size_t pre_avail = host_available_ram_bytes();
     NemoChonkRebalanceRank mine{};
@@ -615,7 +616,8 @@ void NemoChonkCuda::rebalance_host_tier_across_ranks() {
                                              floor_ok && host_tier_near_full,
                                              host_tier_multi_class_estimated);
     }
-    mine.decode_misses = decode_disk_misses;
+    mine.decode_misses = has_tier ? decode_miss_window.capacity_misses() : 0u;
+    if (!has_tier) decode_miss_window.reset();
     mine.chunk_bytes = has_tier ? uint64_t(host_tier->chunk_bytes()) : 0u;
     trim_cuda_mempool();
     mine.vram_free = uint64_t(device_free_bytes());
@@ -630,14 +632,11 @@ void NemoChonkCuda::rebalance_host_tier_across_ranks() {
     const bool any_shift = std::any_of(deltas.begin(), deltas.end(), [](int d) { return d != 0; });
     if (!any_shift) {
         // Decay steady-state miss counters once a large balanced window accumulates so later workload shifts
-        // are not drowned out by unbounded historical counts.
+        // are not drowned out by unbounded historical counts; clear leftover drop credit before prefill.
         uint64_t tot_m = 0;
-        for (const auto & r : all) {
-            tot_m = (r.decode_misses > std::numeric_limits<uint64_t>::max() - tot_m)
-                        ? std::numeric_limits<uint64_t>::max()
-                        : (tot_m + r.decode_misses);
-        }
-        if (tot_m >= 2000u) decode_disk_misses >>= 1;
+        for (const auto & r : all) tot_m = HostTierDecodeMissWindow::sat_add(tot_m, r.decode_misses);
+        if (tot_m >= 2000u) decode_miss_window.decay_half();
+        decode_miss_window.clear_pending();
         return;
     }
 
@@ -647,6 +646,7 @@ void NemoChonkCuda::rebalance_host_tier_across_ranks() {
     // Phase 1: donor rank detaches chunks and frees pinned RAM BEFORE receiver allocates.
     uint64_t freed_bytes = 0;
     int donor_before = 0;
+    const int donor_target_before = host_tier_target_chunks;
     if (my_delta < 0) {
         donor_before = host_tier->attached_chunks();
         const size_t chunk_b = host_tier->chunk_bytes();
@@ -660,7 +660,6 @@ void NemoChonkCuda::rebalance_host_tier_across_ranks() {
         }
         const int attached = host_tier->attached_chunks();
         (void) apply_host_tier_bank_policy(attached, donor_before);
-        host_tier_target_chunks = host_tier->attached_chunks();
     }
 
     // Barrier 1: confirm exact bytes freed by donor before receiver pins them.
@@ -711,9 +710,10 @@ void NemoChonkCuda::rebalance_host_tier_across_ranks() {
             (void) attach_host_tier_chunks(reclaim, rebal_ram_floor, /*vram_floor=*/0, /*allow_thp=*/false);
             const int attached = host_tier->attached_chunks();
             (void) apply_host_tier_bank_policy(attached, cur_before);
-            host_tier_target_chunks = host_tier->attached_chunks();
         }
         const int final_attached = host_tier->attached_chunks();
+        host_tier_target_chunks =
+            host_tier_rebalance_donor_target(donor_target_before, final_attached, total_pinned, chunk_b);
         if (final_attached < donor_before) {
             std::fprintf(stderr,
                          "nemochonk: blocks %d..%d, host-tier rebalance donor %d -> %d chunks (-%.2f GiB; misses=%llu)\n",
@@ -724,7 +724,7 @@ void NemoChonkCuda::rebalance_host_tier_across_ranks() {
     }
 
     // Lockstep across all ranks so the step counter, cooldown, and miss window stay identical cluster-wide.
-    decode_disk_misses = 0;
+    decode_miss_window.reset();
     if (total_pinned > 0) ++host_tier_rebalance_steps;
     host_tier_rebalance_cooldown = 2;
 }

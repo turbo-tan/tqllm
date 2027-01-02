@@ -18,6 +18,7 @@
 #include "gumbel_gpu.hpp"
 #include "host_expert_tier.hpp"
 #include "host_tier_cpu_exec.hpp"
+#include "host_tier_rebalance.hpp"
 #include "image_cache_key.hpp"
 #include "int8_gemm.cuh"
 #include "kv_store.hpp"
@@ -337,6 +338,12 @@ struct Ds41PrefillSession {
     int cand_stride = 0;
     std::chrono::steady_clock::time_point start;
     Ds41PrefillBorrow borrow;
+    void clear_fields() noexcept {
+        active = false;
+        prompt.clear();
+        images.clear();
+        image_keys.clear();
+    }
 };
 
 class Ds41Dspark;
@@ -636,11 +643,21 @@ struct Ds41Cuda final : Engine, MemoryLoans, ChunkedPrefill {
     std::vector<int> layer_tier_per_chunk;
     int host_tier_min_viable_chunks = 0;
     int host_tier_target_chunks = 0;
+    int host_tier_disjoint_holds_all = 0;
+    int host_tier_inclusive_holds_all = 0;
+    int host_tier_rebalance_steps = 0;
+    int host_tier_rebalance_cooldown = 0;
+    HostTierDecodeMissWindow decode_miss_window{};
     bool host_tier_fitted_once = false;
     Ds41HostTierBlock host_tier_reattach_block = Ds41HostTierBlock::None;
     bool host_tier_enabled_in_bank = false;
     bool host_tier_copy_back = false;
     bool host_tier_reserve_explicit = false;
+    struct DecodeDiskMissGuard : HostTierDecodeMissWindow::Guard<HostExpertTier> {
+        DecodeDiskMissGuard(Ds41Cuda *s, bool on) noexcept
+            : Guard(s ? &s->decode_miss_window : nullptr, s ? s->host_tier.get() : nullptr,
+                    on && s && s->host_tier_enabled_in_bank) {}
+    };
     bool lent_retry_pending = false;
     std::atomic<bool> cluster_idle_pending{false};
     std::shared_ptr<std::atomic<bool>> host_tier_discard_pages = std::make_shared<std::atomic<bool>>(false);
@@ -960,8 +977,16 @@ struct Ds41Cuda final : Engine, MemoryLoans, ChunkedPrefill {
     void setup_experts(const GgufFile &g, size_t budget, size_t keep_free);
     void finalize_a8_workspaces(const std::vector<const WeightFormat *> &exp_fmts);
     void calibrate_cpu_lane_once();
+    bool model_exceeds_host_ram() const {
+        const size_t ram_b = host_ram_bytes();
+        return ram_b > 0 && std::max(host_tier_model_experts_b, host_tier_model_total_b) > ram_b;
+    }
+    size_t host_tier_vram_keep_bytes() const noexcept;
+    void detach_host_tier_from_bank(const char *what);
+    bool apply_host_tier_bank_policy(int attached, Ds41HostTierMode *mode_out = nullptr);
     void fit_host_tier(size_t extra_host_need = 0, bool allow_reattach = true, int max_chunks_override = -1);
     void fit_host_tier_for_request(size_t extra_host_need = 0);
+    void rebalance_host_tier_across_ranks();
     bool host_tier_can_attach_now() const noexcept;
     bool has_actionable_idle_work(bool include_refill = true) const noexcept;
     void notify_memory_released(bool freed_resource = true) noexcept;
