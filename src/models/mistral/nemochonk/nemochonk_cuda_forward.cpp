@@ -1095,6 +1095,43 @@ uint32_t NemoChonkCuda::forward(const uint32_t * ids, int pos, int n, bool sampl
     require_usable();
     if (tp && !tp->alive()) throw std::runtime_error("nemochonk: layer split lost a peer rank");
     valid = false;
+    // Declare borrowed chunked-prefill transient scratch BEFORE `try` so `catch -> fail() -> drain_streams()`
+    // finishes all in-flight kernels/DMAs before detaching and freeing the temporary buffer.
+    struct ChunkedExtScratchGuard {
+        MixedExpertCache * cache = nullptr;
+        cudaStream_t s_main = nullptr;
+        cudaStream_t s_miss = nullptr;
+        NemoChonkAlloc mem;
+        bool attached = false;
+        void try_attach(size_t sb, int sl) {
+            void * p_scr = nullptr;
+            if (cudaMalloc(&p_scr, sb) == cudaSuccess && p_scr) {
+                mem.reset(p_scr);
+                cache->attach_external_transient_scratch(p_scr, sb, sl);
+                attached = (cache->transient_scratch_slots() >= 2);
+                if (!attached) mem.reset();
+            } else {
+                (void)cudaGetLastError();
+            }
+        }
+        void detach() {
+            if (!attached || !cache) return;
+            if (s_miss && s_miss != s_main)
+                nemochonk_check(cudaStreamSynchronize(s_miss), "draining chunked scratch miss stream");
+            if (s_main)
+                nemochonk_check(cudaStreamSynchronize(s_main), "draining chunked scratch stream");
+            cache->detach_external_transient_scratch();
+            attached = false;
+            mem.reset();
+        }
+        ~ChunkedExtScratchGuard() noexcept {
+            if (attached && cache) {
+                if (s_miss && s_miss != s_main) (void)cudaStreamSynchronize(s_miss);
+                if (s_main) (void)cudaStreamSynchronize(s_main);
+                cache->detach_external_transient_scratch();
+            }
+        }
+    } chunked_scr_guard{bank.get(), s(), bank_miss_stream, {}, false};
     try {
         if (!is_prefill && !capture && !ingest_mtp && n == 1) {
             uint32_t next = 0;
@@ -1104,6 +1141,23 @@ uint32_t NemoChonkCuda::forward(const uint32_t * ids, int pos, int n, bool sampl
             }
         }
         ensure_kv_mapped(pos + n);
+        if (is_prefill && n > kNemoChonkCpuSmallMax && !capture &&
+            can_borrow_ext_scratch() && has_ready_partial_trunk_bank()) {
+            const size_t pad = sw_borrow_pad(uint32_t(pos + n), /*protect_unbuilt_tiers=*/true);
+            auto pick_slots = [&]() {
+                return nemochonk_borrow_ext_scratch_slots(
+                    sw_transient_slots, uint64_t(max_moe_slot_bytes), uint64_t(device_free_bytes()), uint64_t(pad));
+            };
+            int sl = pick_slots();
+            if (sl < 2) {
+                trim_cuda_mempool();
+                sl = pick_slots();
+            }
+            if (sl >= 2) {
+                const size_t sb = size_t(nemochonk_super_ext_scratch_bytes(sl, uint64_t(max_moe_slot_bytes)));
+                chunked_scr_guard.try_attach(sb, sl);
+            }
+        }
         run_trunk(ids, pos, n, is_prefill, /*save_verify=*/false, capture);
         uint32_t next = 0;
         if (hi == cfg.n_layer) {
@@ -1141,6 +1195,7 @@ uint32_t NemoChonkCuda::forward(const uint32_t * ids, int pos, int n, bool sampl
         }
         if (sample) sample_tokens(1, uint32_t(pos + n), nullptr, &next, need_logits_on_rank0, client, is_prefill);
         else synchronize();
+        chunked_scr_guard.detach();
         if (tp && !tp->alive()) throw std::runtime_error("nemochonk: layer split lost a peer rank");
         position = uint32_t(pos + n);
         valid = true;

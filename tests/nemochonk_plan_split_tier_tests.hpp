@@ -1474,6 +1474,135 @@ inline void run_split_host_tier_tests(CheckFn && check) {
                   m_on.layout_digest != m_off.layout_digest,
               "inspect_split_moe: fast_fitq2 tracks banked FITQ2 layers only (excluding F32 and MXFP4 MTP) and mixes into layout_digest");
     }
+
+    {
+        // In-VRAM streams super-window resilience, A8 dev arena sizing, host gates, and external scratch borrow.
+        constexpr uint64_t kMaxU64 = std::numeric_limits<uint64_t>::max();
+        constexpr int kMaxI32 = std::numeric_limits<int>::max();
+        const uint64_t dev_fp16 = nemochonk_super_prefill_dev_bytes(6656, 1536, 10, 5120, 512, 512, false);
+        const uint64_t dev_a8 = nemochonk_super_prefill_dev_bytes(6656, 1536, 10, 5120, 512, 512, true);
+        // Conservative all_a8 estimate must exceed actual FITQ2 block-128 activation storage (L + (L/128)*8 B/row).
+        const uint64_t min_a8_payload = uint64_t(6656) * (1536u * 4u + 1536u + (1536u / 128u) * 8u + 10u * 4u);
+        check(dev_a8 < dev_fp16 && dev_a8 > min_a8_payload &&
+                  nemochonk_super_prefill_dev_bytes(kMaxI32, kMaxI32, kMaxI32, kMaxI32, kMaxI32, kMaxI32, false) == kMaxU64 &&
+                  nemochonk_super_prefill_dev_bytes(kMaxI32, kMaxI32, kMaxI32, kMaxI32, kMaxI32, kMaxI32, true) == kMaxU64,
+              "super_prefill_dev_bytes: all_a8 upper-bounds FITQ2 shared A8 arena and saturates on INT_MAX overflow");
+
+        check(nemochonk_super_streams_vram_bytes(0, 5632, 3) == 0u &&
+                  nemochonk_super_streams_vram_bytes(6656, 5632, 3) == uint64_t(6656) * 3u * 5632u * 4u &&
+                  nemochonk_super_streams_vram_bytes(kMaxI32, kMaxI32, kMaxI32) == kMaxU64,
+              "super_streams_vram_bytes: exact FP32 stream buffer size, zero on non-positive, saturates on overflow");
+
+        const uint64_t slot9m = uint64_t(9437184);  // ~9 MiB Flash FITQ2 slot
+        const uint64_t scr16 = nemochonk_super_ext_scratch_bytes(16, slot9m);
+        check(nemochonk_super_ext_scratch_bytes(1, slot9m) == 0u &&
+                  nemochonk_super_ext_scratch_bytes(17, slot9m) == scr16 &&
+                  scr16 == 16u * slot9m + 6u * (uint64_t(65536) + 256u) &&
+                  nemochonk_super_ext_scratch_bytes(2, kMaxU64) == kMaxU64,
+              "super_ext_scratch_bytes: rounds odd slots down, adds 6-piece align pad, and saturates on overflow");
+
+        // External transient scratch borrow steps down evenly above borrow_pad.
+        check(nemochonk_borrow_ext_scratch_slots(40, slot9m, uint64_t(800) << 20, uint64_t(200) << 20) == 40 &&
+                  nemochonk_borrow_ext_scratch_slots(40, slot9m, uint64_t(300) << 20, uint64_t(200) << 20) == 10 &&
+                  nemochonk_borrow_ext_scratch_slots(40, slot9m, uint64_t(210) << 20, uint64_t(200) << 20) == 0 &&
+                  nemochonk_borrow_ext_scratch_slots(40, slot9m, uint64_t(200) << 20, uint64_t(200) << 20) == 0,
+              "borrow_ext_scratch_slots: selects max even slot count fitting above borrow_pad");
+
+        // Unified total VRAM predicate + keep_pad saturation + host fit gates.
+        check(nemochonk_super_in_vram_keep_pad(0u, 0u, 0u, 0u) == kNemoChonkInVramKeepFloorBytes &&
+                  nemochonk_super_in_vram_keep_pad(0u, 0u, 0u, kNemoChonkUnifiedSystemFloor) ==
+                      kNemoChonkUnifiedSystemFloor + kNemoChonkInVramKeepFloorBytes &&
+                  nemochonk_super_in_vram_keep_pad(kMaxU64, 1u, 1u, 1u) == kMaxU64 &&
+                  nemochonk_super_in_vram_total_vram_bytes(0, 512, 5632, 3, 1536, 10, 512, true, 0u, 0u) == kMaxU64 &&
+                  nemochonk_super_in_vram_total_vram_bytes(512, 512, 0, 3, 1536, 10, 512, true, 0u, 0u) == kMaxU64 &&
+                  nemochonk_super_in_vram_total_vram_bytes(kMaxI32, kMaxI32, 5632, 3, 1536, 10, 512, true, 0u, 0u) == kMaxU64,
+              "super_in_vram_total_vram_bytes: honors floor/shared_floor and returns UINT64_MAX on invalid dims or overflow");
+
+        check(nemochonk_in_vram_host_fits(0u, 0u, 0u) &&
+                  !nemochonk_in_vram_host_fits(uint64_t(512) << 10, 0u, uint64_t(256) << 10) &&
+                  nemochonk_in_vram_host_fits(uint64_t(2) << 20, 0u, uint64_t(256) << 10) &&
+                  !nemochonk_in_vram_host_fits(uint64_t(20) << 20, uint64_t(8) << 20, 0u) &&
+                  nemochonk_in_vram_host_fits(uint64_t(48) << 20, uint64_t(8) << 20, 0u),
+              "in_vram_host_fits: allows 0-growth warm cache and enforces warm (1 MiB) vs cold (32 MiB) spare");
+
+        // Guarded NVMe staging ring host admission (discrete cgroup vs unified memory).
+        check(!nemochonk_super_nvme_ring_fits(24, slot9m, uint64_t(300) << 20, uint64_t(900) << 20, 0u) &&
+                  nemochonk_super_nvme_ring_fits(12, slot9m, uint64_t(300) << 20, uint64_t(900) << 20, 0u) &&
+                  nemochonk_super_nvme_ring_fits(24, slot9m, uint64_t(600) << 20, uint64_t(1800) << 20, 0u) &&
+                  !nemochonk_super_nvme_ring_fits(24, slot9m, uint64_t(8) << 30, uint64_t(8) << 30, kNemoChonkUnifiedSystemFloor) &&
+                  nemochonk_super_nvme_ring_fits(24, slot9m, uint64_t(9) << 30, uint64_t(9) << 30, kNemoChonkUnifiedSystemFloor),
+              "super_nvme_ring_fits: blocks unbudgeted cold NVMe ring pinning under tight discrete or unified RAM");
+
+        // Pass re-splitting and tight-host VRAM-only admission -> failed VRAM alloc step-down regression.
+        const uint64_t fb_6656 = nemochonk_super_prefill_host_bytes(6656, 5632, 3, 10, 512, 0u, false);
+        check(!nemochonk_super_host_fallback_fits(fb_6656, uint64_t(40) << 20, uint64_t(40) << 20, 0u) &&
+                  nemochonk_super_host_fallback_fits(fb_6656, uint64_t(1) << 30, uint64_t(1) << 30, 0u) &&
+                  !nemochonk_super_host_fallback_fits(fb_6656, uint64_t(2) << 30, uint64_t(2) << 30, kNemoChonkUnifiedSystemFloor) &&
+                  nemochonk_super_step_down_vram_streams(6656, 512, 0u, [](int w) { return w <= 3072; }) == 3072 &&
+                  nemochonk_super_step_down_vram_streams(6656, 512, 0u, [](int) { return false; }) == 512 &&
+                  nemochonk_super_step_down_vram_streams(6656, 512, kNemoChonkUnifiedSystemFloor, [](int) { return true; }) == 512,
+              "super_step_down_vram_streams: blocks unaffordable h_host fallback and steps down cleanly to VRAM or chunk");
+        const auto sp_4k = nemochonk_split_passes_to_cap(19540, 512, 4096);
+        const auto sp_1c = nemochonk_split_passes_to_cap(19540, 512, 512);
+        const auto sum_v = [](const std::vector<int> & v) {
+            int64_t s = 0;
+            for (int x : v) s += x;
+            return s;
+        };
+        check(sp_4k.size() == 5u && sum_v(sp_4k) == 19540 &&
+                  *std::max_element(sp_4k.begin(), sp_4k.end()) <= 4096 &&
+                  sp_1c.size() == 39u && sum_v(sp_1c) == 19540 &&
+                  *std::max_element(sp_1c.begin(), sp_1c.end()) <= 512,
+              "split_passes_to_cap: balances downgraded super-window passes cleanly down to single-chunk cap");
+
+        // Discrete GPU under tight MemAvailable (e.g. high Linux watermark_scale_factor): falls back to in-VRAM super-window.
+        const uint64_t free_1g = uint64_t(1100) << 20;
+        const uint64_t host_64m = uint64_t(64) << 20;
+        const int w_6656 = nemochonk_choose_in_vram_super_window(
+            6656, 512, 32768, 5632, 3, 1536, 10, free_1g, 0u, scr16, 512, true, false, host_64m, 0u, 0u, 0u);
+        check(w_6656 == 6656,
+              "choose_in_vram_super_window: 6656-token pass fits in-VRAM on 1.1 GiB free discrete GPU");
+
+        const int w_cap = nemochonk_choose_in_vram_super_window(
+            19540, 512, 32768, 5632, 3, 1536, 10, uint64_t(2) << 30, 0u, scr16, 512, true, false, host_64m, 0u, 0u, 0u);
+        check(w_cap == kNemoChonkInVramStreamsMaxTokens,
+              "choose_in_vram_super_window: caps multi-chunk in-VRAM window at kNemoChonkInVramStreamsMaxTokens (8192)");
+
+        const int w_step = nemochonk_choose_in_vram_super_window(
+            19540, 512, 32768, 5632, 3, 1536, 10, uint64_t(750) << 20, 0u, scr16, 512, true, false, host_64m, 0u, 0u, 0u);
+        check(w_step >= 1024 && w_step < 6656 && (w_step % 512) == 0,
+              "choose_in_vram_super_window: steps down cleanly to largest chunk-aligned width fitting free VRAM");
+
+        // Warm pinned_ids cache (4096 * 10) allows step-down from 8192 to 4096 even when avail_host == 0.
+        const int w_warm_id = nemochonk_choose_in_vram_super_window(
+            19540, 512, 32768, 5632, 3, 1536, 10, uint64_t(2) << 30, 0u, scr16, 512, true, false, 0u, 0u, 40960u, 0u);
+        check(w_warm_id == 4096,
+              "choose_in_vram_super_window: evaluates pinned_ids growth per candidate width (8192 -> 4096 at avail_host=0)");
+
+        // Unified memory (shared_floor > 0), invalid dims, overflow, and cold host-OOM must NEVER bypass host guard.
+        check(nemochonk_choose_in_vram_super_window(
+                  6656, 512, 32768, 5632, 3, 1536, 10, uint64_t(16) << 30, 0u, scr16, 512, true, false,
+                  host_64m, 0u, 0u, kNemoChonkUnifiedSystemFloor) == 0 &&
+                  nemochonk_choose_in_vram_super_window(
+                      6656, 512, 32768, 5632, 3, 1536, 10, uint64_t(2) << 30, 0u, scr16, 512, true, false,
+                      0u, uint64_t(4) << 20, 0u, 0u) == 0 &&
+                  nemochonk_choose_in_vram_super_window(
+                      6656, 512, 32768, 0, 3, 1536, 10, uint64_t(2) << 30, 0u, scr16, 512, true, false,
+                      host_64m, 0u, 0u, 0u) == 0 &&
+                  nemochonk_choose_in_vram_super_window(
+                      kMaxI32, kMaxI32, kMaxI32, 5632, 3, 1536, 10, uint64_t(2) << 30, 0u, scr16, 512, true, true,
+                      host_64m, 0u, 0u, 0u) == 0,
+              "choose_in_vram_super_window: rejects unified memory, cold host-OOM, non-positive dims, and INT_MAX overflow");
+
+        // Single-chunk in-VRAM mode reuses streams_buf (0 stream VRAM) and respects allow_single_chunk + min threshold.
+        check(nemochonk_choose_in_vram_super_window(
+                  431, 512, 32768, 5632, 3, 1536, 10, uint64_t(512) << 20, 0u, scr16, 512, true, true, host_64m, 0u, 0u, 0u) == 431 &&
+                  nemochonk_choose_in_vram_super_window(
+                      431, 512, 32768, 5632, 3, 1536, 10, uint64_t(512) << 20, 0u, scr16, 512, true, false, host_64m, 0u, 0u, 0u) == 0 &&
+                  nemochonk_choose_in_vram_super_window(
+                      16, 512, 32768, 5632, 3, 1536, 10, uint64_t(512) << 20, 0u, scr16, 512, true, true, host_64m, 0u, 0u, 0u) == 0,
+              "choose_in_vram_super_window: single-chunk mode honors allow_single_chunk and min threshold");
+    }
 }
 
 }  // namespace nemochonk_plan_tests
